@@ -18,6 +18,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ sys.path.insert(0, str(ROOT))
 
 from verifier.client import ARM64_NOP, ARM64_RET
 
+_Z3_LOCK = threading.Lock()
 MASK64 = 0xFFFFFFFFFFFFFFFF
 MASK32 = 0xFFFFFFFF
 
@@ -861,39 +863,40 @@ def prove_arm64_equiv_z3(
     if ops_base is None or ops_cand is None:
         return {"available": True, "status": "unsupported_insn", "proved_equiv": False}
 
-    xs = [z3.BitVec(f"x{i}", 64) for i in range(6)]
-    eb = _eval_z3_sequence(ops_base, xs, uninit_tag="base", ret_regs=ret_regs)
-    ec = _eval_z3_sequence(ops_cand, xs, uninit_tag="cand", ret_regs=ret_regs)
-    if eb is None or ec is None:
-        return {"available": True, "status": "unsupported_ir", "proved_equiv": False}
+    with _Z3_LOCK:
+        xs = [z3.BitVec(f"x{i}", 64) for i in range(6)]
+        eb = _eval_z3_sequence(ops_base, xs, uninit_tag="base", ret_regs=ret_regs)
+        ec = _eval_z3_sequence(ops_cand, xs, uninit_tag="cand", ret_regs=ret_regs)
+        if eb is None or ec is None:
+            return {"available": True, "status": "unsupported_ir", "proved_equiv": False}
 
-    eb_tuple = eb if isinstance(eb, tuple) else (eb,)
-    ec_tuple = ec if isinstance(ec, tuple) else (ec,)
+        eb_tuple = eb if isinstance(eb, tuple) else (eb,)
+        ec_tuple = ec if isinstance(ec, tuple) else (ec,)
 
-    solver = z3.Solver()
-    solver.set("timeout", int(timeout_ms))
-    solver.add(z3.Or(*[b != c for b, c in zip(eb_tuple, ec_tuple)]))
-    chk = solver.check()
-    if chk == z3.unsat:
-        tag = "proved_equiv_all_2_384" if ret_regs == (0,) else f"proved_equiv_all_2_384_regs_{'_'.join(str(r) for r in ret_regs)}"
-        return {"available": True, "status": tag, "proved_equiv": True, "ret_regs": list(ret_regs)}
-    if chk == z3.sat:
-        m = solver.model()
-        ce = [int(m.evaluate(x, model_completion=True).as_long()) for x in xs]
-        out_b = [int(m.evaluate(e, model_completion=True).as_long()) for e in eb_tuple]
-        out_c = [int(m.evaluate(e, model_completion=True).as_long()) for e in ec_tuple]
-        return {
-            "available": True,
-            "status": "counterexample_found",
-            "proved_equiv": False,
-            "ret_regs": list(ret_regs),
-            "counterexample": {
-                "inputs": ce,
-                "expected": out_b[0] if len(out_b) == 1 else out_b,
-                "actual": out_c[0] if len(out_c) == 1 else out_c,
-            },
-        }
-    return {"available": True, "status": "timeout", "proved_equiv": False}
+        solver = z3.Solver()
+        solver.set("timeout", int(timeout_ms))
+        solver.add(z3.Or(*[b != c for b, c in zip(eb_tuple, ec_tuple)]))
+        chk = solver.check()
+        if chk == z3.unsat:
+            tag = "proved_equiv_all_2_384" if ret_regs == (0,) else f"proved_equiv_all_2_384_regs_{'_'.join(str(r) for r in ret_regs)}"
+            return {"available": True, "status": tag, "proved_equiv": True, "ret_regs": list(ret_regs)}
+        if chk == z3.sat:
+            m = solver.model()
+            ce = [int(m.evaluate(x, model_completion=True).as_long()) for x in xs]
+            out_b = [int(m.evaluate(e, model_completion=True).as_long()) for e in eb_tuple]
+            out_c = [int(m.evaluate(e, model_completion=True).as_long()) for e in ec_tuple]
+            return {
+                "available": True,
+                "status": "counterexample_found",
+                "proved_equiv": False,
+                "ret_regs": list(ret_regs),
+                "counterexample": {
+                    "inputs": ce,
+                    "expected": out_b[0] if len(out_b) == 1 else out_b,
+                    "actual": out_c[0] if len(out_c) == 1 else out_c,
+                },
+            }
+        return {"available": True, "status": "timeout", "proved_equiv": False}
 
 
 # =====================================================================

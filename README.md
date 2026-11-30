@@ -1,8 +1,6 @@
-# FiniteLoop (`finiteloop`) — Apple Silicon Neural Compiler & Formal CT Studio
+# FiniteLoop — Apple Silicon Neural Compiler & Formal CT Studio
 
-> *A pun on 1 Infinite Loop — proving bounded, finite-path, constant-time Apple Silicon ARM64 execution.*
-
-An end-to-end offline neural-compiler pipeline that trains `Qwen2.5-Coder-0.5B` LoRA models via **SFT + Constant-Time GRPO RLVR** (Karpathy `autoresearch` loop on Google Colab GPU) to compile **`x86_64` leaf functions** and **natural-language English specifications** directly into **raw executable Apple Silicon ARM64 machine-code bytes** (`uint32` little-endian instruction words, zero external assembler), verified natively on **Apple M1 (`MAP_JIT` + `fork()` + `dudect`)** and **mathematically proved across all `2^384` inputs via Z3 SMT bitvectors**.
+Offline Apple Silicon neural compiler and constant-time verifier. Trains `Qwen2.5-Coder-0.5B` LoRA models via SFT + Z3-guided GRPO to emit raw ARM64 machine code (`uint32` instruction words, zero external assembler) from `x86_64` leaf functions and plain-English specs, verified natively on Apple Silicon (`MAP_JIT` + `dudect`) and formally proved across all `2^384`–`2^640` inputs via Z3 SMT.
 
 ---
 

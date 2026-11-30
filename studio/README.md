@@ -1,8 +1,6 @@
 # FiniteLoop Studio
 
-100% client-side, zero-backend Apple Silicon ARM64 formal equivalence prover and Mach-O `.o` constant-time auditor powered by **Z3 WebAssembly (`z3-solver` 4.16)**.
-
-> *A pun on 1 Infinite Loop — proving bounded, finite-path, constant-time ARM64 execution.*
+Client-side Apple Silicon ARM64 formal equivalence prover and Mach-O `.o` constant-time auditor powered by **Z3 WebAssembly (`z3-solver` 4.16)** — zero backend required.
 
 ## Features
 - **Live Z3-Wasm ARM64 SMT Prover (`[1] prover`):** Proves bit-exact functional equivalence across `2^384` (scalar), `2^512` (128-bit NEON & 64-byte buffers), and `2^640` (`in_rw` + `x2` swap kernels), catches secret-dependent branches with concrete witness values, and synthesizes `SAT` counterexamples on 1-bit bugs.

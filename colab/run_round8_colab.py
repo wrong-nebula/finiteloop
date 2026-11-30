@@ -107,6 +107,8 @@ def main() -> None:
     ]
     if warm_adapter.exists():
         cmd += ["--warm-merge-adapter", str(warm_adapter)]
+    if (OUT_DIR / "stage1_sft_adapter" / "adapter_model.safetensors").exists():
+        cmd += ["--resume-stage1"]
 
     print("[r8-colab] Launching:", " ".join(cmd), flush=True)
     env = os.environ.copy()

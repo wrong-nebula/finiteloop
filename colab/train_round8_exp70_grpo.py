@@ -384,8 +384,8 @@ def evaluate_best_of_n(
             "target_u32_words": r["target_u32_words"],
         }
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        records = list(ex.map(_eval_row, range(len(rows))))
+    # Score sequentially (Z3's global C++ context is NOT thread-safe and crashes on ast.cpp:375 under ThreadPool)
+    records = [_eval_row(idx) for idx in range(len(rows))]
 
     n_tot = len(records)
     p1_cnt = sum(1 for x in records if x["p1_z3"])
@@ -458,100 +458,109 @@ def run_training(args: argparse.Namespace) -> None:
     if args.warm_merge_adapter and Path(args.warm_merge_adapter).exists():
         _merge_peft_pure_pytorch(base_model, Path(args.warm_merge_adapter))
 
-    lora_cfg = LoraConfig(
-        r=args.lora_r,
-        lora_alpha=args.lora_r * 2,
-        lora_dropout=0.05,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-    )
-    model = get_peft_model(base_model, lora_cfg)
-    model.print_trainable_parameters()
-
     # -------------------------------------------------------------------------
     # STAGE 1: Short Curriculum SFT Warm-Start on Surgical PATCH Syntax
     # -------------------------------------------------------------------------
     sft_dir = out_dir / "stage1_sft_adapter"
-    ordered = sorted(train_rows, key=lambda r: (r["patch_replacement_len"], r["target_len"]))
-    eos = tok.eos_token or ""
-    # Check Qwen2.5 position-0 attention-sink hygiene before spending GPU cycles
-    from mlx_compiler.sink_hygiene import audit_prompt_sink_hygiene
+    if args.resume_stage1 and (sft_dir / "adapter_model.safetensors").exists():
+        from peft import PeftModel
 
-    sft_prompts = [_fmt_prompt(r["prompt"]) for r in ordered]
-    sink_rep = audit_prompt_sink_hygiene(sft_prompts)
-    print(f"[exp70] Qwen2.5 pos-0 sink hygiene: {json.dumps(sink_rep)}", flush=True)
-    if not sink_rep["ok"]:
-        raise RuntimeError(f"Qwen2.5 position-0 sink hygiene failed: {sink_rep['issues']}")
+        print(f"[exp70] Resuming existing Stage 1 SFT adapter from {sft_dir}", flush=True)
+        sft_model = PeftModel.from_pretrained(base_model, str(sft_dir), is_trainable=True)
+        sft_model.print_trainable_parameters()
+        sft_elapsed = 0.0
+    else:
+        lora_cfg = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_r * 2,
+            lora_dropout=0.05,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        )
+        model = get_peft_model(base_model, lora_cfg)
+        model.print_trainable_parameters()
 
-    sft_ds = Dataset.from_dict(
-        {
-            "prompt": sft_prompts,
-            "completion": [r["completion"].strip() + eos for r in ordered],
-        }
-    )
+        ordered = sorted(train_rows, key=lambda r: (r["patch_replacement_len"], r["target_len"]))
+        eos = tok.eos_token or ""
+        # Check Qwen2.5 position-0 attention-sink hygiene before spending GPU cycles
+        from mlx_compiler.sink_hygiene import audit_prompt_sink_hygiene
 
-    sft_cfg = SFTConfig(
-        output_dir=str(sft_dir),
-        num_train_epochs=args.sft_epochs,
-        per_device_train_batch_size=args.sft_batch_size,
-        gradient_accumulation_steps=args.sft_grad_accum,
-        learning_rate=args.sft_lr,
-        lr_scheduler_type="cosine",
-        warmup_steps=10,
-        bf16=use_bf16,
-        fp16=not use_bf16,
-        logging_steps=25,
-        save_strategy="no",
-        completion_only_loss=True,
-        max_length=1280,
-        report_to="none",
-    )
-    t0 = time.time()
-    anchor_bank = None
-    if args.nullspace_anchors and (args.nullspace_lambda > 0.0 or args.nullspace_alpha > 0.0) and Path(args.nullspace_anchors).exists():
-        from mlx_compiler.nullspace_guard import collect_anchor_bank_torch
+        sft_prompts = [_fmt_prompt(r["prompt"]) for r in ordered]
+        sink_rep = audit_prompt_sink_hygiene(sft_prompts)
+        print(f"[exp70] Qwen2.5 pos-0 sink hygiene: {json.dumps(sink_rep)}", flush=True)
+        if not sink_rep["ok"]:
+            raise RuntimeError(f"Qwen2.5 position-0 sink hygiene failed: {sink_rep['issues']}")
 
-        anc_rows = _load_jsonl(Path(args.nullspace_anchors))[:512]
-        anc_prompts = [_fmt_prompt(r["prompt"]) for r in anc_rows if r.get("prompt")]
-        if anc_prompts:
+        sft_ds = Dataset.from_dict(
+            {
+                "prompt": sft_prompts,
+                "completion": [r["completion"].strip() + eos for r in ordered],
+            }
+        )
+
+        sft_cfg = SFTConfig(
+            output_dir=str(sft_dir),
+            num_train_epochs=args.sft_epochs,
+            per_device_train_batch_size=args.sft_batch_size,
+            gradient_accumulation_steps=args.sft_grad_accum,
+            learning_rate=args.sft_lr,
+            lr_scheduler_type="cosine",
+            warmup_steps=10,
+            bf16=use_bf16,
+            fp16=not use_bf16,
+            logging_steps=25,
+            save_strategy="no",
+            completion_only_loss=True,
+            max_length=1280,
+            report_to="none",
+        )
+        t0 = time.time()
+        anchor_bank = None
+        if args.nullspace_anchors and (args.nullspace_lambda > 0.0 or args.nullspace_alpha > 0.0) and Path(args.nullspace_anchors).exists():
+            from mlx_compiler.nullspace_guard import collect_anchor_bank_torch
+
+            anc_rows = _load_jsonl(Path(args.nullspace_anchors))[:512]
+            anc_prompts = [_fmt_prompt(r["prompt"]) for r in anc_rows if r.get("prompt")]
+            if anc_prompts:
+                print(
+                    f"[exp70] Collecting B_bg null-space SVD basis on {len(anc_prompts)} Z3-verified anchors...",
+                    flush=True,
+                )
+                anchor_bank = collect_anchor_bank_torch(base_model, tok, anc_prompts, max_rank=64)
+
+        if anchor_bank and args.nullspace_lambda > 0.0:
+            from mlx_compiler.nullspace_guard import make_nullspace_sft_trainer_cls
+
+            NSSFTTrainer = make_nullspace_sft_trainer_cls()
+            print(f"[exp70] Training with live B_bg null-space penalty (lambda={args.nullspace_lambda})", flush=True)
+            sft_trainer = NSSFTTrainer(
+                model=model,
+                args=sft_cfg,
+                train_dataset=sft_ds,
+                processing_class=tok,
+                anchor_bank=anchor_bank,
+                lambda_bg=args.nullspace_lambda,
+            )
+        else:
+            sft_trainer = SFTTrainer(model=model, args=sft_cfg, train_dataset=sft_ds, processing_class=tok)
+        sft_trainer.train()
+
+        # Optional post-hoc closed-form Woodbury projection against Z3-verified anchor bank B_bg
+        if anchor_bank and args.nullspace_alpha > 0.0:
+            from mlx_compiler.nullspace_guard import project_peft_lora_nullspace_torch
+
+            n_proj = project_peft_lora_nullspace_torch(sft_trainer.model, anchor_bank, alpha=args.nullspace_alpha)
             print(
-                f"[exp70] Collecting B_bg null-space SVD basis on {len(anc_prompts)} Z3-verified anchors...",
+                f"[exp70] Projected {n_proj} LoRA layers out of B_bg anchor subspace (alpha={args.nullspace_alpha})",
                 flush=True,
             )
-            anchor_bank = collect_anchor_bank_torch(base_model, tok, anc_prompts, max_rank=64)
 
-    if anchor_bank and args.nullspace_lambda > 0.0:
-        from mlx_compiler.nullspace_guard import make_nullspace_sft_trainer_cls
-
-        NSSFTTrainer = make_nullspace_sft_trainer_cls()
-        print(f"[exp70] Training with live B_bg null-space penalty (lambda={args.nullspace_lambda})", flush=True)
-        sft_trainer = NSSFTTrainer(
-            model=model,
-            args=sft_cfg,
-            train_dataset=sft_ds,
-            processing_class=tok,
-            anchor_bank=anchor_bank,
-            lambda_bg=args.nullspace_lambda,
-        )
-    else:
-        sft_trainer = SFTTrainer(model=model, args=sft_cfg, train_dataset=sft_ds, processing_class=tok)
-    sft_trainer.train()
-
-    # Optional post-hoc closed-form Woodbury projection against Z3-verified anchor bank B_bg
-    if anchor_bank and args.nullspace_alpha > 0.0:
-        from mlx_compiler.nullspace_guard import project_peft_lora_nullspace_torch
-
-        n_proj = project_peft_lora_nullspace_torch(sft_trainer.model, anchor_bank, alpha=args.nullspace_alpha)
-        print(
-            f"[exp70] Projected {n_proj} LoRA layers out of B_bg anchor subspace (alpha={args.nullspace_alpha})",
-            flush=True,
-        )
-
-    sft_trainer.model.save_pretrained(str(sft_dir))
-    tok.save_pretrained(str(sft_dir))
-    sft_elapsed = round(time.time() - t0, 1)
-    print(f"[exp70] Stage 1 SFT done in {sft_elapsed}s -> {sft_dir}", flush=True)
+        sft_model = sft_trainer.model
+        sft_model.save_pretrained(str(sft_dir))
+        tok.save_pretrained(str(sft_dir))
+        sft_elapsed = round(time.time() - t0, 1)
+        print(f"[exp70] Stage 1 SFT done in {sft_elapsed}s -> {sft_dir}", flush=True)
 
     report: dict[str, Any] = {
         "schema": "anc-round8-exp70-report-v1",
@@ -565,17 +574,17 @@ def run_training(args: argparse.Namespace) -> None:
 
     # Evaluate Stage 1 SFT before GRPO (clean ablation!)
     report["stage1_sft_eval"]["val_patch"] = evaluate_best_of_n(
-        sft_trainer.model, tok, val_rows,
+        sft_model, tok, val_rows,
         label="stage1_sft/val_patch_240", n_samples=args.eval_n, batch_size=args.eval_batch_size,
         out_jsonl=out_dir / "eval_sft_val_patch.jsonl",
     )
     report["stage1_sft_eval"]["onpolicy_exp52"] = evaluate_best_of_n(
-        sft_trainer.model, tok, onp_rows,
+        sft_model, tok, onp_rows,
         label="stage1_sft/onpolicy_exp52_333", n_samples=args.eval_n, batch_size=args.eval_batch_size,
         out_jsonl=out_dir / "eval_sft_onpolicy_exp52.jsonl",
     )
     report["stage1_sft_eval"]["upstream_crypto"] = evaluate_best_of_n(
-        sft_trainer.model, tok, crypto_rows,
+        sft_model, tok, crypto_rows,
         label="stage1_sft/upstream_crypto_9", n_samples=args.eval_n, batch_size=min(8, args.eval_batch_size),
         out_jsonl=out_dir / "eval_sft_upstream_crypto.jsonl",
     )
@@ -616,8 +625,8 @@ def run_training(args: argparse.Namespace) -> None:
                 )
                 return float(res["reward"])
 
-            with ThreadPoolExecutor(max_workers=8) as ex:
-                return list(ex.map(_one, zip(completions, draft_u32_words, target_u32_words, abi)))
+            # Sequential Z3 scoring (Z3 global context is not thread-safe)
+            return [_one(item) for item in zip(completions, draft_u32_words, target_u32_words, abi)]
 
         grpo_cfg = GRPOConfig(
             output_dir=str(grpo_dir),
@@ -636,9 +645,9 @@ def run_training(args: argparse.Namespace) -> None:
             report_to="none",
         )
         t1 = time.time()
-        sft_trainer.model.train()
+        sft_model.train()
         grpo_trainer = GRPOTrainer(
-            model=sft_trainer.model,
+            model=sft_model,
             reward_funcs=z3_patch_reward_fn,
             args=grpo_cfg,
             train_dataset=grpo_ds,
@@ -695,6 +704,7 @@ def main() -> int:
     ap.add_argument("--nullspace-anchors", default=None, help="Optional JSONL of Z3-verified anchor kernels (B_bg)")
     ap.add_argument("--nullspace-lambda", type=float, default=0.0, help="Training-time null-space penalty lambda (preferred)")
     ap.add_argument("--nullspace-alpha", type=float, default=0.0, help="Optional post-hoc Woodbury projection alpha in [0, 1]")
+    ap.add_argument("--resume-stage1", action="store_true", help="Reuse existing stage1_sft_adapter and jump to Eval + Stage 2 GRPO")
     ap.add_argument("--dry-run-reward", action="store_true", help="CPU-only Z3 reward sanity check and exit")
     args = ap.parse_args()
 
