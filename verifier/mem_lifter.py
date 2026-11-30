@@ -49,23 +49,37 @@ ARR_SPEC: dict[str, tuple[int, int]] = {
 
 
 def disassemble_with_addrs(raw: bytes) -> list[tuple[int, str]]:
-    """Disassemble ARM64 bytes via Apple `objdump`, returning `[(byte_offset, clean_insn), ...]`."""
-    with tempfile.TemporaryDirectory() as td:
-        bin_p = Path(td) / "fn.bin"
-        s_p = Path(td) / "fn.s"
-        o_p = Path(td) / "fn.o"
-        words = [struct.unpack_from("<I", raw, i)[0] for i in range(0, len(raw), 4)]
-        s_p.write_text(".text\n.p2align 2\n_fn:\n" + "\n".join(f"  .long 0x{w:08x}" for w in words) + "\n")
-        subprocess.check_call(["/usr/bin/clang", "-arch", "arm64", "-c", str(s_p), "-o", str(o_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        out = subprocess.check_output(["/usr/bin/objdump", "-d", "--no-show-raw-insn", str(o_p)], text=True)
-        res: list[tuple[int, str]] = []
-        for ln in out.splitlines():
-            m = re.match(r"^\s*([0-9a-fA-F]+):\s+(.*)$", ln)
-            if m:
-                addr = int(m.group(1), 16)
-                insn = m.group(2).split(";")[0].split("//")[0].strip()
-                res.append((addr, insn))
-        return res
+    """Disassemble ARM64 bytes via Apple `objdump` (macOS) or `capstone` fallback (Linux/Colab)."""
+    if Path("/usr/bin/clang").exists() and Path("/usr/bin/objdump").exists():
+        with tempfile.TemporaryDirectory() as td:
+            s_p = Path(td) / "fn.s"
+            o_p = Path(td) / "fn.o"
+            words = [struct.unpack_from("<I", raw, i)[0] for i in range(0, len(raw), 4)]
+            s_p.write_text(".text\n.p2align 2\n_fn:\n" + "\n".join(f"  .long 0x{w:08x}" for w in words) + "\n")
+            subprocess.check_call(
+                ["/usr/bin/clang", "-arch", "arm64", "-c", str(s_p), "-o", str(o_p)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            out = subprocess.check_output(["/usr/bin/objdump", "-d", "--no-show-raw-insn", str(o_p)], text=True)
+            res: list[tuple[int, str]] = []
+            for ln in out.splitlines():
+                m = re.match(r"^\s*([0-9a-fA-F]+):\s+(.*)$", ln)
+                if m:
+                    addr = int(m.group(1), 16)
+                    insn = m.group(2).split(";")[0].split("//")[0].strip()
+                    res.append((addr, insn))
+            return res
+
+    # Cross-platform Linux/Colab fallback via Capstone ARM64 disassembler
+    import capstone  # type: ignore
+
+    md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+    res_cs: list[tuple[int, str]] = []
+    for insn in md.disasm(raw, 0):
+        txt = f"{insn.mnemonic}\t{insn.op_str}".strip() if insn.op_str else insn.mnemonic
+        res_cs.append((int(insn.address), txt))
+    return res_cs
 
 
 def _bv(val: int, bits: int) -> Any:

@@ -109,6 +109,15 @@ def score_surgical_patch_completion(
             "patched_words": " ".join(patched_words),
         }
 
+    # Anti-reward-hacking guard: reject no-op patches on broken drafts (prevents GRPO from farming +0.30 with zero edit)
+    if patched_words == draft_words and draft_words != target_words:
+        return {
+            "reward": 0.02,
+            "stage": "noop_patch_rejected",
+            "proved_equiv": False,
+            "patched_words": " ".join(patched_words),
+        }
+
     # Stage 1 (+0.15): valid syntax, in-bounds splice, valid ARM64 words ending in `ret`
     reward = 0.15
 
@@ -572,21 +581,35 @@ def run_training(args: argparse.Namespace) -> None:
         "stage2_grpo_eval": {},
     }
 
-    # Evaluate Stage 1 SFT before GRPO (clean ablation!)
-    report["stage1_sft_eval"]["val_patch"] = evaluate_best_of_n(
-        sft_model, tok, val_rows,
-        label="stage1_sft/val_patch_240", n_samples=args.eval_n, batch_size=args.eval_batch_size,
-        out_jsonl=out_dir / "eval_sft_val_patch.jsonl",
+    # Evaluate Stage 1 SFT before GRPO (clean ablation; reuse cached JSONLs if resuming Stage 1!)
+    def _eval_or_load(mdl, eval_rows, label: str, bs: int, jsonl_path: Path) -> dict[str, Any]:
+        if args.resume_stage1 and jsonl_path.exists() and len(_load_jsonl(jsonl_path)) == len(eval_rows):
+            recs = _load_jsonl(jsonl_path)
+            n_tot = len(recs)
+            p1_cnt = sum(1 for x in recs if x.get("p1_z3"))
+            pn_cnt = sum(1 for x in recs if x.get("pn_z3"))
+            summ = {
+                "label": label,
+                "n": n_tot,
+                "n_samples": args.eval_n,
+                "pass1_z3": p1_cnt,
+                "pass1_pct": round(100.0 * p1_cnt / max(1, n_tot), 2),
+                f"pass{args.eval_n}_z3": pn_cnt,
+                f"pass{args.eval_n}_pct": round(100.0 * pn_cnt / max(1, n_tot), 2),
+                "reused_cached": True,
+            }
+            print(f"[eval {label} CACHED] {json.dumps(summ)}", flush=True)
+            return summ
+        return evaluate_best_of_n(mdl, tok, eval_rows, label=label, n_samples=args.eval_n, batch_size=bs, out_jsonl=jsonl_path)
+
+    report["stage1_sft_eval"]["val_patch"] = _eval_or_load(
+        sft_model, val_rows, "stage1_sft/val_patch_240", args.eval_batch_size, out_dir / "eval_sft_val_patch.jsonl"
     )
-    report["stage1_sft_eval"]["onpolicy_exp52"] = evaluate_best_of_n(
-        sft_model, tok, onp_rows,
-        label="stage1_sft/onpolicy_exp52_333", n_samples=args.eval_n, batch_size=args.eval_batch_size,
-        out_jsonl=out_dir / "eval_sft_onpolicy_exp52.jsonl",
+    report["stage1_sft_eval"]["onpolicy_exp52"] = _eval_or_load(
+        sft_model, onp_rows, "stage1_sft/onpolicy_exp52_333", args.eval_batch_size, out_dir / "eval_sft_onpolicy_exp52.jsonl"
     )
-    report["stage1_sft_eval"]["upstream_crypto"] = evaluate_best_of_n(
-        sft_model, tok, crypto_rows,
-        label="stage1_sft/upstream_crypto_9", n_samples=args.eval_n, batch_size=min(8, args.eval_batch_size),
-        out_jsonl=out_dir / "eval_sft_upstream_crypto.jsonl",
+    report["stage1_sft_eval"]["upstream_crypto"] = _eval_or_load(
+        sft_model, crypto_rows, "stage1_sft/upstream_crypto_9", min(8, args.eval_batch_size), out_dir / "eval_sft_upstream_crypto.jsonl"
     )
 
     gc.collect()

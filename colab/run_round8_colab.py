@@ -42,10 +42,10 @@ def main() -> None:
         (WORK_DIR / "verifier" / "__init__.py").touch()
 
     try:
-        import trl, peft, z3  # noqa: F401
-        print(f"[r8-colab] Deps ready (trl={trl.__version__}, peft={peft.__version__})", flush=True)
+        import capstone, trl, peft, z3  # noqa: F401
+        print(f"[r8-colab] Deps ready (trl={trl.__version__}, peft={peft.__version__}, capstone={capstone.__version__})", flush=True)
     except ImportError:
-        print("[r8-colab] Installing dependencies (trl, peft, z3-solver, datasets, accelerate, safetensors)...", flush=True)
+        print("[r8-colab] Installing dependencies (trl, peft, z3-solver, datasets, accelerate, safetensors, capstone)...", flush=True)
         subprocess.check_call(
             [
                 sys.executable,
@@ -60,6 +60,7 @@ def main() -> None:
                 "datasets",
                 "accelerate",
                 "safetensors",
+                "capstone",
             ]
         )
 
