@@ -1,6 +1,8 @@
 # Secrets & environment
 .env
 .env.*
+.vercel
+studio/.vercel
 
 # Python
 __pycache__/
