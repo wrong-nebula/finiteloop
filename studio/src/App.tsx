@@ -495,7 +495,7 @@ export default function App() {
     <div className="shell">
       <header className="topbar">
         <div className="brand">
-          <h1 className="brand-name">finiteloop // studio</h1>
+          <h1 className="brand-name">finiteloop</h1>
           <span className="brand-meta">arm64 · z3-wasm</span>
         </div>
 
