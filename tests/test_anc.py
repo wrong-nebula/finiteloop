@@ -684,10 +684,52 @@ def test_upstream_crypto_z3_and_anccc_patching(tmp_path: Path) -> None:
     subprocess.run([str(mc_test_bin)], check=True)
 
 
+def test_round8_surgical_patch_nullspace_and_sink_hygiene() -> None:
+    """CPU-only unit tests for surgical PATCH protocol, Null-Space guard, and Qwen2.5 sink hygiene."""
+    import numpy as np
 
+    from mlx_compiler.nullspace_guard import compute_svd_basis, project_lora_a_nullspace_np
+    from mlx_compiler.sink_hygiene import audit_prompt_sink_hygiene
+    from mlx_compiler.surgical_patch import (
+        apply_surgical_patch,
+        compute_minimal_patch,
+        parse_surgical_patch,
+    )
 
+    # 1. Surgical PATCH round-trip: replace, insert, delete, full rewrite
+    draft = ["91003000", "aa0103e2", "d65f03c0"]
+    target = ["91004000", "aa0103e2", "d65f03c0"]
+    p = compute_minimal_patch(draft, target)
+    assert (p.start_idx, p.end_idx, p.replacement_words) == (0, 1, ("91004000",))
+    assert parse_surgical_patch(p.format()) == p
+    assert apply_surgical_patch(draft, p) == target
 
+    # Full rewrite PATCH 0 N
+    full_t = ["cb010000", "d65f03c0"]
+    pf = compute_minimal_patch(draft, full_t)
+    assert apply_surgical_patch(draft, pf) == full_t
 
+    # 2. Null-Space SVD basis + projection zeroing anchor interference
+    rng = np.random.default_rng(71)
+    X_bg = rng.standard_normal((32, 16)).astype(np.float32)
+    U, _sv, energy = compute_svd_basis(X_bg, max_rank=8)
+    assert U.shape == (16, 8) and energy > 0.5
+    A = rng.standard_normal((4, 16)).astype(np.float32)
+    A_proj = project_lora_a_nullspace_np(A, U, alpha=1.0)
+    assert float(np.max(np.abs(A_proj @ U))) < 1e-5
 
+    # 3. Qwen2.5 pos-0 sink hygiene audit
+    rep_ok = audit_prompt_sink_hygiene(["<|im_start|>system\nhi", "<|im_start|>system\nbye"])
+    assert rep_ok["ok"] is True and rep_ok["pos0_entropy_bits"] == 0.0
+    rep_bad = audit_prompt_sink_hygiene(["<|endoftext|>hi", "<|im_end|>bye"])
+    assert rep_bad["ok"] is False and rep_bad["forbidden_pos0_count"] == 2
+    rep_mixed = audit_prompt_sink_hygiene(["\nhi", "foo bar"])
+    assert rep_mixed["ok"] is False and rep_mixed["pos0_entropy_bits"] > 0.0
 
+    # 4. Capabilities exposes `surgical_patch` adapter & `patch-repair` command
+    cap = _run_anc("capabilities", "--json")
+    assert cap.returncode == 0
+    cdata = json.loads(cap.stdout)
+    assert "surgical_patch" in cdata["adapters"]
+    assert "patch-repair" in cdata["commands"]
 

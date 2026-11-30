@@ -418,6 +418,42 @@ input:focus-visible {
   accent-color: var(--ink-secondary);
 }
 
+/* Collapsible Surgical PATCH Diff Drawer */
+.patch-drawer {
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.patch-drawer-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin-bottom: 10px;
+}
+
+.patch-textarea {
+  width: 100%;
+  resize: vertical;
+  background: var(--bg);
+  border: 1px solid var(--rule-strong);
+  padding: 8px 10px;
+  color: var(--ink-strong);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.patch-error {
+  margin-top: 8px;
+  color: var(--ink-strong);
+  font-size: 12px;
+}
+
 /* Airy Side-by-Side Disassembly Workbench */
 .split-grid {
   display: grid;

@@ -13,6 +13,13 @@ import {
   type BridgeHandshakeInfo,
   type BridgeOptObjResult,
 } from './engine/localBridge';
+import {
+  applySurgicalPatch,
+  computeMinimalPatch,
+  formatSurgicalPatch,
+  formatWordsHex,
+  parseSurgicalPatch,
+} from './engine/surgicalPatch';
 import { initZ3Wasm, proveArm64Equivalence, type ProofAbi, type ProofResult } from './engine/z3Prover';
 
 interface Preset {
@@ -127,6 +134,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'prover' | 'macho'>('prover');
   const [selectedPresetId, setSelectedPresetId] = useState<string>(PRESETS[1].id);
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
+  const [showPatchDrawer, setShowPatchDrawer] = useState<boolean>(false);
+  const [patchText, setPatchText] = useState<string>('');
+  const [patchError, setPatchError] = useState<string | null>(null);
 
   const activeIndex = useMemo(
     () => Math.max(0, PRESETS.findIndex((p) => p.id === selectedPresetId)),
@@ -254,6 +264,12 @@ export default function App() {
       setInRw(preset.inRw);
       setSecretX2(preset.secretX2);
       setIsMutated(false);
+      setPatchError(null);
+      const bp = safeParseAndAudit(preset.baselineWords);
+      const cp = safeParseAndAudit(preset.candidateWords);
+      if (bp.words.length > 0 && cp.words.length > 0) {
+        setPatchText(formatSurgicalPatch(computeMinimalPatch(bp.words, cp.words)));
+      }
       setBridgeDudect(null);
       setBridgeError(null);
       void runProof({
@@ -282,6 +298,79 @@ export default function App() {
   };
 
   const handleReset = () => selectPreset(activePreset);
+
+  const handleSyncPatchFromDiff = useCallback(() => {
+    setPatchError(null);
+    if (baselineParsed.words.length === 0 || candidateParsed.words.length === 0) {
+      setPatchError('both baseline and candidate must be valid ARM64 word streams');
+      return;
+    }
+    setPatchText(formatSurgicalPatch(computeMinimalPatch(baselineParsed.words, candidateParsed.words)));
+  }, [baselineParsed.words, candidateParsed.words]);
+
+  const handleTogglePatchDrawer = useCallback(() => {
+    setShowPatchDrawer((prev) => {
+      const next = !prev;
+      if (next && !patchText.trim() && baselineParsed.words.length > 0 && candidateParsed.words.length > 0) {
+        setPatchText(formatSurgicalPatch(computeMinimalPatch(baselineParsed.words, candidateParsed.words)));
+      }
+      setPatchError(null);
+      return next;
+    });
+  }, [patchText, baselineParsed.words, candidateParsed.words]);
+
+  const handleApplySurgicalPatch = useCallback(
+    (overrideText?: string, overrideBaseHex?: string, overrideAbi?: ProofAbi) => {
+      const textToUse = overrideText ?? patchText;
+      const baseToUse = overrideBaseHex ?? baselineHex;
+      const abiToUse = overrideAbi ?? abi;
+      const bp = safeParseAndAudit(baseToUse);
+      if (bp.error || bp.words.length === 0) {
+        setPatchError(bp.error ?? 'baseline is not valid ARM64 hex');
+        return;
+      }
+      const parsed = parseSurgicalPatch(textToUse);
+      if (!parsed.patch) {
+        setPatchError(parsed.error ?? 'invalid PATCH syntax');
+        return;
+      }
+      const applied = applySurgicalPatch(bp.words, parsed.patch);
+      if (!applied.words) {
+        setPatchError(applied.error ?? 'patch out of bounds');
+        return;
+      }
+      const nextCandHex = formatWordsHex(applied.words);
+      setPatchError(null);
+      setCandidateHex(nextCandHex);
+      setIsMutated(true);
+      void runProof({
+        bHex: baseToUse,
+        cHex: nextCandHex,
+        abi: abiToUse,
+        inRw,
+        secretX2,
+      });
+    },
+    [patchText, baselineHex, abi, inRw, secretX2, runProof],
+  );
+
+  const handleLoadExp70AmsExample = useCallback(() => {
+    const ams = PRESETS.find((p) => p.id === 'macos_ams_scalar_superopt');
+    if (!ams) return;
+    const exp70Patch = 'PATCH 2 3\n1a9f3000\nEND';
+    setSelectedPresetId(ams.id);
+    setBaselineLabel(ams.baselineLabel);
+    setCandidateLabel('exp70 zero-shot PATCH (cset w0, hs)');
+    setBaselineHex(ams.baselineWords);
+    setAbi(ams.abi);
+    setInRw(ams.inRw);
+    setSecretX2(ams.secretX2);
+    setPatchText(exp70Patch);
+    setShowPatchDrawer(true);
+    setBridgeDudect(null);
+    setBridgeError(null);
+    handleApplySurgicalPatch(exp70Patch, ams.baselineWords, ams.abi);
+  }, [handleApplySurgicalPatch]);
 
   const loadMachOBuffer = useCallback((buf: ArrayBuffer, filename: string) => {
     try {
@@ -705,11 +794,16 @@ export default function App() {
             </div>
           </section>
 
-          {/* Progressive disclosure toggle for raw hex & ABI options */}
+          {/* Progressive disclosure toggle for raw hex, surgical PATCH diff, & ABI options */}
           <div className="advanced-bar">
-            <button className="btn btn-ghost" onClick={() => setShowAdvanced((v) => !v)}>
-              {showAdvanced ? '[-] hide raw hex & abi' : '[+] raw hex & abi options'}
-            </button>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              <button className="btn btn-ghost" onClick={() => setShowAdvanced((v) => !v)}>
+                {showAdvanced ? '[-] hide raw hex & abi' : '[+] raw hex & abi options'}
+              </button>
+              <button className="btn btn-ghost" onClick={handleTogglePatchDrawer}>
+                {showPatchDrawer ? '[-] hide surgical patch' : '[+] surgical patch diff'}
+              </button>
+            </div>
             <span>
               {proof && proof.abi !== 'audit_only'
                 ? `paths ${proof.baselinePaths}/${proof.candidatePaths} · ${
@@ -718,6 +812,46 @@ export default function App() {
                 : 'static isa audit'}
             </span>
           </div>
+
+          {showPatchDrawer && (
+            <div className="patch-drawer">
+              <div className="patch-drawer-head">
+                <span>surgical patch protocol (applied to baseline -&gt; candidate + z3-wasm proof)</span>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  <button
+                    className="btn btn-primary"
+                    disabled={z3Status === 'solving' || z3Status === 'loading'}
+                    onClick={() => handleApplySurgicalPatch()}
+                  >
+                    apply patch &amp; prove
+                  </button>
+                  <button className="btn" onClick={handleSyncPatchFromDiff}>
+                    sync from diff
+                  </button>
+                  <button
+                    className="btn btn-ghost"
+                    disabled={z3Status === 'solving' || z3Status === 'loading'}
+                    onClick={handleLoadExp70AmsExample}
+                  >
+                    load exp70 ams win
+                  </button>
+                </div>
+              </div>
+              <textarea
+                className="patch-textarea"
+                rows={3}
+                spellCheck={false}
+                value={patchText}
+                onChange={(e) => {
+                  setPatchText(e.target.value);
+                  setPatchError(null);
+                }}
+                placeholder={'PATCH 0 2\nf100101f\nEND'}
+                aria-label="Surgical PATCH block"
+              />
+              {patchError && <div className="patch-error">! {patchError}</div>}
+            </div>
+          )}
 
           {showAdvanced && (
             <div className="advanced-controls">

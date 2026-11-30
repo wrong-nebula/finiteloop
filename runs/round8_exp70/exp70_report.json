@@ -1,0 +1,75 @@
+{
+  "schema": "anc-round8-exp70-report-v1",
+  "gpu": "NVIDIA L4",
+  "base_model": "Qwen/Qwen2.5-Coder-0.5B-Instruct",
+  "warm_merge_adapter": "/content/r8/runs/round6_t4/exp52_r6_x86_warm_dsc_ct_grpo/adapter",
+  "sft_elapsed_s": 0.0,
+  "stage1_sft_eval": {
+    "val_patch": {
+      "label": "stage1_sft/val_patch_240",
+      "n": 240,
+      "n_samples": 8,
+      "pass1_z3": 123,
+      "pass1_pct": 51.25,
+      "pass8_z3": 186,
+      "pass8_pct": 77.5,
+      "reused_cached": true
+    },
+    "onpolicy_exp52": {
+      "label": "stage1_sft/onpolicy_exp52_333",
+      "n": 333,
+      "n_samples": 8,
+      "pass1_z3": 1,
+      "pass1_pct": 0.3,
+      "pass8_z3": 1,
+      "pass8_pct": 0.3,
+      "reused_cached": true
+    },
+    "upstream_crypto": {
+      "label": "stage1_sft/upstream_crypto_9",
+      "n": 9,
+      "n_samples": 8,
+      "pass1_z3": 0,
+      "pass1_pct": 0.0,
+      "pass8_z3": 1,
+      "pass8_pct": 11.11,
+      "reused_cached": true
+    }
+  },
+  "stage2_grpo_eval": {
+    "val_patch": {
+      "label": "stage2_grpo/val_patch_240",
+      "n": 240,
+      "n_samples": 8,
+      "pass1_z3": 106,
+      "pass1_pct": 44.17,
+      "pass8_z3": 163,
+      "pass8_pct": 67.92,
+      "valid_patch_syntax_pct": 48.1,
+      "elapsed_s": 164.6
+    },
+    "onpolicy_exp52": {
+      "label": "stage2_grpo/onpolicy_exp52_333",
+      "n": 333,
+      "n_samples": 8,
+      "pass1_z3": 1,
+      "pass1_pct": 0.3,
+      "pass8_z3": 1,
+      "pass8_pct": 0.3,
+      "valid_patch_syntax_pct": 99.3,
+      "elapsed_s": 267.7
+    },
+    "upstream_crypto": {
+      "label": "stage2_grpo/upstream_crypto_9",
+      "n": 9,
+      "n_samples": 8,
+      "pass1_z3": 0,
+      "pass1_pct": 0.0,
+      "pass8_z3": 0,
+      "pass8_pct": 0.0,
+      "valid_patch_syntax_pct": 79.2,
+      "elapsed_s": 12.3
+    }
+  },
+  "grpo_elapsed_s": 210.2
+}

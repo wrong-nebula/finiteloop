@@ -74,3 +74,19 @@ Plus **8/8 live standalone Apple Clang `-O2` & `-O3` C/NEON reproducers** (`pyth
   - **`jedisct1/libsodium`** (`crypto_verify_{16,32,64}`): NEON `umaxv.4s` cuts size `-50%` to `-75%` and runs **`34.9×`–`111.6×` faster** on M1.
   - **`bitcoin-core/secp256k1`**: `scalar_cmov` (`116B → 40B`, `-65.5%`, `1.73×`, `0` spills), `fe_cmov` (`140B → 64B`, `1.58×`), `fe_add` (`76B → 40B`, `1.33×`), `scalar_eq`, `scalar_is_zero`.
   - **`Mbed-TLS/mbedtls` v3.6.2**: `FEAT_DIT` `cmp + csetm` across `ct_uint_lt` (`2.10×`), `ct_uint_eq` (`2.33×`), `ct_bool` (`1.67×`), `ct_uint_if` (`1.36×`).
+
+---
+
+## Round 8 (`exp70`) Surgical `PATCH` Repair & Empirical Ablation (`runs/round8_exp70/exp70_report.json`)
+
+Warm-merged from `exp52` (`Qwen2.5-Coder-0.5B`, LoRA `r=64, alpha=128`) on Colab NVIDIA L4 (`bf16`), verified by Z3 SMT (`2^384` scalar / `2^512` mem64):
+
+| Checkpoint | `val_patch_240` (`pass@1 → pass@8`) | `onpolicy_exp52_333` (`pass@1 → pass@8`) | `upstream_crypto_9` (`pass@8`) | Key Finding |
+|---|---:|---:|---:|---|
+| **`exp70` Stage 1 Surgical `PATCH` SFT** | **`51.25%` (`123`) → `77.50%` (`186`)** | `0.30%` (`1`) → `0.30%` (`1`) | **`11.11%` (`1/9`)** | Zero-shot Z3-proved `AppleMediaServices` superopt (`PATCH 2 3 / 1a9f3000 / END`); `63` Dark-Memory items (`p8 & !p1`) |
+| **`exp70` Stage 2 Untriaged GRPO (75 steps)** | `44.17%` (`106`) → `67.92%` (`163`) | `0.30%` (`1`) → `0.30%` (`1`) | `0.00%` (`0/9`) | Untriaged pool had `frac_reward_zero_std = 0.4–0.8`, collapsing entropy (`0.097 → 0.018`) |
+
+**Takeaways directly applied in Round 8.5 (`exp71`):**
+1. Shipped `exp70` Stage 1 SFT as exact stacked rank-96 MLX adapter (`mlx_adapters/exp70_r8_surgical_patch_sft`, `max_err = 2.5e-5`).
+2. `exp71` replaces untriaged GRPO with **live on-policy Dark-Memory triage** (`0 < k < 6` Z3 passes), protects `exp52` compilation with **`NullSpaceSFTTrainer`** (`λ = 0.15` across 48 `o_proj`/`down_proj` layers), and adds **4–20 word midblock & full-rewrite `PATCH 0 N`** training data (`data/round8_5_exp71/`, `4,700` zero-leakage rows).
+

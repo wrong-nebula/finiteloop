@@ -25,6 +25,10 @@ Always pass `--json` when calling from an LLM/coding agent:
 ./anc verify "ca010008 91001d00 d65f03c0" \
   --verify-c "uint64_t fn(uint64_t x0, uint64_t x1) { return (x0 ^ x1) + 7; }" \
   --emit-obj /tmp/xor7.o --json
+
+# 5. Surgical PATCH repair on a failing ARM64 draft (uses stacked `surgical_patch` MLX adapter)
+./anc patch-repair --draft-words "91003000 d65f03c0" \
+  --c-code "uint64_t fn(uint64_t x0) { return x0 + 16; }" --n 4 --json
 ```
 
 ## Agentic Generate → Diagnose → Patch → Verify Loop

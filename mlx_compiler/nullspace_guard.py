@@ -215,13 +215,15 @@ def nullspace_lora_penalty_torch(
     import torch
 
     total = None
+    n_matched = 0
     for name, mod in model.named_modules():
         if not (hasattr(mod, "lora_A") and hasattr(mod, "lora_B")):
             continue
         clean = name.removeprefix("base_model.model.")
-        u_bg = anchor_tensors.get(clean) or anchor_tensors.get(name)
-        if u_bg is None:
+        key = clean if clean in anchor_tensors else (name if name in anchor_tensors else None)
+        if key is None:
             continue
+        u_bg = anchor_tensors[key]
         active = getattr(mod, "active_adapter", "default")
         if isinstance(active, (list, tuple)):
             active = active[0]
@@ -230,14 +232,17 @@ def nullspace_lora_penalty_torch(
         A = mod.lora_A[active].weight  # [r, d_in]
         B = mod.lora_B[active].weight  # [d_out, r]
         scaling = float(mod.scaling[active]) if hasattr(mod, "scaling") and active in mod.scaling else 1.0
-        u = u_bg.to(device=A.device, dtype=A.dtype)
-        bau = (scaling * B) @ (A @ u)
+        if u_bg.device != A.device or u_bg.dtype != A.dtype:
+            u_bg = u_bg.to(device=A.device, dtype=A.dtype)
+            anchor_tensors[key] = u_bg
+        bau = (scaling * B) @ (A @ u_bg)
         term = torch.sum(bau * bau)
         total = term if total is None else (total + term)
+        n_matched += 1
 
-    if total is None:
+    if total is None or n_matched == 0:
         return torch.tensor(0.0, device=next(model.parameters()).device)
-    return lambda_bg * total
+    return lambda_bg * (total / float(n_matched))
 
 
 def project_peft_lora_nullspace_torch(

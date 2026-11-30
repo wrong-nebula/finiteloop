@@ -642,17 +642,88 @@ def anc_compile_with_repair(
     emit_obj: str | None = None,
     symbol: str = "_anc_fn",
 ) -> dict[str, Any]:
-    """Multi-pass agentic compilation loop: tries Pass 1 (`T=0.80`), and on miss escalates diversity / switches paraphrase adapter."""
+    """Multi-pass agentic compilation loop with Round 8 surgical `PATCH` repair + diversity escalation."""
+    from mlx_compiler.surgical_patch import (
+        SYSTEM_MSG_SURGICAL_PATCH,
+        apply_surgical_patch,
+        format_surgical_patch_prompt,
+        normalize_u32_words,
+        parse_surgical_patch,
+    )
+
     n = max(1, min(int(n_per_round), MAX_SAFE_N))
     attempts: list[dict[str, Any]] = []
     if c_code:
-        plan = [("x86_to_arm64", 0.80), ("x86_to_arm64", 1.00)][: max(1, min(max_rounds, 3))]
-        for r_idx, (_adp, temp) in enumerate(plan, start=1):
-            out = anc_compile_x86(c_code=c_code, n_samples=n, temperature=temp, emit_obj=emit_obj, symbol=symbol)
-            attempts.append({"round": r_idx, "adapter": "x86_to_arm64", "temperature": temp, "verified": out["verified"]})
-            if out["verified"]:
-                out["repair_trace"] = attempts
-                return out
+        # Pass 1: Direct x86 -> ARM64 compilation
+        out = anc_compile_x86(c_code=c_code, n_samples=n, temperature=0.80, emit_obj=emit_obj, symbol=symbol)
+        attempts.append({"round": 1, "adapter": "x86_to_arm64", "temperature": 0.80, "verified": out["verified"]})
+        if out["verified"] or max_rounds <= 1:
+            out["repair_trace"] = attempts
+            return out
+
+        # Pass 2: Surgical PATCH repair on the highest-scoring failed draft (if surgical_patch adapter is installed)
+        top_cands = (out.get("diagnostics") or {}).get("top_candidates") or []
+        if ADAPTERS.get("surgical_patch") and ADAPTERS["surgical_patch"].exists() and top_cands:
+            top = top_cands[0]
+            try:
+                draft_words = normalize_u32_words(top.get("u32_words") or "")
+            except ValueError:
+                draft_words = []
+            if draft_words:
+                _x86_spaced, x86_dis, baseline_arm64 = compile_c_to_both_arches(c_code)
+                pool = _get_verifier_pool()
+                inputs = default_test_vectors()
+                ro = pool.verify_one(baseline_arm64.hex(), inputs, expected=None, bench_iters=0, return_outputs=True)
+                expected = [int(x) for x in (ro.outputs or [])]
+                dis_lines = [ln.strip() for ln in str(top.get("disassembly") or "").splitlines() if ln.strip()] or None
+                ff = top.get("first_failure")
+                obs = (
+                    f"Verifier result: draft passed {top.get('passed', 0)}/{top.get('total', len(inputs))}; "
+                    f"first failure: {json.dumps(ff) if ff else 'mismatch'}."
+                )
+                user_prompt = format_surgical_patch_prompt(
+                    abi="arm64-u64-reg (x0..x5 -> x0)",
+                    reference_spec=f"x86_64 assembly:\n{x86_dis}",
+                    draft_words=draft_words,
+                    draft_disasm=dis_lines,
+                    observation=obs,
+                )
+                msgs = [
+                    {"role": "system", "content": SYSTEM_MSG_SURGICAL_PATCH},
+                    {"role": "user", "content": user_prompt},
+                ]
+                model, tok = _get_warm_model("surgical_patch")
+                raw_patches, gen_ms = generate_candidates(model, tok, msgs, n_samples=n, max_tokens=192, temperature=0.80)
+                patched_cands: list[str] = []
+                for txt in raw_patches:
+                    p = parse_surgical_patch(txt)
+                    if p is None:
+                        continue
+                    try:
+                        pw = apply_surgical_patch(draft_words, p)
+                    except ValueError:
+                        continue
+                    if pw and pw != draft_words:
+                        patched_cands.append(" ".join(pw))
+                if patched_cands:
+                    res = select_best_verified(
+                        patched_cands,
+                        inputs=inputs,
+                        expected=expected,
+                        baseline_arm64=baseline_arm64,
+                        require_constant_time=False,
+                        pool=pool,
+                    )
+                    patch_out = _format_result(res, "surgical_patch", "surgical_patch", len(patched_cands), gen_ms, baseline_arm64, emit_obj, symbol)
+                    attempts.append({"round": 2, "adapter": "surgical_patch", "temperature": 0.80, "verified": patch_out["verified"]})
+                    if patch_out["verified"]:
+                        patch_out["repair_trace"] = attempts
+                        return patch_out
+
+        # Fallback Pass (if max_rounds >= 3 or surgical_patch did not verify): high-temp diversity retry
+        if len(attempts) < max(1, min(max_rounds, 3)):
+            out = anc_compile_x86(c_code=c_code, n_samples=n, temperature=1.00, emit_obj=emit_obj, symbol=symbol)
+            attempts.append({"round": len(attempts) + 1, "adapter": "x86_to_arm64", "temperature": 1.00, "verified": out["verified"]})
         out["repair_trace"] = attempts
         return out
 

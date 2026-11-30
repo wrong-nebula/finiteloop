@@ -49,6 +49,7 @@ ADAPTERS = {
     "spec_para_to_arm64": ROOT / "mlx_adapters" / "exp51_r6_spec_to_arm64",
     "sse_to_neon": ROOT / "mlx_adapters" / "exp60_r7_sse_to_neon",
     "cegis_repair": ROOT / "mlx_adapters" / "exp61_r7_cegis_repair",
+    "surgical_patch": ROOT / "mlx_adapters" / "exp70_r8_surgical_patch_sft",
 }
 OBJDUMP_INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s*\t(.*)$")
 _HW_INFO_CACHE: dict[str, Any] | None = None
@@ -393,6 +394,84 @@ def select_best_verified(
             pool.close()
 
 
+def run_surgical_patch_repair(
+    *,
+    draft_words: list[str],
+    x86_asm: str,
+    observation: str,
+    draft_disasm: list[str] | None = None,
+    inputs: list[list[int]] | None = None,
+    expected: list[int] | None = None,
+    baseline_arm64: bytes | None = None,
+    n_samples: int = 8,
+    temperature: float = 0.80,
+    quiet: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run the Round 8/8.5 `surgical_patch` MLX adapter to patch a failing ARM64 draft."""
+    from mlx_compiler.surgical_patch import (
+        SYSTEM_MSG_SURGICAL_PATCH,
+        apply_surgical_patch,
+        format_surgical_patch_prompt,
+        parse_surgical_patch,
+    )
+
+    user_prompt = format_surgical_patch_prompt(
+        abi="arm64-u64-reg (x0..x5 -> x0)",
+        reference_spec=f"x86_64 assembly:\n{x86_asm}",
+        draft_words=draft_words,
+        draft_disasm=draft_disasm,
+        observation=observation,
+    )
+    msgs = [
+        {"role": "system", "content": SYSTEM_MSG_SURGICAL_PATCH},
+        {"role": "user", "content": user_prompt},
+    ]
+    model, tok = load_fused_mlx_compiler("surgical_patch", quiet=quiet)
+    raw_patches, gen_ms = generate_candidates(
+        model, tok, msgs, n_samples=n_samples, max_tokens=192, temperature=temperature
+    )
+    patched_cands: list[str] = []
+    patch_by_words: dict[str, str] = {}
+    valid_patch_syntax = 0
+    for txt in raw_patches:
+        p = parse_surgical_patch(txt)
+        if p is None:
+            continue
+        valid_patch_syntax += 1
+        try:
+            pw = apply_surgical_patch(draft_words, p)
+        except ValueError:
+            continue
+        if pw and pw != draft_words:
+            joined = " ".join(pw)
+            if joined not in patch_by_words:
+                patch_by_words[joined] = txt
+                patched_cands.append(joined)
+
+    if not patched_cands:
+        res = {
+            "verified": False,
+            "diagnostics": {
+                "total_samples": len(raw_patches),
+                "valid_patch_syntax": valid_patch_syntax,
+                "applied_unique_candidates": 0,
+            },
+        }
+    else:
+        res = select_best_verified(
+            patched_cands, inputs=inputs, expected=expected, baseline_arm64=baseline_arm64
+        )
+    meta = {
+        "rescued": bool(res.get("verified")),
+        "adapter": str(ADAPTERS["surgical_patch"].name),
+        "elapsed_ms": round(gen_ms, 1),
+        "valid_patch_syntax": valid_patch_syntax,
+        "applied_unique_candidates": len(patched_cands),
+        "winning_patch": patch_by_words.get(res.get("winner_text", "")) if res.get("verified") else None,
+    }
+    return res, meta
+
+
 def capabilities_payload() -> dict[str, Any]:
     hw = detect_apple_silicon()
     return {
@@ -425,7 +504,8 @@ def capabilities_payload() -> dict[str, Any]:
         "commands": {
             "capabilities": "Emit machine-readable Apple Silicon ISA, ABI, adapters, and CLI contract JSON",
             "compile-spec": "Plain-English spec -> raw ARM64 (+ --tests-json / --verify-c / --cegis / --n / --emit-obj / --json)",
-            "compile-x86": "C leaf (--c-code) or raw x86_64 asm (--x86-asm) -> raw ARM64 (+ silicon cross-check / --cegis / --emit-obj / --json)",
+            "compile-x86": "C leaf (--c-code) or raw x86_64 asm (--x86-asm) -> raw ARM64 (+ silicon cross-check / --cegis / surgical_patch / --emit-obj / --json)",
+            "patch-repair": "Neural surgical `PATCH` repair of a broken ARM64 draft against C or x86_64 asm (+ M1 MAP_JIT & Z3 check / --emit-obj / --json)",
             "compile-neon": "128-bit SSE4.2/AVX asm (--x86-asm) -> raw Apple Silicon NEON (+ Z3 2^512 proof / --emit-obj / --json)",
             "compile-test-id": "Compile & verify a held-out benchmark function by ID (e.g. univ_00133) (+ --json)",
             "verify": "Verify, disassemble, benchmark, and optionally emit `.o` for any raw scalar ARM64 `u32_words` (zero LLM cost)",
@@ -513,6 +593,18 @@ def main() -> None:
     p_x86.add_argument("--symbol", type=str, default="_anc_fn")
     p_x86.add_argument("--no-cegis", action="store_true", help="Disable automatic Stage-1 zero-GPU CEGIS rescue on near-misses")
     p_x86.add_argument("--json", action="store_true")
+
+    p_patch = sub.add_parser("patch-repair", help="Surgically PATCH a broken ARM64 draft against C or x86_64 reference")
+    p_patch.add_argument("--draft-words", type=str, required=True, help='Broken ARM64 u32_words draft, e.g. "91003000 d65f03c0"')
+    g_patch = p_patch.add_mutually_exclusive_group(required=True)
+    g_patch.add_argument("--c-code", type=str, help="C leaf reference function `uint64_t fn(...)`")
+    g_patch.add_argument("--x86-asm", type=str, help="Raw x86_64 AT&T assembly reference")
+    p_patch.add_argument("--tests-json", type=str, default=None)
+    p_patch.add_argument("--n", type=int, default=8)
+    p_patch.add_argument("--temperature", type=float, default=0.80)
+    p_patch.add_argument("--emit-obj", type=Path, default=None)
+    p_patch.add_argument("--symbol", type=str, default="_anc_fn")
+    p_patch.add_argument("--json", action="store_true")
 
     p_id = sub.add_parser("compile-test-id", help="Compile & verify a held-out test set function by ID (e.g. univ_00133)")
     p_id.add_argument("func_id", type=str)
@@ -909,6 +1001,84 @@ def main() -> None:
         _emit_response(payload, args.json)
         return
 
+    if args.cmd == "patch-repair":
+        from mlx_compiler.surgical_patch import normalize_u32_words
+
+        draft_words = normalize_u32_words(args.draft_words)
+        if args.c_code:
+            _x86_sp, x86_asm, baseline_arm64 = compile_c_to_both_arches(args.c_code)
+            inputs = default_test_vectors()
+            pool = ARM64VerifierPool(num_workers=1)
+            ro = pool.verify_one(baseline_arm64.hex(), inputs, expected=None, bench_iters=0, return_outputs=True)
+            pool.close()
+            expected = [int(x) for x in (ro.outputs or [])]
+        else:
+            _x86_sp, x86_asm = assemble_x86_snippet(args.x86_asm)
+            if args.tests_json:
+                inputs, expected = parse_tests_json(args.tests_json)
+        draft_raw = decode_candidate_bytes(" ".join(draft_words), "u32_words")
+        draft_disasm = disassemble_arm64(draft_raw) if draft_raw else None
+        obs = "Verifier result: draft failed verification against reference. Emit surgical PATCH."
+        if inputs is not None and expected is not None:
+            pre = select_best_verified([" ".join(draft_words)], inputs=inputs, expected=expected)
+            tc = (pre.get("diagnostics") or {}).get("top_candidates") or []
+            if tc:
+                ff = tc[0].get("first_failure")
+                obs = (
+                    f"Verifier result: draft passed {tc[0].get('passed', 0)}/{tc[0].get('total', len(inputs))}; "
+                    f"first failure: {json.dumps(ff) if ff else 'mismatch'}."
+                )
+        res, pmeta = run_surgical_patch_repair(
+            draft_words=draft_words,
+            x86_asm=x86_asm,
+            observation=obs,
+            draft_disasm=draft_disasm,
+            inputs=inputs,
+            expected=expected,
+            baseline_arm64=baseline_arm64,
+            n_samples=args.n,
+            temperature=args.temperature,
+            quiet=args.json,
+        )
+        payload = {
+            "status": "ok" if res.get("verified") else "no_verified_candidate",
+            "verified": bool(res.get("verified")),
+            "task": "surgical_patch",
+            "model": BASE_MLX_REPO,
+            "adapter": pmeta["adapter"],
+            "n_samples": args.n,
+            "elapsed_ms": pmeta["elapsed_ms"],
+            "patch_repair": pmeta,
+            "diagnostics": res.get("diagnostics", {}),
+        }
+        if res.get("verified"):
+            raw = res["winner_bytes"]
+            if args.emit_obj:
+                emit_macho_object(raw, args.emit_obj, symbol=args.symbol)
+            payload["winner"] = {
+                "sample_idx": res["winner_sample_idx"],
+                "u32_words": res["winner_text"],
+                "hex": raw.hex(),
+                "bytes": len(raw),
+                "disassembly": disassemble_arm64(raw),
+                "ns_per_call": res["winner_ns"],
+                "passed": res.get("passed"),
+                "total": res.get("total"),
+                "smoke_only": bool(res.get("smoke_only", False)),
+                "smoke_io": res.get("smoke_io"),
+                "emitted_obj": str(args.emit_obj) if args.emit_obj else None,
+                "symbol": args.symbol if args.emit_obj else None,
+            }
+            if baseline_arm64 is not None:
+                payload["baseline_clang"] = {
+                    "hex": baseline_arm64.hex(),
+                    "bytes": len(baseline_arm64),
+                    "identical_bytes": raw == baseline_arm64,
+                    "interleaved_bench": res.get("interleaved_bench"),
+                }
+        _emit_response(payload, args.json)
+        return
+
     adapter_key: str
     if args.cmd == "compile-spec":
         task = "spec_to_arm64"
@@ -1002,6 +1172,47 @@ def main() -> None:
                 baseline_arm64=baseline_arm64,
             )
 
+    # Automatic Stage-2 neural surgical `PATCH` rescue (Round 8/8.5 adapter) for x86_to_arm64 misses
+    patch_info = None
+    if (
+        (not res.get("verified"))
+        and (not getattr(args, "no_cegis", False))
+        and task == "x86_to_arm64"
+        and row.get("x86_64_asm")
+        and ADAPTERS["surgical_patch"].exists()
+        and inputs is not None
+        and expected is not None
+    ):
+        from mlx_compiler.surgical_patch import normalize_u32_words
+
+        top_cands = res.get("diagnostics", {}).get("top_candidates", [])
+        if top_cands and top_cands[0].get("u32_words"):
+            try:
+                draft_words = normalize_u32_words(top_cands[0]["u32_words"])
+            except ValueError:
+                draft_words = []
+            if draft_words:
+                del model  # free primary adapter before loading surgical_patch on unified memory
+                ff = top_cands[0].get("first_failure")
+                obs = (
+                    f"Verifier result: draft passed {top_cands[0].get('passed', 0)}/{top_cands[0].get('total', len(inputs))}; "
+                    f"first failure: {json.dumps(ff) if ff else 'mismatch'}."
+                )
+                pres, patch_info = run_surgical_patch_repair(
+                    draft_words=draft_words,
+                    x86_asm=str(row["x86_64_asm"]),
+                    observation=obs,
+                    draft_disasm=top_cands[0].get("disassembly"),
+                    inputs=inputs,
+                    expected=expected,
+                    baseline_arm64=baseline_arm64,
+                    n_samples=min(args.n, 8),
+                    temperature=0.80,
+                    quiet=args.json,
+                )
+                if pres.get("verified"):
+                    res = pres
+
     payload = {
         "status": "ok" if res.get("verified") else "no_verified_candidate",
         "verified": bool(res.get("verified")),
@@ -1011,6 +1222,7 @@ def main() -> None:
         "n_samples": args.n,
         "elapsed_ms": round(gen_ms, 1),
         "cegis_rescue": cegis_info,
+        "patch_repair": patch_info,
         "diagnostics": res.get("diagnostics", {}),
     }
 

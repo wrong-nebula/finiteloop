@@ -23,6 +23,10 @@ FiniteLoop translates `x86_64` leaf functions and plain-English specifications d
   --verify-c "uint64_t fn(uint64_t x0) { return x0 + 16; }" --n 4 --json
 ./anc compile-x86 \
   --c-code "uint64_t fn(uint64_t x0, uint64_t x1) { return (x0 ^ x1) + 7; }" --n 4 --json
+
+# Surgically PATCH a failing ARM64 draft against a C or x86_64 reference
+./anc patch-repair --draft-words "91003000 d65f03c0" \
+  --c-code "uint64_t fn(uint64_t x0) { return x0 + 16; }" --n 4 --json
 ```
 
 ### Mach-O `.o` Superoptimizer & Constant-Time Gate (`./anc-opt`, `./anc-cc`)

@@ -83,14 +83,102 @@ def convert_adapter(peft_dir: Path, out_dir: Path) -> dict:
     return mlx_cfg
 
 
+def convert_stacked_adapters(base_peft_dir: Path, delta_peft_dir: Path, out_dir: Path) -> dict:
+    """Mathematically exact stacking of two PEFT LoRAs (`W + s1*B1@A1 + s2*B2@A2`) into one MLX LoRA.
+
+    Uses `[s1*B1, s2*B2] @ [A1; A2] == s1*B1@A1 + s2*B2@A2` (zero approximation error) with `scale = 1.0`
+    (or common `scale = s1` when `s1 == s2`), avoiding duplicate base model weights on disk.
+    """
+    cfg1 = json.loads((base_peft_dir / "adapter_config.json").read_text())
+    cfg2 = json.loads((delta_peft_dir / "adapter_config.json").read_text())
+    r1, s1 = int(cfg1["r"]), float(cfg1["lora_alpha"]) / float(cfg1["r"])
+    r2, s2 = int(cfg2["r"]), float(cfg2["lora_alpha"]) / float(cfg2["r"])
+    out_scale = s1 if abs(s1 - s2) < 1e-6 else 1.0
+    m1 = 1.0 if abs(s1 - out_scale) < 1e-6 else (s1 / out_scale)
+    m2 = 1.0 if abs(s2 - out_scale) < 1e-6 else (s2 / out_scale)
+
+    def _read_clean(p: Path) -> dict[str, np.ndarray]:
+        out: dict[str, np.ndarray] = {}
+        with safe_open(str(p / "adapter_model.safetensors"), framework="numpy") as f:
+            for k in f.keys():
+                arr = f.get_tensor(k)
+                if arr.dtype != np.float32:
+                    arr = arr.astype(np.float32)
+                clean = k[len("base_model.model."):] if k.startswith("base_model.model.") else k
+                out[clean] = arr
+        return out
+
+    w1 = _read_clean(base_peft_dir)
+    w2 = _read_clean(delta_peft_dir)
+    keys = sorted(set(w1.keys()) | set(w2.keys()))
+
+    mlx_weights: dict[str, mx.array] = {}
+    max_layer = -1
+    module_keys: set[str] = set()
+
+    for clean in keys:
+        m = LAYER_RE.search(clean)
+        if m:
+            max_layer = max(max_layer, int(m.group(1)))
+            module_keys.add(m.group(2))
+        a1 = w1.get(clean)
+        a2 = w2.get(clean)
+        if clean.endswith(".lora_A.weight"):
+            # PEFT A: [r, in_dim] -> vstack -> [r1+r2, in_dim] -> transpose to MLX [in_dim, r1+r2]
+            if a1 is None:
+                a1 = np.zeros((r1, a2.shape[1]), dtype=np.float32)
+            if a2 is None:
+                a2 = np.zeros((r2, a1.shape[1]), dtype=np.float32)
+            comb = np.concatenate([a1, a2], axis=0)
+            mlx_key = clean[: -len(".lora_A.weight")] + ".lora_a"
+            mlx_weights[mlx_key] = mx.array(comb.T.astype(np.float16))
+        elif clean.endswith(".lora_B.weight"):
+            # PEFT B: [out_dim, r] -> hstack -> [out_dim, r1+r2] -> transpose to MLX [r1+r2, out_dim]
+            if a1 is None:
+                a1 = np.zeros((a2.shape[0], r1), dtype=np.float32)
+            if a2 is None:
+                a2 = np.zeros((a1.shape[0], r2), dtype=np.float32)
+            comb = np.concatenate([a1 * m1, a2 * m2], axis=1)
+            mlx_key = clean[: -len(".lora_B.weight")] + ".lora_b"
+            mlx_weights[mlx_key] = mx.array(comb.T.astype(np.float16))
+        else:
+            raise ValueError(f"Unexpected PEFT tensor key: {clean}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mx.save_safetensors(str(out_dir / "adapters.safetensors"), mlx_weights)
+    mlx_cfg = {
+        "fine_tune_type": "lora",
+        "num_layers": max_layer + 1,
+        "lora_parameters": {
+            "rank": r1 + r2,
+            "scale": out_scale,
+            "dropout": 0.0,
+            "keys": sorted(module_keys),
+        },
+        "source_base_peft_dir": str(base_peft_dir.name),
+        "source_delta_peft_dir": str(delta_peft_dir.name),
+        "base_model": cfg2.get("base_model_name_or_path", "Qwen/Qwen2.5-Coder-0.5B-Instruct"),
+    }
+    (out_dir / "adapter_config.json").write_text(json.dumps(mlx_cfg, indent=2))
+    print(
+        f"[stacked] {base_peft_dir.name} + {delta_peft_dir.name} -> {out_dir} | "
+        f"tensors={len(mlx_weights)} | layers={max_layer + 1} | r={r1 + r2}, scale={out_scale:.2f}"
+    )
+    return mlx_cfg
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--peft-dir", type=Path, default=None)
+    parser.add_argument("--base-peft-dir", type=Path, default=None, help="Optional warm-merged base PEFT adapter to stack exactly")
     parser.add_argument("--out-dir", type=Path, default=None)
     args = parser.parse_args()
 
     if args.peft_dir and args.out_dir:
-        convert_adapter(args.peft_dir, args.out_dir)
+        if args.base_peft_dir:
+            convert_stacked_adapters(args.base_peft_dir, args.peft_dir, args.out_dir)
+        else:
+            convert_adapter(args.peft_dir, args.out_dir)
         return
 
     defaults = [
