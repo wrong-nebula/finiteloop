@@ -508,11 +508,9 @@ def run_training(args: argparse.Namespace) -> None:
         report_to="none",
     )
     t0 = time.time()
-    sft_trainer = SFTTrainer(model=model, args=sft_cfg, train_dataset=sft_ds, processing_class=tok)
-    sft_trainer.train()
-    # Optional closed-form Woodbury null-space projection against Z3-verified anchor bank B_bg
-    if args.nullspace_anchors and args.nullspace_alpha > 0.0 and Path(args.nullspace_anchors).exists():
-        from mlx_compiler.nullspace_guard import collect_anchor_bank_torch, project_peft_lora_nullspace_torch
+    anchor_bank = None
+    if args.nullspace_anchors and (args.nullspace_lambda > 0.0 or args.nullspace_alpha > 0.0) and Path(args.nullspace_anchors).exists():
+        from mlx_compiler.nullspace_guard import collect_anchor_bank_torch
 
         anc_rows = _load_jsonl(Path(args.nullspace_anchors))[:512]
         anc_prompts = [_fmt_prompt(r["prompt"]) for r in anc_rows if r.get("prompt")]
@@ -521,12 +519,34 @@ def run_training(args: argparse.Namespace) -> None:
                 f"[exp70] Collecting B_bg null-space SVD basis on {len(anc_prompts)} Z3-verified anchors...",
                 flush=True,
             )
-            bank = collect_anchor_bank_torch(base_model, tok, anc_prompts, max_rank=64)
-            n_proj = project_peft_lora_nullspace_torch(sft_trainer.model, bank, alpha=args.nullspace_alpha)
-            print(
-                f"[exp70] Projected {n_proj} LoRA layers out of B_bg anchor subspace (alpha={args.nullspace_alpha})",
-                flush=True,
-            )
+            anchor_bank = collect_anchor_bank_torch(base_model, tok, anc_prompts, max_rank=64)
+
+    if anchor_bank and args.nullspace_lambda > 0.0:
+        from mlx_compiler.nullspace_guard import make_nullspace_sft_trainer_cls
+
+        NSSFTTrainer = make_nullspace_sft_trainer_cls()
+        print(f"[exp70] Training with live B_bg null-space penalty (lambda={args.nullspace_lambda})", flush=True)
+        sft_trainer = NSSFTTrainer(
+            model=model,
+            args=sft_cfg,
+            train_dataset=sft_ds,
+            processing_class=tok,
+            anchor_bank=anchor_bank,
+            lambda_bg=args.nullspace_lambda,
+        )
+    else:
+        sft_trainer = SFTTrainer(model=model, args=sft_cfg, train_dataset=sft_ds, processing_class=tok)
+    sft_trainer.train()
+
+    # Optional post-hoc closed-form Woodbury projection against Z3-verified anchor bank B_bg
+    if anchor_bank and args.nullspace_alpha > 0.0:
+        from mlx_compiler.nullspace_guard import project_peft_lora_nullspace_torch
+
+        n_proj = project_peft_lora_nullspace_torch(sft_trainer.model, anchor_bank, alpha=args.nullspace_alpha)
+        print(
+            f"[exp70] Projected {n_proj} LoRA layers out of B_bg anchor subspace (alpha={args.nullspace_alpha})",
+            flush=True,
+        )
 
     sft_trainer.model.save_pretrained(str(sft_dir))
     tok.save_pretrained(str(sft_dir))
@@ -673,7 +693,8 @@ def main() -> int:
     ap.add_argument("--eval-n", type=int, default=8)
     ap.add_argument("--eval-batch-size", type=int, default=16)
     ap.add_argument("--nullspace-anchors", default=None, help="Optional JSONL of Z3-verified anchor kernels (B_bg)")
-    ap.add_argument("--nullspace-alpha", type=float, default=0.0, help="Null-space projection strength in [0, 1]")
+    ap.add_argument("--nullspace-lambda", type=float, default=0.0, help="Training-time null-space penalty lambda (preferred)")
+    ap.add_argument("--nullspace-alpha", type=float, default=0.0, help="Optional post-hoc Woodbury projection alpha in [0, 1]")
     ap.add_argument("--dry-run-reward", action="store_true", help="CPU-only Z3 reward sanity check and exit")
     args = ap.parse_args()
 
