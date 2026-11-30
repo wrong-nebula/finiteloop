@@ -1,0 +1,46 @@
+# Secrets & environment
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# macOS / editors
+.DS_Store
+.vscode/
+.idea/
+
+# Compiled verifier binaries & temporary Mach-O outputs
+verifier/arm64_jit_verifier
+verifier/arm64_jit_verifier_ext
+*.dylib
+*.so
+
+# Studio build artifacts & synced wasm (auto-copied from node_modules/z3-solver on install/build)
+studio/node_modules/
+studio/dist/
+studio/tsconfig.tsbuildinfo
+studio/public/z3-built.js
+studio/public/z3-built.wasm
+studio/public/models/**/*.onnx
+studio/public/models/**/*.onnx_data
+
+# Large datasets, model weights, checkpoints, and archives (keep small reports/manifests tracked!)
+*.safetensors
+*.bin
+*.pt
+*.tar.gz
+*.tgz
+*.zip
+mlx_adapters/
+data/
+runs/
+!runs/upstream_crypto_audit_v2.json
+!runs/round6_t4/m1_z3_verified_round6_report.json
+!runs/round7_colab/m1_z3_verified_round7_report.json

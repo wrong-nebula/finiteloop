@@ -1,0 +1,14 @@
+{
+  "schema": "finiteloop-webgpu-model-v1",
+  "status": "scaffold_ready_for_export",
+  "model_id": "exp52-r6-x86-to-arm64-q4f16",
+  "base_model": "Qwen/Qwen2.5-Coder-0.5B-Instruct",
+  "adapter": "exp52_r6_x86_to_arm64",
+  "quantization": "q4f16",
+  "runtime": "@huggingface/transformers>=3.0 (WebGPU)",
+  "target_format": "u32_words",
+  "abi": "arm64-u64-reg",
+  "estimated_download_mb": 340,
+  "files": {},
+  "export_command": "python3 mlx_compiler/export_webgpu_onnx.py --out studio/public/models/exp52-q4f16"
+}

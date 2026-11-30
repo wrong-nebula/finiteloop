@@ -1,0 +1,28 @@
+{
+  "name": "finiteloop-studio",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "sync-z3": "node --input-type=module -e \"import fs from 'node:fs'; for (const f of ['z3-built.js','z3-built.wasm']) fs.copyFileSync('node_modules/z3-solver/build/'+f, 'public/'+f);\"",
+    "postinstall": "npm run sync-z3",
+    "predev": "npm run sync-z3",
+    "dev": "vite --port 4173",
+    "prebuild": "npm run sync-z3",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview --port 4173"
+  },
+  "dependencies": {
+    "lucide-react": "^0.469.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "z3-solver": "^4.13.4"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.6.3",
+    "vite": "^6.0.6"
+  }
+}

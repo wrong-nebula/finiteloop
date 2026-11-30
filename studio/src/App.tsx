@@ -1,0 +1,1154 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+import presetsRaw from './data/presets.json';
+import { disassembleArm64, parseWordsHex } from './engine/arm64Decoder';
+import { auditArm64Static, type AuditedLine, type StaticAuditSummary } from './engine/ctAudit';
+import { parseMachOObject, type MachOSymbol, type ParsedMachO } from './engine/macho';
+import { autoPatchMachOWithZ3, type MachOAutoPatchResult } from './engine/machoPatcher';
+import {
+  connectLocalBridge,
+  runBridgeDudect,
+  runBridgeOptMachO,
+  type BridgeDudectReceipt,
+  type BridgeHandshakeInfo,
+  type BridgeOptObjResult,
+} from './engine/localBridge';
+import { initZ3Wasm, proveArm64Equivalence, type ProofAbi, type ProofResult } from './engine/z3Prover';
+
+interface Preset {
+  id: string;
+  category: string;
+  title: string;
+  subtitle: string;
+  abi: ProofAbi;
+  inRw: boolean;
+  secretX2: boolean;
+  domainLabel: string;
+  m1Summary: string;
+  baselineLabel: string;
+  candidateLabel: string;
+  baselineWords: string;
+  candidateWords: string;
+  baselineDisasm?: string[];
+  candidateDisasm?: string[];
+  notes?: string;
+}
+
+const PRESETS = presetsRaw as Preset[];
+
+const SAMPLE_OBJECTS = [
+  { id: 'monocypher', label: 'monocypher_O2.o', url: './samples/monocypher_O2.o' },
+  { id: 'secp256k1', label: 'secp256k1_O2.o', url: './samples/secp256k1_O2.o' },
+  { id: 'tweetnacl', label: 'tweetnacl_O2.o', url: './samples/tweetnacl_O2.o' },
+  { id: 'tinyaes', label: 'tinyaes_O2.o', url: './samples/tinyaes_O2.o' },
+];
+
+function triggerDownload(data: Uint8Array | string, filename: string, mime: string) {
+  const blob =
+    typeof data === 'string'
+      ? new Blob([data], { type: mime })
+      : new Blob([data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer], {
+          type: mime,
+        });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const PRESET_OPTIONS: Record<string, string> = {
+  tweetnacl_vs_monocypher_16: 'TweetNaCl == Monocypher (verify16) — 2^256 equiv',
+  tweetnacl_verify32_superopt: 'TweetNaCl verify32 superopt — -54.5% / 1.39x M1',
+  monocypher_fe_cswap: 'Monocypher _fe_cswap — 384B -> 92B, 0 stack',
+  clang_o2_vs_o3_cswap_leak: 'Apple Clang 16 -O2 -> -O3 cswap — [! CT LEAK]',
+  tinyaes_sbox_vs_feataes: 'tiny-AES-c S-Box vs FEAT_AES — 16 S-BOX / 16.5x',
+  macos_ams_scalar_superopt: 'AppleMediaServices 2-bit switch — 2^384 / -25%',
+  neon_feat_sha3_xar: 'FEAT_SHA3 xar.2d fusion — 2^512 / -60%',
+  libsodium_verify32_neon: 'libsodium verify_32 -> NEON — 128B -> 40B, 70x M1',
+  secp256k1_scalar_cmov: 'Bitcoin secp256k1 scalar_cmov — 116B -> 40B, 1.73x',
+  mbedtls_ct_uint_lt: 'MbedTLS 3.6 ct_uint_lt FEAT_DIT — 36B -> 12B, 2.1x',
+};
+
+function safeParseAndAudit(hexStr: string): {
+  words: number[];
+  audit: StaticAuditSummary | null;
+  error: string | null;
+} {
+  try {
+    const words = parseWordsHex(hexStr);
+    if (words.length === 0) return { words: [], audit: null, error: 'empty word stream' };
+    const decoded = disassembleArm64(words);
+    return { words, audit: auditArm64Static(decoded), error: null };
+  } catch (e) {
+    return { words: [], audit: null, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+function mutateOneInstruction(words: number[]): string {
+  if (words.length < 2) return words.map((w) => w.toString(16).padStart(8, '0')).join(' ');
+  const copy = words.slice();
+  let idx = copy.length - 2;
+  const w = copy[idx] >>> 0;
+  if (((w & 0xffe00c00) >>> 0) === 0x5a800000 || ((w & 0xffe00c00) >>> 0) === 0x9a800000) {
+    copy[idx] = (w ^ 0x00001000) >>> 0;
+  } else if (((w & 0xffe00000) >>> 0) === 0xce800000) {
+    copy[idx] = (w ^ 0x00000400) >>> 0;
+  } else if ((w & 0x3b000000) === 0x39000000 || (w & 0x3a000000) === 0x28000000) {
+    const eorIdx = copy.findIndex(
+      (x) => ((x & 0x9f20fc00) >>> 0) === 0x2e201c00 || ((x & 0x9f20fc00) >>> 0) === 0x0e201c00,
+    );
+    idx = eorIdx >= 0 ? eorIdx : Math.max(0, copy.length - 3);
+    copy[idx] = (copy[idx] ^ 0x00400000) >>> 0;
+  } else {
+    copy[idx] = (w ^ 0x00000400) >>> 0;
+  }
+  return copy.map((x) => x.toString(16).padStart(8, '0')).join(' ');
+}
+
+function formatLineFlags(line: AuditedLine, isFormalSecretBranch: boolean): string {
+  const tags: string[] = [];
+  if (isFormalSecretBranch) tags.push('[! secret-br]');
+  for (const b of line.badges) {
+    if (b === 'SECRET-BRANCH' && !isFormalSecretBranch) tags.push('[! br]');
+    else if (b === 'SECRET-TABLE') tags.push('[! s-box]');
+    else if (b === 'VAR-TIME-DIV') tags.push('[! div]');
+    else if (b === 'STACK-SPILL') tags.push('stack');
+    else if (b === 'WIDEN-BLOAT') tags.push('widen');
+    else if (b === 'HW-CRYPTO') tags.push('[+ hw]');
+  }
+  return tags.join(' ');
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<'prover' | 'macho'>('prover');
+  const [selectedPresetId, setSelectedPresetId] = useState<string>(PRESETS[1].id);
+  const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
+
+  const activeIndex = useMemo(
+    () => Math.max(0, PRESETS.findIndex((p) => p.id === selectedPresetId)),
+    [selectedPresetId],
+  );
+  const activePreset = PRESETS[activeIndex] ?? PRESETS[0];
+
+  const [baselineLabel, setBaselineLabel] = useState(activePreset.baselineLabel);
+  const [candidateLabel, setCandidateLabel] = useState(activePreset.candidateLabel);
+  const [baselineHex, setBaselineHex] = useState(activePreset.baselineWords);
+  const [candidateHex, setCandidateHex] = useState(activePreset.candidateWords);
+  const [abi, setAbi] = useState<ProofAbi>(activePreset.abi);
+  const [inRw, setInRw] = useState<boolean>(activePreset.inRw);
+  const [secretX2, setSecretX2] = useState<boolean>(activePreset.secretX2);
+  const [isMutated, setIsMutated] = useState(false);
+
+  const [z3Status, setZ3Status] = useState<'loading' | 'ready' | 'solving' | 'error'>('loading');
+  const [proof, setProof] = useState<ProofResult | null>(null);
+  const runIdRef = useRef(0);
+
+  const [parsedObj, setParsedObj] = useState<ParsedMachO | null>(null);
+  const [machoError, setMachoError] = useState<string | null>(null);
+  const [selectedSymName, setSelectedSymName] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [loadingSample, setLoadingSample] = useState<string | null>(null);
+  const [patchResult, setPatchResult] = useState<MachOAutoPatchResult | null>(null);
+  const [patchingStatus, setPatchingStatus] = useState<string | null>(null);
+
+  // Optional Phase 2 Local Apple Silicon `./anc bridge` (Brain-vs-Hands)
+  const [bridge, setBridge] = useState<BridgeHandshakeInfo | null>(null);
+  const [bridgeStatus, setBridgeStatus] = useState<'idle' | 'connecting' | 'connected' | 'offline'>('idle');
+  const [bridgeBusy, setBridgeBusy] = useState<string | null>(null);
+  const [bridgeDudect, setBridgeDudect] = useState<BridgeDudectReceipt | null>(null);
+  const [bridgeOptRes, setBridgeOptRes] = useState<BridgeOptObjResult | null>(null);
+  const [bridgeError, setBridgeError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const baselineParsed = useMemo(() => safeParseAndAudit(baselineHex), [baselineHex]);
+  const candidateParsed = useMemo(() => safeParseAndAudit(candidateHex), [candidateHex]);
+
+  const runProof = useCallback(
+    async (opts: { bHex: string; cHex: string; abi: ProofAbi; inRw: boolean; secretX2: boolean }) => {
+      const myId = ++runIdRef.current;
+      const bp = safeParseAndAudit(opts.bHex);
+      const cp = safeParseAndAudit(opts.cHex);
+      if (bp.error || cp.error) {
+        setProof({
+          status: 'ERROR',
+          abi: opts.abi,
+          domain: opts.abi,
+          elapsedMs: 0,
+          z3Result: 'n/a',
+          summary: bp.error ?? cp.error ?? 'invalid hex words',
+          details: [],
+          baselinePaths: 0,
+          candidatePaths: 0,
+          secretBranches: [],
+          baselineSpBalanced: true,
+          candidateSpBalanced: true,
+        });
+        return;
+      }
+
+      setZ3Status('solving');
+      const res = await proveArm64Equivalence({
+        baselineWords: bp.words,
+        candidateWords: cp.words,
+        abi: opts.abi,
+        inRw: opts.inRw,
+        secretX2: opts.secretX2,
+      });
+      if (myId !== runIdRef.current) return;
+      setProof(res);
+      setZ3Status('ready');
+    },
+    [],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    initZ3Wasm()
+      .then(() => {
+        if (cancelled) return;
+        setZ3Status('ready');
+        void runProof({
+          bHex: activePreset.baselineWords,
+          cHex: activePreset.candidateWords,
+          abi: activePreset.abi,
+          inRw: activePreset.inRw,
+          secretX2: activePreset.secretX2,
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setZ3Status('error');
+        setProof({
+          status: 'ERROR',
+          abi: activePreset.abi,
+          domain: activePreset.domainLabel,
+          elapsedMs: 0,
+          z3Result: 'n/a',
+          summary: err instanceof Error ? err.message : 'failed to boot z3-wasm',
+          details: [],
+          baselinePaths: 0,
+          candidatePaths: 0,
+          secretBranches: [],
+          baselineSpBalanced: true,
+          candidateSpBalanced: true,
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const selectPreset = useCallback(
+    (preset: Preset) => {
+      setSelectedPresetId(preset.id);
+      setBaselineLabel(preset.baselineLabel);
+      setCandidateLabel(preset.candidateLabel);
+      setBaselineHex(preset.baselineWords);
+      setCandidateHex(preset.candidateWords);
+      setAbi(preset.abi);
+      setInRw(preset.inRw);
+      setSecretX2(preset.secretX2);
+      setIsMutated(false);
+      setBridgeDudect(null);
+      setBridgeError(null);
+      void runProof({
+        bHex: preset.baselineWords,
+        cHex: preset.candidateWords,
+        abi: preset.abi,
+        inRw: preset.inRw,
+        secretX2: preset.secretX2,
+      });
+    },
+    [runProof],
+  );
+
+  const handleInjectBug = () => {
+    if (candidateParsed.words.length < 2) return;
+    const mutated = mutateOneInstruction(candidateParsed.words);
+    setCandidateHex(mutated);
+    setIsMutated(true);
+    void runProof({
+      bHex: baselineHex,
+      cHex: mutated,
+      abi,
+      inRw,
+      secretX2,
+    });
+  };
+
+  const handleReset = () => selectPreset(activePreset);
+
+  const loadMachOBuffer = useCallback((buf: ArrayBuffer, filename: string) => {
+    try {
+      const parsed = parseMachOObject(buf, filename);
+      setParsedObj(parsed);
+      setMachoError(null);
+      setPatchResult(null);
+      setPatchingStatus(null);
+      const preferred =
+        parsed.symbols.find((s) => /_Cipher|verify|_fe_cswap/i.test(s.name)) ?? parsed.symbols[0] ?? null;
+      setSelectedSymName(preferred?.name ?? null);
+    } catch (err) {
+      setMachoError(err instanceof Error ? err.message : String(err));
+      setParsedObj(null);
+      setPatchResult(null);
+      setSelectedSymName(null);
+    }
+  }, []);
+
+  const handleAutoPatchMachO = useCallback(async () => {
+    if (!parsedObj || z3Status === 'loading') return;
+    setPatchingStatus('scanning leaf symbols with z3-wasm...');
+    setPatchResult(null);
+    setBridgeOptRes(null);
+    try {
+      const res = await autoPatchMachOWithZ3(parsedObj, (msg) => setPatchingStatus(msg));
+      setPatchResult(res);
+    } catch (err) {
+      setMachoError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPatchingStatus(null);
+    }
+  }, [parsedObj, z3Status]);
+
+  const handleConnectBridge = useCallback(async () => {
+    if (bridge) {
+      setBridge(null);
+      setBridgeStatus('idle');
+      setBridgeDudect(null);
+      setBridgeOptRes(null);
+      setBridgeError(null);
+      return;
+    }
+    setBridgeStatus('connecting');
+    setBridgeError(null);
+    try {
+      const hs = await connectLocalBridge();
+      setBridge(hs);
+      setBridgeStatus('connected');
+    } catch {
+      setBridge(null);
+      setBridgeStatus('offline');
+      setBridgeError('Local daemon not detected on 127.0.0.1:8765. Start with `./anc bridge`.');
+    }
+  }, [bridge]);
+
+  const handleRunBridgeDudect = useCallback(async () => {
+    if (!bridge || abi === 'audit_only') return;
+    setBridgeBusy('running native MAP_JIT + dudect on local Apple Silicon...');
+    setBridgeError(null);
+    try {
+      const rec = await runBridgeDudect(bridge, {
+        candidateWordsHex: candidateHex,
+        baselineWordsHex: baselineHex,
+        abi,
+        inRw,
+        secretX2,
+        name: activePreset.id,
+      });
+      setBridgeDudect(rec);
+    } catch (err) {
+      setBridgeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBridgeBusy(null);
+    }
+  }, [bridge, abi, candidateHex, baselineHex, inRw, secretX2, activePreset.id]);
+
+  const handleBridgeOptMachO = useCallback(async () => {
+    if (!bridge || !parsedObj) return;
+    setPatchingStatus('running local Apple Silicon ./anc opt + dudect...');
+    setBridgeOptRes(null);
+    setBridgeError(null);
+    try {
+      const res = await runBridgeOptMachO(bridge, parsedObj.filename, parsedObj.rawBytes, true);
+      setBridgeOptRes(res);
+    } catch (err) {
+      setBridgeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPatchingStatus(null);
+    }
+  }, [bridge, parsedObj]);
+
+  const loadSampleObj = useCallback(
+    async (url: string, label: string) => {
+      setLoadingSample(label);
+      setMachoError(null);
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${url}`);
+        const buf = await resp.arrayBuffer();
+        loadMachOBuffer(buf, label);
+      } catch (err) {
+        setMachoError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoadingSample(null);
+      }
+    },
+    [loadMachOBuffer],
+  );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) {
+        return;
+      }
+      if (e.key === '1') setActiveTab('prover');
+      else if (e.key === '2') setActiveTab('macho');
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'macho' && !parsedObj && !loadingSample) {
+      void loadSampleObj(SAMPLE_OBJECTS[0].url, SAMPLE_OBJECTS[0].label);
+    }
+  }, [activeTab, parsedObj, loadingSample, loadSampleObj]);
+
+  const handleFileDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    loadMachOBuffer(await file.arrayBuffer(), file.name);
+  };
+
+  const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    loadMachOBuffer(await file.arrayBuffer(), file.name);
+  };
+
+  const sendSymbolToProver = (sym: MachOSymbol, target: 'baseline' | 'candidate') => {
+    const label = `${parsedObj?.filename ?? 'obj'}::${sym.name} (${sym.size}B)`;
+    if (target === 'baseline') {
+      setBaselineLabel(label);
+      setBaselineHex(sym.wordsHex);
+    } else {
+      setCandidateLabel(label);
+      setCandidateHex(sym.wordsHex);
+    }
+    const nextAbi: ProofAbi = abi === 'audit_only' ? 'mem64' : abi;
+    setAbi(nextAbi);
+    setActiveTab('prover');
+    void runProof({
+      bHex: target === 'baseline' ? sym.wordsHex : baselineHex,
+      cHex: target === 'candidate' ? sym.wordsHex : candidateHex,
+      abi: nextAbi,
+      inRw,
+      secretX2,
+    });
+  };
+
+  const baseBytes = baselineParsed.audit?.bytes ?? 0;
+  const candBytes = candidateParsed.audit?.bytes ?? 0;
+  const sizeDeltaPct = baseBytes > 0 ? ((candBytes - baseBytes) / baseBytes) * 100 : 0;
+
+  const baseSecretOffs = useMemo(
+    () => new Set(proof?.secretBranches.filter((b) => b.side === 'baseline').map((b) => b.offset) ?? []),
+    [proof],
+  );
+  const candSecretOffs = useMemo(
+    () => new Set(proof?.secretBranches.filter((b) => b.side === 'candidate').map((b) => b.offset) ?? []),
+    [proof],
+  );
+
+  const machoAudits = useMemo(() => {
+    if (!parsedObj) return new Map<string, StaticAuditSummary>();
+    const map = new Map<string, StaticAuditSummary>();
+    for (const sym of parsedObj.symbols) {
+      map.set(sym.name, auditArm64Static(disassembleArm64(sym.words)));
+    }
+    return map;
+  }, [parsedObj]);
+
+  const selectedMachOSym = useMemo(
+    () => parsedObj?.symbols.find((s) => s.name === selectedSymName) ?? null,
+    [parsedObj, selectedSymName],
+  );
+  const selectedMachOAudit = selectedMachOSym ? machoAudits.get(selectedMachOSym.name) ?? null : null;
+
+  const hasAlert =
+    proof?.status === 'COUNTEREXAMPLE' ||
+    proof?.status === 'ERROR' ||
+    (proof?.secretBranches.length ?? 0) > 0;
+
+  const verdictStamp = !proof
+    ? '[booting]'
+    : proof.status === 'PROVED' && proof.secretBranches.length === 0
+      ? '[proved · unsat]'
+      : proof.status === 'PROVED' && proof.secretBranches.length > 0
+        ? '[! equiv · secret branch]'
+        : proof.status === 'COUNTEREXAMPLE'
+          ? '[! refuted · sat]'
+          : proof.status === 'UNSUPPORTED'
+            ? '[static isa audit]'
+            : '[! error]';
+
+  return (
+    <div className="shell">
+      <header className="topbar">
+        <div className="brand">
+          <h1 className="brand-name">finiteloop // studio</h1>
+          <span className="brand-meta">arm64 · z3-wasm</span>
+        </div>
+
+        <nav className="nav-tabs" role="tablist" aria-label="Workspace mode">
+          <button
+            className={`nav-tab ${activeTab === 'prover' ? 'active' : ''}`}
+            onClick={() => setActiveTab('prover')}
+            role="tab"
+            aria-selected={activeTab === 'prover'}
+          >
+            [1] prover
+          </button>
+          <button
+            className={`nav-tab ${activeTab === 'macho' ? 'active' : ''}`}
+            onClick={() => setActiveTab('macho')}
+            role="tab"
+            aria-selected={activeTab === 'macho'}
+          >
+            [2] mach-o .o
+          </button>
+        </nav>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <button
+            className="btn btn-ghost"
+            style={{ fontSize: 11.5, padding: '3px 8px' }}
+            onClick={() => void handleConnectBridge()}
+            title="Optional local Apple Silicon bridge (`./anc bridge` on 127.0.0.1:8765) for live MAP_JIT + dudect"
+          >
+            {bridgeStatus === 'connecting'
+              ? 'm1 bridge [probing]'
+              : bridge
+                ? `m1 bridge [${bridge.chip_isa.toLowerCase()} · connected]`
+                : bridgeStatus === 'offline'
+                  ? 'm1 bridge [offline · retry]'
+                  : 'm1 bridge [connect]'}
+          </button>
+          <div className={`engine-status ${z3Status === 'solving' || z3Status === 'loading' ? 'busy' : ''}`}>
+            z3 4.16{' '}
+            {z3Status === 'loading'
+              ? '[booting]'
+              : z3Status === 'solving'
+                ? '[solving]'
+                : z3Status === 'ready'
+                  ? '[ready]'
+                  : '[err]'}
+          </div>
+        </div>
+      </header>
+
+      {activeTab === 'prover' ? (
+        <>
+          {/* Single clean preset bar + primary actions */}
+          <div className="preset-bar">
+            <div className="preset-picker">
+              <label className="field-label" htmlFor="preset-select">
+                preset ({activeIndex + 1}/{PRESETS.length}):
+              </label>
+              <select
+                id="preset-select"
+                className="preset-select"
+                value={selectedPresetId}
+                onChange={(e) => {
+                  const found = PRESETS.find((p) => p.id === e.target.value);
+                  if (found) selectPreset(found);
+                }}
+              >
+                {PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {PRESET_OPTIONS[p.id] ?? p.title}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="action-row">
+              <button
+                className="btn btn-primary"
+                disabled={z3Status === 'solving' || z3Status === 'loading'}
+                onClick={() => void runProof({ bHex: baselineHex, cHex: candidateHex, abi, inRw, secretX2 })}
+              >
+                re-prove
+              </button>
+              {abi !== 'audit_only' && (
+                <button
+                  className="btn"
+                  disabled={z3Status === 'solving' || z3Status === 'loading'}
+                  onClick={handleInjectBug}
+                >
+                  inject 1-bit bug
+                </button>
+              )}
+              {bridge && abi !== 'audit_only' && (
+                <button
+                  className="btn"
+                  disabled={bridgeBusy !== null}
+                  onClick={() => void handleRunBridgeDudect()}
+                >
+                  {bridgeBusy ? 'measuring m1...' : 'live m1 dudect'}
+                </button>
+              )}
+              {isMutated && (
+                <button className="btn btn-ghost" onClick={handleReset}>
+                  reset
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Calm Verdict Surface */}
+          <section className={`verdict-box ${hasAlert ? 'alert' : ''}`} aria-live="polite">
+            <div className="verdict-head">
+              <span className={`verdict-tag ${!hasAlert && proof?.status !== 'PROVED' ? 'muted' : ''}`}>
+                {verdictStamp}
+              </span>
+              {isMutated && <span className="verdict-tag muted">[mutated]</span>}
+              <h2 className="verdict-title">
+                {proof ? proof.summary.replace(/`/g, '') : 'Initializing Z3 WebAssembly runtime...'}
+              </h2>
+            </div>
+
+            <p className="verdict-note">
+              {proof?.status === 'COUNTEREXAMPLE'
+                ? 'Z3-Wasm disproved equivalence across the full bit-vector domain and synthesized a concrete failing input.'
+                : (activePreset.notes ?? activePreset.subtitle).replace(/`/g, '')}
+            </p>
+
+            {proof?.counterexample && (
+              <div className="witness-box">
+                <div className="witness-head">! z3 counterexample (sat witness)</div>
+                <div className="witness-grid">
+                  {proof.counterexample.inputs.map((inp) => (
+                    <div key={inp.label} className="witness-line">
+                      {inp.label}: <strong>{inp.value}</strong>
+                    </div>
+                  ))}
+                  <div className="witness-line">
+                    baseline: <strong>{proof.counterexample.baselineOut}</strong>
+                  </div>
+                  <div className="witness-line">
+                    candidate: <strong>{proof.counterexample.candidateOut}</strong>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {proof && proof.secretBranches.length > 0 && (
+              <div className="witness-box">
+                <div className="witness-head">
+                  ! secret-dependent branch ({proof.secretBranches.length})
+                </div>
+                {proof.secretBranches.map((sb, i) => (
+                  <div key={i} className="witness-line">
+                    {sb.side} @ 0x{sb.offset.toString(16).padStart(3, '0')}{' '}
+                    <strong>{sb.disasm.replace(/\t/g, ' ')}</strong> — {sb.witness}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {bridgeError && (
+              <div className="witness-box">
+                <div className="witness-head">! local m1 bridge</div>
+                <div className="witness-line">{bridgeError}</div>
+              </div>
+            )}
+
+            {bridgeDudect && (
+              <div className="witness-box">
+                <div className="witness-head">
+                  [{bridgeDudect.scope}] · {bridgeDudect.verdict} · {bridgeDudect.silicon}
+                </div>
+                <div className="witness-line">
+                  dudect |t| ={' '}
+                  <strong>
+                    {bridgeDudect.welch_t !== null ? Math.abs(bridgeDudect.welch_t).toFixed(2) : 'n/a'}
+                  </strong>{' '}
+                  ({bridgeDudect.ct_silicon_pass ? 'PASS < 4.5' : 'FAIL'}) · z3{' '}
+                  <strong>{bridgeDudect.z3_proved ? 'UNSAT' : 'n/a'}</strong> · cert{' '}
+                  {bridgeDudect.certificate_sha256.slice(0, 12)} · {bridgeDudect.elapsed_ms.toFixed(0)}ms
+                </div>
+              </div>
+            )}
+
+            <div className="spec-line">
+              <span className="spec-kv">
+                <span className="spec-k">z3</span>
+                <span className="spec-v">
+                  {proof ? `${proof.elapsedMs.toFixed(1)}ms (${proof.z3Result})` : '—'}
+                </span>
+              </span>
+              <span className="spec-kv">
+                <span className="spec-k">size</span>
+                <span className="spec-v">
+                  {baseBytes}B -&gt; {candBytes}B ({sizeDeltaPct > 0 ? '+' : ''}
+                  {sizeDeltaPct.toFixed(1)}%)
+                </span>
+              </span>
+              <span className="spec-kv">
+                <span className="spec-k">domain</span>
+                <span className="spec-v">{proof?.domain ?? activePreset.domainLabel}</span>
+              </span>
+              <span className="spec-kv">
+                <span className="spec-k">m1</span>
+                <span className="spec-v">{activePreset.m1Summary.replace(/`/g, '')}</span>
+              </span>
+            </div>
+          </section>
+
+          {/* Progressive disclosure toggle for raw hex & ABI options */}
+          <div className="advanced-bar">
+            <button className="btn btn-ghost" onClick={() => setShowAdvanced((v) => !v)}>
+              {showAdvanced ? '[-] hide raw hex & abi' : '[+] raw hex & abi options'}
+            </button>
+            <span>
+              {proof && proof.abi !== 'audit_only'
+                ? `paths ${proof.baselinePaths}/${proof.candidatePaths} · ${
+                    proof.baselineSpBalanced && proof.candidateSpBalanced ? 'sp balanced' : 'sp unbalanced'
+                  }`
+                : 'static isa audit'}
+            </span>
+          </div>
+
+          {showAdvanced && (
+            <div className="advanced-controls">
+              <label htmlFor="abi-select">abi:</label>
+              <select
+                id="abi-select"
+                className="select-mono"
+                value={abi}
+                onChange={(e) => setAbi(e.target.value as ProofAbi)}
+              >
+                <option value="mem64">mem64 (x0/x1 64B + sp)</option>
+                <option value="scalar">scalar (x0..x5 -&gt; x0)</option>
+                <option value="neon">neon (v0..v3 -&gt; v0)</option>
+                <option value="audit_only">static-isa-only</option>
+              </select>
+              {abi === 'mem64' && (
+                <>
+                  <label className="check-mono">
+                    <input type="checkbox" checked={inRw} onChange={(e) => setInRw(e.target.checked)} />
+                    in_rw
+                  </label>
+                  <label className="check-mono">
+                    <input type="checkbox" checked={secretX2} onChange={(e) => setSecretX2(e.target.checked)} />
+                    secret_x2
+                  </label>
+                </>
+              )}
+              <button className="btn btn-ghost" onClick={handleReset}>
+                reset preset
+              </button>
+            </div>
+          )}
+
+          {/* Airy Side-by-Side ARM64 Disassembly */}
+          <div className="split-grid">
+            <DisasmPane
+              title={baselineLabel}
+              hexValue={baselineHex}
+              onHexChange={(v) => setBaselineHex(v)}
+              showHex={showAdvanced}
+              audit={baselineParsed.audit}
+              parseError={baselineParsed.error}
+              secretBranchOffs={baseSecretOffs}
+            />
+            <DisasmPane
+              title={candidateLabel}
+              hexValue={candidateHex}
+              onHexChange={(v) => {
+                setCandidateHex(v);
+                setIsMutated(true);
+              }}
+              showHex={showAdvanced}
+              audit={candidateParsed.audit}
+              parseError={candidateParsed.error}
+              secretBranchOffs={candSecretOffs}
+              sizeDeltaPct={sizeDeltaPct}
+            />
+          </div>
+        </>
+      ) : (
+        <section>
+          <div
+            className={`drop-box ${isDragging ? 'dragging' : ''}`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={(e) => void handleFileDrop(e)}
+          >
+            <div>
+              <div style={{ fontWeight: 500, color: 'var(--ink-strong)' }}>
+                Drop an ARM64 Mach-O .o file (parsed locally in browser)
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                Inspects __TEXT,__text symbols for secret branches, S-box loads, udiv, and stack spills.
+              </div>
+            </div>
+
+            <div className="action-row">
+              <button className="btn btn-primary" onClick={() => fileInputRef.current?.click()}>
+                open .o file
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".o"
+                style={{ display: 'none' }}
+                onChange={(e) => void handleFileInput(e)}
+              />
+              {SAMPLE_OBJECTS.map((s) => (
+                <button
+                  key={s.id}
+                  className="btn"
+                  disabled={loadingSample !== null}
+                  onClick={() => void loadSampleObj(s.url, s.label)}
+                >
+                  {loadingSample === s.label ? '...' : s.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {machoError && (
+            <div className="witness-box" style={{ marginBottom: 18 }}>
+              <div className="witness-head">! mach-o parse error</div>
+              <div className="witness-line">{machoError}</div>
+            </div>
+          )}
+
+          {parsedObj && (
+            <>
+              {/* In-Browser Z3-Wasm Mach-O Auto-Patcher Strip */}
+              <div className="verdict-box" style={{ marginBottom: 18 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                  }}
+                >
+                  <div>
+                    <div className="verdict-head" style={{ marginBottom: 2 }}>
+                      <span className="verdict-tag">
+                        {patchingStatus
+                          ? '[z3 patching]'
+                          : patchResult && patchResult.patched.length > 0
+                            ? `[patched ${patchResult.patched.length} sym${patchResult.patched.length === 1 ? '' : 's'} · -${patchResult.totalSavedBytes}B]`
+                            : patchResult
+                              ? '[0 patchable wins]'
+                              : '[in-browser binary rewriter]'}
+                      </span>
+                      <span className="verdict-title">
+                        {patchingStatus ??
+                          (patchResult && patchResult.patched.length > 0
+                            ? `${patchResult.outputFilename} verified bit-exact by Z3-Wasm in ${patchResult.totalElapsedMs.toFixed(0)}ms`
+                            : patchResult
+                              ? `Scanned ${patchResult.scannedSymbols} reloc-free leaves in ${patchResult.totalElapsedMs.toFixed(0)}ms; no smaller CT template matched.`
+                              : `Scan ${parsedObj.filename} leaf symbols, formally prove replacements in Z3-Wasm, and download a patched .o`)}
+                      </span>
+                    </div>
+                    {patchResult && patchResult.patched.length > 0 && (
+                      <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 4 }}>
+                        {patchResult.patched
+                          .map((p) => `${p.symbol} (${p.oldBytes}B -> ${p.newBytes}B, ${p.deltaPct.toFixed(1)}%)`)
+                          .join(' · ')}{' '}
+                        · sha256 {patchResult.outputSha256.slice(0, 12)}
+                      </div>
+                    )}
+                    {bridgeOptRes && (
+                      <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 4 }}>
+                        [{bridgeOptRes.scope}] · patched {bridgeOptRes.patchedSymbols} sym(s) · -{bridgeOptRes.savedBytes}B ·
+                        sha256 {bridgeOptRes.outputSha256.slice(0, 12)}
+                      </div>
+                    )}
+                    {bridgeError && (
+                      <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 4 }}>
+                        ! {bridgeError}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="action-row">
+                    <button
+                      className="btn btn-primary"
+                      disabled={patchingStatus !== null || z3Status === 'loading'}
+                      onClick={() => void handleAutoPatchMachO()}
+                    >
+                      {patchingStatus ? 'proving...' : 'auto-patch with z3'}
+                    </button>
+                    {bridge && (
+                      <button
+                        className="btn"
+                        disabled={patchingStatus !== null}
+                        onClick={() => void handleBridgeOptMachO()}
+                      >
+                        m1 opt + dudect
+                      </button>
+                    )}
+                    {bridgeOptRes && (
+                      <>
+                        <button
+                          className="btn"
+                          onClick={() =>
+                            triggerDownload(
+                              bridgeOptRes.outputBytes,
+                              bridgeOptRes.outputFilename,
+                              'application/octet-stream',
+                            )
+                          }
+                        >
+                          download m1 {bridgeOptRes.outputFilename}
+                        </button>
+                        <button
+                          className="btn btn-ghost"
+                          onClick={() =>
+                            triggerDownload(
+                              bridgeOptRes.manifestJson,
+                              `${bridgeOptRes.outputFilename}.m1-cert.json`,
+                              'application/json',
+                            )
+                          }
+                        >
+                          m1-cert.json
+                        </button>
+                      </>
+                    )}
+                    {patchResult?.patchedBytes && (
+                      <>
+                        <button
+                          className="btn"
+                          onClick={() =>
+                            triggerDownload(
+                              patchResult.patchedBytes!,
+                              patchResult.outputFilename,
+                              'application/octet-stream',
+                            )
+                          }
+                        >
+                          download {patchResult.outputFilename}
+                        </button>
+                        <button
+                          className="btn btn-ghost"
+                          onClick={() =>
+                            triggerDownload(
+                              patchResult.manifestJson,
+                              `${patchResult.outputFilename}.proof.json`,
+                              'application/json',
+                            )
+                          }
+                        >
+                          proof.json
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="macho-grid">
+                <div className="sym-col">
+                  <div className="pane-head">
+                    <span className="pane-label">{parsedObj.filename}</span>
+                    <span className="pane-stats">
+                      {parsedObj.symbols.length} syms · {(parsedObj.textSize / 1024).toFixed(1)}KB
+                    </span>
+                  </div>
+                  <div className="sym-scroll">
+                    {parsedObj.symbols.map((sym) => {
+                      const aud = machoAudits.get(sym.name);
+                      const active = selectedSymName === sym.name;
+                      const patchedRec = patchResult?.patched.find((p) => p.symbol === sym.name);
+                      const flags: string[] = [];
+                      if (patchedRec) {
+                        flags.push(`patched ${patchedRec.deltaPct.toFixed(0)}%`);
+                      } else {
+                        if ((aud?.tableLoads ?? 0) > 0) flags.push(`${aud!.tableLoads} s-box`);
+                        if ((aud?.varTimeDivs ?? 0) > 0) flags.push(`${aud!.varTimeDivs} div`);
+                        if ((aud?.branches ?? 0) > 0) flags.push(`${aud!.branches} br`);
+                      }
+                      const tag = patchedRec
+                        ? `[+ ${flags[0]}]`
+                        : flags.length > 0
+                          ? `[! ${flags.join(', ')}]`
+                          : 'ok';
+                      return (
+                        <button
+                          key={sym.name}
+                          className={`sym-row ${active ? 'active' : ''}`}
+                          onClick={() => setSelectedSymName(sym.name)}
+                        >
+                          <span className="sym-name">{sym.name}</span>
+                          <span className="sym-meta">
+                            {sym.size}B · {tag}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="pane">
+                  {selectedMachOSym && selectedMachOAudit ? (
+                    <>
+                      <div className="pane-head">
+                        <div>
+                          <span className="pane-label">{selectedMachOSym.name}</span>{' '}
+                          <span className="pane-stats">
+                            {selectedMachOSym.size}B · {selectedMachOSym.words.length} insns
+                          </span>
+                        </div>
+                        <div className="action-row">
+                          <button className="btn" onClick={() => sendSymbolToProver(selectedMachOSym, 'baseline')}>
+                            -&gt; baseline
+                          </button>
+                          <button
+                            className="btn btn-primary"
+                            onClick={() => sendSymbolToProver(selectedMachOSym, 'candidate')}
+                          >
+                            -&gt; candidate
+                          </button>
+                        </div>
+                      </div>
+                      <div className="disasm-scroll" style={{ maxHeight: 500 }}>
+                        {selectedMachOAudit.lines.map((line) => (
+                          <AsmLine
+                            key={line.offset}
+                            line={line}
+                            showHex={false}
+                            isFormalSecretBranch={false}
+                          />
+                        ))}
+                      </div>
+                    </>
+                  ) : (
+                    <div style={{ padding: 24, color: 'var(--ink-muted)' }}>Select a symbol to inspect.</div>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+        </section>
+      )}
+
+      <footer className="footer">
+        <span>finiteloop // apple silicon arm64 studio</span>
+        <span>100% local · z3-wasm smt · UPSTREAM_CRYPTO_AUDIT.md</span>
+      </footer>
+    </div>
+  );
+}
+
+function DisasmPane({
+  title,
+  hexValue,
+  onHexChange,
+  showHex,
+  audit,
+  parseError,
+  secretBranchOffs,
+  sizeDeltaPct,
+}: {
+  title: string;
+  hexValue: string;
+  onHexChange: (v: string) => void;
+  showHex: boolean;
+  audit: StaticAuditSummary | null;
+  parseError: string | null;
+  secretBranchOffs: Set<number>;
+  sizeDeltaPct?: number;
+}) {
+  const statusTag = !audit
+    ? ''
+    : audit.tableLoads > 0
+      ? `[! ${audit.tableLoads} s-box]`
+      : secretBranchOffs.size > 0
+        ? '[! secret-br]'
+        : audit.hwCryptoOps > 0
+          ? '[+ hw]'
+          : audit.branches === 0
+            ? 'ct-clean'
+            : `${audit.branches} br`;
+
+  return (
+    <div className="pane">
+      <div className="pane-head">
+        <span className="pane-label">{title}</span>
+        <span className="pane-stats">
+          {audit ? `${audit.bytes}B · ${audit.insns}i` : ''}
+          {sizeDeltaPct !== undefined && sizeDeltaPct < -0.5 ? ` (${sizeDeltaPct.toFixed(1)}%)` : ''}{' '}
+          · {statusTag}
+        </span>
+      </div>
+
+      {showHex && (
+        <div className="hex-drawer">
+          <div className="hex-caption">
+            <span>raw u32 words (little-endian)</span>
+            {parseError && <span>! {parseError}</span>}
+          </div>
+          <textarea
+            className="hex-input"
+            value={hexValue}
+            onChange={(e) => onHexChange(e.target.value)}
+            spellCheck={false}
+            aria-label={`${title} ARM64 hex words`}
+          />
+        </div>
+      )}
+
+      <div className="disasm-scroll">
+        {audit?.lines.map((line) => (
+          <AsmLine
+            key={line.offset}
+            line={line}
+            showHex={showHex}
+            isFormalSecretBranch={secretBranchOffs.has(line.offset)}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function AsmLine({
+  line,
+  showHex,
+  isFormalSecretBranch,
+}: {
+  line: AuditedLine;
+  showHex: boolean;
+  isFormalSecretBranch: boolean;
+}) {
+  const isCritical = isFormalSecretBranch || line.severity === 'critical';
+  const rowClass = [
+    'asm-row',
+    showHex ? 'with-hex' : '',
+    isCritical ? 'critical' : line.severity === 'hw' ? 'hw' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return (
+    <div className={rowClass} title={line.tooltip}>
+      <span className="asm-off">{line.offset.toString(16).padStart(3, '0')}</span>
+      {showHex && <span className="asm-hex">{line.hex}</span>}
+      <span className="asm-mnem">{line.mnemonic}</span>
+      <span className="asm-ops">{line.operands}</span>
+      <span className="asm-flag">{formatLineFlags(line, isFormalSecretBranch)}</span>
+    </div>
+  );
+}

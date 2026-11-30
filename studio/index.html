@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>finiteloop // studio</title>
+    <script>
+      // Automatic COOP/COEP fallback for GitHub Pages and static hosts without custom headers.
+      if (!window.crossOriginIsolated && 'serviceWorker' in navigator && location.protocol === 'https:') {
+        navigator.serviceWorker.register('./coi-serviceworker.js').then((reg) => {
+          if (reg.active && !sessionStorage.getItem('coi-reloaded')) {
+            sessionStorage.setItem('coi-reloaded', '1');
+            location.reload();
+          } else {
+            reg.addEventListener('updatefound', () => {
+              const sw = reg.installing;
+              if (!sw) return;
+              sw.addEventListener('statechange', () => {
+                if (sw.state === 'activated' && !sessionStorage.getItem('coi-reloaded')) {
+                  sessionStorage.setItem('coi-reloaded', '1');
+                  location.reload();
+                }
+              });
+            });
+          }
+        }).catch(() => {});
+      }
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script src="./z3-built.js"></script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

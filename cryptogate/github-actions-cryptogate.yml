@@ -1,0 +1,47 @@
+# Drop-in GitHub Actions CI Gate for Apple Silicon Constant-Time Cryptographic Kernels
+# Copy to `.github/workflows/cryptogate.yml` in your repository.
+name: CryptoGate Constant-Time Certification (Apple Silicon)
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  cryptogate-audit:
+    runs-on: macos-15 # Native Apple Silicon runner (M-series ARM64)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python & Z3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install CryptoGate dependencies
+        run: |
+          pip install --quiet z3-solver
+          clang -O2 -arch arm64 verifier/arm64_jit_verifier.c -o verifier/arm64_jit_verifier
+          clang -O2 -arch arm64 verifier/neon_jit_verifier.c -o verifier/neon_jit_verifier
+          clang -O2 -arch arm64 verifier/extended_jit_verifier.c -o verifier/extended_jit_verifier
+
+      - name: Compile cryptographic object under test
+        run: |
+          clang -O2 -arch arm64 -fno-stack-protector -fno-builtin \
+            -c path/to/your_crypto_kernels.c -o build/crypto_kernels.o
+
+      - name: Run CryptoGate 3-Layer CT Gate (Z3 Taint+Bounds + Live dudect + SHA-256 Cert)
+        run: |
+          mkdir -p artifacts
+          ./anc cryptogate audit \
+            --obj build/crypto_kernels.o \
+            --abi mem64 \
+            --cert-out artifacts/cryptogate-cert.json \
+            --json
+
+      - name: Upload CryptoGate CT Certificate
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cryptogate-ct-certificate
+          path: artifacts/cryptogate-cert.json

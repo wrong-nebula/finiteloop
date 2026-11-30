@@ -1,0 +1,3 @@
+#!/bin/sh
+# Standalone Apple Silicon CryptoGate CLI wrapper (`./cryptogate`)
+exec python3 "$(dirname "$0")/cryptogate/cli.py" "$@"

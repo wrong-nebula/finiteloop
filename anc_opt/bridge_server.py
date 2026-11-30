@@ -1,0 +1,401 @@
+"""CryptoGate Studio Phase 2 — Local Apple Silicon `./anc bridge` Daemon (`anc_opt/bridge_server.py`).
+
+Implements the `nanocode`-inspired Brain-vs-Hands local bridge:
+  - Browser CryptoGate Studio (Z3-Wasm) = Brain
+  - Local Apple Silicon `./anc bridge` (`127.0.0.1:8765`) = Hand
+
+Endpoints:
+  GET  /handshake  -> BridgeHandshake (`protocol_version`, `catalog_sha256`, `max_frame_bytes`, `chip_isa`, `methods`)
+  POST /dudect     -> Live native Apple Silicon MAP_JIT + dudect Welch's t-test + Z3 proof (`cryptogate-cert-v1`)
+  POST /opt-obj    -> SHA-256-verified Mach-O `.o` in-place optimization + optional hardware dudect (`anc-opt-manifest-v1`)
+  POST /compile    -> Offline MLX `exp52`/`exp51` synthesis (capped at n<=4 for Mac resource hygiene) + MAP_JIT + Z3
+
+Security & Reliability Guardrails:
+  - Strictly binds to `127.0.0.1` only (never exposed to LAN).
+  - Enforces `BridgeHandshake.check_client_admission(...)` version & catalog fencing.
+  - Validates Mach-O `.o` frame size + SHA-256 + magic BEFORE touching disk or `MAP_JIT`.
+  - Tracks `request_id` in `BridgeRequestLedger` to enforce `uncertain_do_not_replay`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import struct
+import sys
+import tempfile
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from anc_opt.bridge_protocol import (
+    BRIDGE_PROTOCOL_VERSION,
+    DEFAULT_MAX_FRAME_BYTES,
+    BridgeHandshake,
+    BridgeRequestLedger,
+    compute_bridge_catalog_sha256,
+    verify_framed_object_payload,
+)
+from anc_opt.optimizer import optimize_object_file
+from cryptogate.engine import _detect_chip, audit_kernel
+
+BRIDGE_METHODS = ["compile", "dudect", "handshake", "opt_obj"]
+MAX_BRIDGE_MLX_N = 4  # Strict Mac resource hygiene cap
+
+
+def _parse_u32_words_to_bytes(words_hex: str) -> bytes:
+    toks = [t for t in words_hex.replace(",", " ").replace("\n", " ").split() if t]
+    if not toks:
+        raise ValueError("Empty ARM64 u32_words")
+    out = bytearray()
+    for t in toks:
+        s = t[2:] if t.lower().startswith("0x") else t
+        if len(s) != 8:
+            raise ValueError(f"Expected 8-hex-digit ARM64 word, got {t!r}")
+        out.extend(struct.pack("<I", int(s, 16)))
+    return bytes(out)
+
+
+def _check_mlx_ready() -> bool:
+    try:
+        import mlx_lm  # noqa: F401
+
+        return (ROOT / "mlx_adapters" / "exp52_r6_x86_to_arm64").exists()
+    except Exception:
+        return False
+
+
+class AncBridgeState:
+    def __init__(self, *, max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES) -> None:
+        self.chip = _detect_chip()
+        self.mlx_ready = _check_mlx_ready()
+        self.handshake = BridgeHandshake(
+            protocol_version=BRIDGE_PROTOCOL_VERSION,
+            catalog_sha256=compute_bridge_catalog_sha256(BRIDGE_METHODS),
+            max_frame_bytes=max_frame_bytes,
+            chip_isa=self.chip,
+            methods=tuple(sorted(BRIDGE_METHODS)),
+        )
+        self.ledger = BridgeRequestLedger()
+        self.lock = threading.Lock()
+
+
+def make_bridge_handler(state: AncBridgeState):
+    class BridgeHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            # Quiet structured stderr logging
+            sys.stderr.write(f"[anc-bridge] {self.address_string()} {fmt % args}\n")
+
+        def _send_cors_headers(self) -> None:
+            origin = self.headers.get("Origin") or "*"
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, X-ANC-Protocol, X-ANC-Catalog-SHA256, X-ANC-Request-ID",
+            )
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            raw = (json.dumps(payload) + "\n").encode("utf-8")
+            self.send_response(status)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            if self.path.rstrip("/") in ("", "/handshake", "/health"):
+                payload = {
+                    "ok": True,
+                    **state.handshake.to_dict(),
+                    "mlx_ready": state.mlx_ready,
+                    "max_mlx_samples": MAX_BRIDGE_MLX_N,
+                }
+                self._send_json(HTTPStatus.OK, payload)
+                return
+            self._send_json(
+                HTTPStatus.NOT_FOUND,
+                {"ok": False, "error_category": "bad_input", "error": f"Unknown path {self.path}"},
+            )
+
+        def _read_json_body(self) -> tuple[dict[str, Any] | None, str | None, str | None]:
+            try:
+                clen = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return None, "Invalid Content-Length header", "bad_input"
+            # Base64 overhead + JSON envelope ceiling
+            max_body = ((state.handshake.max_frame_bytes + 2) // 3) * 4 + 65536
+            if clen <= 0:
+                return None, "Empty request body", "bad_input"
+            if clen > max_body:
+                return None, f"Body ({clen}B) exceeds bridge frame cap", "resource_exhausted"
+            raw = self.rfile.read(clen)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                return None, f"Invalid JSON: {exc}", "bad_input"
+            if not isinstance(data, dict):
+                return None, "Expected JSON object body", "bad_input"
+            return data, None, None
+
+        def _check_admission(self, body: dict[str, Any]) -> tuple[bool, str | None, str | None]:
+            proto = self.headers.get("X-ANC-Protocol") or body.get("protocol_version") or BRIDGE_PROTOCOL_VERSION
+            cat_sha = self.headers.get("X-ANC-Catalog-SHA256") or body.get("catalog_sha256")
+            return state.handshake.check_client_admission(
+                client_protocol_version=str(proto),
+                expected_catalog_sha256=str(cat_sha) if cat_sha else None,
+            )
+
+        def do_POST(self) -> None:
+            body, err, cat = self._read_json_body()
+            if body is None:
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE if cat == "resource_exhausted" else HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "outcome": "error", "error_category": cat, "error": err},
+                )
+                return
+
+            ok_adm, adm_err, adm_cat = self._check_admission(body)
+            if not ok_adm:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "outcome": "error", "error_category": adm_cat, "error": adm_err},
+                )
+                return
+
+            req_id = str(self.headers.get("X-ANC-Request-ID") or body.get("request_id") or "")
+            if req_id:
+                with state.lock:
+                    accepted, prev_state = state.ledger.begin(req_id)
+                if not accepted:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {
+                            "ok": False,
+                            "outcome": prev_state or "uncertain_do_not_replay",
+                            "error_category": "bad_input",
+                            "error": f"Duplicate request_id {req_id!r} (state={prev_state}); do not silently replay.",
+                        },
+                    )
+                    return
+
+            path = self.path.rstrip("/")
+            try:
+                if path == "/dudect":
+                    resp = self._handle_dudect(body)
+                elif path == "/opt-obj":
+                    resp = self._handle_opt_obj(body)
+                elif path == "/compile":
+                    resp = self._handle_compile(body)
+                else:
+                    if req_id:
+                        with state.lock:
+                            state.ledger.finish(req_id, "error")
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "outcome": "error", "error_category": "bad_input", "error": f"Unknown path {path}"},
+                    )
+                    return
+            except (ValueError, KeyError, TypeError) as exc:
+                if req_id:
+                    with state.lock:
+                        state.ledger.finish(req_id, "error")
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "outcome": "error", "error_category": "bad_input", "error": str(exc)},
+                )
+                return
+            except Exception as exc:
+                if req_id:
+                    with state.lock:
+                        state.ledger.finish(req_id, "uncertain_do_not_replay")
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {
+                        "ok": False,
+                        "outcome": "uncertain_do_not_replay",
+                        "error_category": "invariant_bug",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
+                return
+
+            if req_id:
+                with state.lock:
+                    state.ledger.finish(req_id, "ok" if resp.get("ok") else "error")
+            code = HTTPStatus.OK if resp.get("ok") else HTTPStatus.BAD_REQUEST
+            self._send_json(code, resp)
+
+        def _handle_dudect(self, body: dict[str, Any]) -> dict[str, Any]:
+            cand_words = str(body.get("candidate_u32_words") or body.get("u32_words") or "")
+            base_words = body.get("baseline_u32_words")
+            abi = str(body.get("abi") or "mem64")
+            if abi not in ("scalar", "neon", "mem64"):
+                raise ValueError(f"Unsupported ABI: {abi!r}")
+            in_rw = bool(body.get("in_rw", False))
+            secret_x2 = bool(body.get("secret_x2", False))
+            rounds = max(60, min(int(body.get("dudect_rounds", 240)), 600))
+            name = str(body.get("name") or "studio_kernel")[:96]
+
+            cand_raw = _parse_u32_words_to_bytes(cand_words)
+            ref_raw = _parse_u32_words_to_bytes(str(base_words)) if base_words else None
+
+            cert = audit_kernel(
+                cand_raw,
+                abi=abi,
+                ref_raw=ref_raw,
+                name=name,
+                run_dudect=True,
+                dudect_rounds=rounds,
+                secret_x2=secret_x2,
+                in_rw=in_rw,
+            )
+            return {"ok": True, "outcome": "ok", "certificate": cert}
+
+        def _handle_opt_obj(self, body: dict[str, Any]) -> dict[str, Any]:
+            frame, ferr, fcat = verify_framed_object_payload(
+                filename=str(body.get("filename") or ""),
+                payload_b64=str(body.get("payload_b64") or ""),
+                declared_sha256=str(body.get("declared_sha256") or ""),
+                max_frame_bytes=state.handshake.max_frame_bytes,
+            )
+            if frame is None:
+                return {"ok": False, "outcome": "error", "error_category": fcat, "error": ferr}
+
+            run_dudect = bool(body.get("run_dudect", True))
+            dudect_rounds = max(60, min(int(body.get("dudect_rounds", 120)), 400))
+
+            with tempfile.TemporaryDirectory(prefix="anc_bridge_") as td:
+                in_p = Path(td) / frame.filename
+                out_name = frame.filename[:-2] + ".opt.o" if frame.filename.endswith(".o") else frame.filename + ".opt.o"
+                out_p = Path(td) / out_name
+                in_p.write_bytes(frame.raw_bytes)
+                manifest = optimize_object_file(
+                    in_p,
+                    out_p,
+                    repair_ct=True,
+                    run_dudect=run_dudect,
+                    dudect_rounds=dudect_rounds,
+                    neural=False,
+                )
+                out_bytes = out_p.read_bytes() if out_p.exists() else frame.raw_bytes
+                out_sha = hashlib.sha256(out_bytes).hexdigest()
+                return {
+                    "ok": True,
+                    "outcome": "ok",
+                    "output_filename": out_name,
+                    "output_sha256": out_sha,
+                    "output_b64": base64.b64encode(out_bytes).decode("ascii"),
+                    "manifest": manifest,
+                }
+
+        def _handle_compile(self, body: dict[str, Any]) -> dict[str, Any]:
+            if not state.mlx_ready:
+                return {
+                    "ok": False,
+                    "outcome": "error",
+                    "error_category": "resource_exhausted",
+                    "error": "Offline MLX adapter `exp52_r6_x86_to_arm64` is not installed in this environment.",
+                }
+            mode = str(body.get("mode") or "x86")
+            n = max(1, min(int(body.get("n", 4)), MAX_BRIDGE_MLX_N))
+            t0 = time.perf_counter()
+            from mlx_compiler.mcp_server import anc_compile_spec, anc_compile_x86
+
+            if mode == "spec":
+                spec = str(body.get("spec") or "").strip()
+                if not spec:
+                    raise ValueError("Missing `spec` text")
+                res = anc_compile_spec(
+                    spec=spec,
+                    verify_c=body.get("verify_c"),
+                    tests_json=body.get("tests_json"),
+                    n_samples=n,
+                )
+            else:
+                c_code = body.get("c_code")
+                x86_asm = body.get("x86_asm")
+                if not c_code and not x86_asm:
+                    raise ValueError("Provide `c_code` or `x86_asm`")
+                res = anc_compile_x86(
+                    c_code=c_code,
+                    x86_asm=x86_asm,
+                    tests_json=body.get("tests_json"),
+                    n_samples=n,
+                )
+            return {
+                "ok": bool(res.get("ok", True)),
+                "outcome": "ok",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "result": res,
+            }
+
+    return BridgeHandler
+
+
+def create_bridge_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+) -> tuple[ThreadingHTTPServer, AncBridgeState]:
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(f"Refusing to bind anc-bridge to non-loopback host {host!r}")
+    state = AncBridgeState(max_frame_bytes=max_frame_bytes)
+    server = ThreadingHTTPServer((host, port), make_bridge_handler(state))
+    return server, state
+
+
+def main(argv: list[str] | None = None, prog: str = "anc bridge") -> int:
+    p = argparse.ArgumentParser(
+        prog=prog,
+        description="Localhost Brain-vs-Hands Apple Silicon bridge for CryptoGate Studio (127.0.0.1 only).",
+    )
+    p.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1)")
+    p.add_argument("--port", type=int, default=8765, help="Loopback bind port (default: 8765)")
+    args = p.parse_args(argv)
+
+    server, state = create_bridge_server(host=args.host, port=args.port)
+    print(
+        json.dumps(
+            {
+                "status": "listening",
+                "url": f"http://{args.host}:{args.port}",
+                **state.handshake.to_dict(),
+                "mlx_ready": state.mlx_ready,
+            },
+            indent=2,
+        ),
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
