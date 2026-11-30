@@ -125,11 +125,26 @@ def make_bridge_handler(state: AncBridgeState):
 
         def do_GET(self) -> None:
             if self.path.rstrip("/") in ("", "/handshake", "/health"):
+                from mlx_compiler.sink_hygiene import webgpu_sink_contract
+
                 payload = {
                     "ok": True,
                     **state.handshake.to_dict(),
                     "mlx_ready": state.mlx_ready,
                     "max_mlx_samples": MAX_BRIDGE_MLX_N,
+                    "model_tiers": {
+                        "browser_edge": {
+                            "base_model": "Qwen/Qwen2.5-Coder-0.5B-Instruct",
+                            "quantization": "q4f16-onnx-webgpu",
+                            "note": "Compact 0.5B edge tier with hot-swappable compile vs PATCH LoRAs.",
+                        },
+                        "apple_silicon_bridge": {
+                            "recommended_base": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+                            "quantization": "4-bit MLX (~0.9 GB)",
+                            "note": "Sits at the Qwen2.5 0.5B->1.5B representation-cleanliness knee (+24.4pp).",
+                        },
+                    },
+                    "pos0_sink_contract": webgpu_sink_contract(),
                 }
                 self._send_json(HTTPStatus.OK, payload)
                 return

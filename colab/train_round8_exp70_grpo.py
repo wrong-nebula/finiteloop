@@ -475,9 +475,18 @@ def run_training(args: argparse.Namespace) -> None:
     sft_dir = out_dir / "stage1_sft_adapter"
     ordered = sorted(train_rows, key=lambda r: (r["patch_replacement_len"], r["target_len"]))
     eos = tok.eos_token or ""
+    # Check Qwen2.5 position-0 attention-sink hygiene before spending GPU cycles
+    from mlx_compiler.sink_hygiene import audit_prompt_sink_hygiene
+
+    sft_prompts = [_fmt_prompt(r["prompt"]) for r in ordered]
+    sink_rep = audit_prompt_sink_hygiene(sft_prompts)
+    print(f"[exp70] Qwen2.5 pos-0 sink hygiene: {json.dumps(sink_rep)}", flush=True)
+    if not sink_rep["ok"]:
+        raise RuntimeError(f"Qwen2.5 position-0 sink hygiene failed: {sink_rep['issues']}")
+
     sft_ds = Dataset.from_dict(
         {
-            "prompt": [_fmt_prompt(r["prompt"]) for r in ordered],
+            "prompt": sft_prompts,
             "completion": [r["completion"].strip() + eos for r in ordered],
         }
     )
@@ -501,6 +510,24 @@ def run_training(args: argparse.Namespace) -> None:
     t0 = time.time()
     sft_trainer = SFTTrainer(model=model, args=sft_cfg, train_dataset=sft_ds, processing_class=tok)
     sft_trainer.train()
+    # Optional closed-form Woodbury null-space projection against Z3-verified anchor bank B_bg
+    if args.nullspace_anchors and args.nullspace_alpha > 0.0 and Path(args.nullspace_anchors).exists():
+        from mlx_compiler.nullspace_guard import collect_anchor_bank_torch, project_peft_lora_nullspace_torch
+
+        anc_rows = _load_jsonl(Path(args.nullspace_anchors))[:512]
+        anc_prompts = [_fmt_prompt(r["prompt"]) for r in anc_rows if r.get("prompt")]
+        if anc_prompts:
+            print(
+                f"[exp70] Collecting B_bg null-space SVD basis on {len(anc_prompts)} Z3-verified anchors...",
+                flush=True,
+            )
+            bank = collect_anchor_bank_torch(base_model, tok, anc_prompts, max_rank=64)
+            n_proj = project_peft_lora_nullspace_torch(sft_trainer.model, bank, alpha=args.nullspace_alpha)
+            print(
+                f"[exp70] Projected {n_proj} LoRA layers out of B_bg anchor subspace (alpha={args.nullspace_alpha})",
+                flush=True,
+            )
+
     sft_trainer.model.save_pretrained(str(sft_dir))
     tok.save_pretrained(str(sft_dir))
     sft_elapsed = round(time.time() - t0, 1)
@@ -645,6 +672,8 @@ def main() -> int:
     ap.add_argument("--grpo-beta", type=float, default=0.03)
     ap.add_argument("--eval-n", type=int, default=8)
     ap.add_argument("--eval-batch-size", type=int, default=16)
+    ap.add_argument("--nullspace-anchors", default=None, help="Optional JSONL of Z3-verified anchor kernels (B_bg)")
+    ap.add_argument("--nullspace-alpha", type=float, default=0.0, help="Null-space projection strength in [0, 1]")
     ap.add_argument("--dry-run-reward", action="store_true", help="CPU-only Z3 reward sanity check and exit")
     args = ap.parse_args()
 

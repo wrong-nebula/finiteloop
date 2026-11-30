@@ -556,3 +556,93 @@ def test_round8_exp70_surgical_patch_grammar_prefix_and_z3_reward() -> None:
     assert wrong["proved_equiv"] is False and wrong["reward"] <= 0.30
 
 
+# ---------------------------------------------------------------------------
+# 7. Plato's Imprint / Plato's Key Upgrades: Sink Hygiene, Dark-Memory Triage, Null-Space Guard
+# ---------------------------------------------------------------------------
+
+
+def test_plato_sink_hygiene_dark_memory_triage_and_nullspace_guard(tmp_path: Path) -> None:
+    """Verify Qwen2.5 pos-0 sink hygiene, Dark-Memory GRPO triage, and exact Woodbury null-space guard."""
+    import numpy as np
+
+    from eval.triage_dark_memories import triage_round8_eval
+    from mlx_compiler.nullspace_guard import (
+        AnchorSubspace,
+        compute_svd_basis,
+        load_anchor_bank,
+        nullspace_lora_penalty_np,
+        project_lora_a_nullspace_np,
+        save_anchor_bank,
+    )
+    from mlx_compiler.sink_hygiene import (
+        audit_prompt_sink_hygiene,
+        ensure_qwen25_sink_prefix,
+    )
+
+    # 1. Qwen2.5 Position-0 Attention-Sink Hygiene
+    bad_prompts = [
+        "<|endoftext|>movl %edi, %eax",
+        "addq %rsi, %rdi",
+    ]
+    bad_audit = audit_prompt_sink_hygiene(bad_prompts)
+    assert bad_audit["ok"] is False
+    assert bad_audit["forbidden_pos0_count"] == 1
+    assert bad_audit["pos0_entropy_bits"] > 0.0
+
+    fixed_prompts = [ensure_qwen25_sink_prefix(p, mode="raw") for p in bad_prompts]
+    good_audit = audit_prompt_sink_hygiene(fixed_prompts)
+    assert good_audit["ok"] is True
+    assert good_audit["forbidden_pos0_count"] == 0
+    assert good_audit["pos0_entropy_bits"] == 0.0
+    assert good_audit["dominant_pos0"] == "\\n"
+
+    # 2. Dark-Memory vs Strictly-Absent GRPO Triage
+    fake_eval = [
+        {"id": "k1", "p1_z3": True, "pn_z3": True, "valid_syntax_cands": 8, "best_reward": 0.98},
+        {"id": "k2", "p1_z3": False, "pn_z3": True, "valid_syntax_cands": 7, "best_reward": 0.92},
+        {"id": "k3", "p1_z3": False, "pn_z3": False, "valid_syntax_cands": 5, "best_reward": 0.30},
+        {"id": "k4", "p1_z3": False, "pn_z3": False, "valid_syntax_cands": 0, "best_reward": 0.0},
+    ]
+    tr = triage_round8_eval(fake_eval)
+    assert tr["counts"] == {
+        "total": 4,
+        "SOLVED_PASS1": 1,
+        "DARK_MEMORY_VERIFIED": 1,
+        "DARK_MEMORY_NEAR_MISS": 1,
+        "STRICTLY_ABSENT": 1,
+    }
+    assert tr["rates_pct"]["grpo_zero_variance_rollouts_avoided_pct"] == 50.0
+
+    # 3. Null-Space Anchor Protection (`B_bg`) exact zero-perturbation mathematical invariant
+    rng = np.random.default_rng(42)
+    X_bg = rng.standard_normal((120, 32)).astype(np.float32)
+    # Give X_bg strong low-rank structure (rank 6)
+    low_rank = rng.standard_normal((120, 6)).astype(np.float32) @ rng.standard_normal((6, 32)).astype(np.float32)
+    X_bg = low_rank + 0.01 * X_bg
+    u_bg, sv, energy = compute_svd_basis(X_bg, max_rank=16, energy_threshold=0.95)
+    assert u_bg.shape[0] == 32 and u_bg.shape[1] <= 16 and energy >= 0.95
+    # Verify columns are orthonormal
+    assert np.allclose(u_bg.T @ u_bg, np.eye(u_bg.shape[1], dtype=np.float32), atol=1e-4)
+
+    A = rng.standard_normal((8, 32)).astype(np.float32)
+    B = rng.standard_normal((24, 8)).astype(np.float32)
+    pen_before = nullspace_lora_penalty_np(B, A, u_bg, scale=2.0, lambda_bg=1.0)
+    assert pen_before > 1.0
+
+    # Exact Woodbury-style projection (`alpha=1.0`) drives anchor subspace drift to ~0.0!
+    A_proj = project_lora_a_nullspace_np(A, u_bg, alpha=1.0)
+    pen_after = nullspace_lora_penalty_np(B, A_proj, u_bg, scale=2.0, lambda_bg=1.0)
+    assert pen_after < 1e-8
+
+    # Save / load `.npz` round-trip
+    npz_file = tmp_path / "anchor_bank.npz"
+    save_anchor_bank(
+        {"model.layers.0.mlp.down_proj": AnchorSubspace("model.layers.0.mlp.down_proj", u_bg, sv, energy, 120)},
+        npz_file,
+    )
+    loaded = load_anchor_bank(npz_file)
+    assert "model.layers.0.mlp.down_proj" in loaded
+    assert loaded["model.layers.0.mlp.down_proj"].basis.shape == u_bg.shape
+
+
+

@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 DEFAULT_OUT = ROOT / "studio" / "public" / "models" / "exp52-q4f16"
 DEFAULT_ADAPTER = ROOT / "mlx_adapters" / "exp52_r6_x86_to_arm64"
 BASE_MODEL_ID = "Qwen/Qwen2.5-Coder-0.5B-Instruct"
@@ -76,6 +78,15 @@ def write_webgpu_manifest(
         rel_out = out_dir.resolve().relative_to(ROOT.resolve())
     except ValueError:
         rel_out = out_dir.name
+    from mlx_compiler.sink_hygiene import audit_tokenizer_config, webgpu_sink_contract
+
+    tok_audit = None
+    tok_cfg = DEFAULT_ADAPTER / "tokenizer_config.json"
+    if tok_cfg.exists():
+        tok_audit = audit_tokenizer_config(tok_cfg)
+        if not tok_audit["ok"]:
+            raise RuntimeError(f"Qwen2.5 sink hygiene failed on {tok_cfg}: {tok_audit['issues']}")
+
     manifest = {
         "schema": "finiteloop-webgpu-model-v1",
         "status": status,
@@ -87,6 +98,8 @@ def write_webgpu_manifest(
         "target_format": "u32_words",
         "abi": "arm64-u64-reg",
         "estimated_download_mb": 340,
+        "pos0_sink_contract": webgpu_sink_contract(),
+        "tokenizer_sink_audit": tok_audit,
         "files": file_hashes,
         "export_command": f"python3 mlx_compiler/export_webgpu_onnx.py --out {rel_out}",
     }

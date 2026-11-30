@@ -9,6 +9,14 @@
   "target_format": "u32_words",
   "abi": "arm64-u64-reg",
   "estimated_download_mb": 340,
+  "pos0_sink_contract": {
+    "family": "Qwen2.5-Coder",
+    "forbid_endoftext_bos": true,
+    "required_chat_pos0_prefix": "<|im_start|>system\n",
+    "fallback_raw_pos0_prefix": "\\n",
+    "rationale": "Locks Qwen2.5 position-0 attention sink onto an invariant benign token to prevent 118-380x activation anisotropy spikes during 4-bit group-wise WebGPU ONNX inference."
+  },
+  "tokenizer_sink_audit": null,
   "files": {},
   "export_command": "python3 mlx_compiler/export_webgpu_onnx.py --out studio/public/models/exp52-q4f16"
 }

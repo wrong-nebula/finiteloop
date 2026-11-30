@@ -813,7 +813,9 @@ def _eval_z3_sequence(
                 for pos in range(w - 32, -1, -32):
                     chunks.extend([z3.Extract(pos + b * 8 + 7, pos + b * 8, v) for b in range(4)])
                 set_r(a["rd"], z3.Concat(*chunks), sf)
-            elif opc == 3:  # REV64
+            elif opc == 3:  # REV64 (unallocated if sf == 0)
+                if sf == 0:
+                    return None
                 chunks = [z3.Extract(b * 8 + 7, b * 8, v) for b in range(8)]
                 set_r(a["rd"], z3.Concat(*chunks), 1)
             elif opc in (4, 5):  # CLZ / CLS
