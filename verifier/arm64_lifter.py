@@ -735,6 +735,8 @@ def _eval_z3_sequence(
                 set_r(a["rd"], (get_r(a["rd"], sf) & z3.BitVecVal(clr, w)) | z3.BitVecVal(val, w), sf)
         elif k == "bitfield":
             opc, immr, imms = a["opc"], a["immr"], a["imms"]
+            if immr < 0 or imms < 0 or immr >= w or imms >= w:
+                return None
             src = get_r(a["rn"], sf)
             if imms >= immr:
                 width = imms - immr + 1
@@ -750,6 +752,8 @@ def _eval_z3_sequence(
             else:
                 lsb = w - immr
                 width = imms + 1
+                if width > w or (lsb + width) > w:
+                    return None
                 low_bits = z3.Extract(width - 1, 0, src)
                 ins = (z3.ZeroExt(w - width, low_bits) if width < w else low_bits) << lsb
                 if opc == 2:
@@ -763,6 +767,8 @@ def _eval_z3_sequence(
                     set_r(a["rd"], (get_r(a["rd"], sf) & z3.BitVecVal((~mask) & (MASK64 if sf else MASK32), w)) | ins, sf)
         elif k == "extr":
             lsb = a["lsb"]
+            if lsb < 0 or lsb >= w:
+                return None
             hi, lo = get_r(a["rn"], sf), get_r(a["rm"], sf)
             res = lo if lsb == 0 else z3.Extract(lsb + w - 1, lsb, z3.Concat(hi, lo))
             set_r(a["rd"], res, sf)
@@ -864,19 +870,22 @@ def prove_arm64_equiv_z3(
         return {"available": True, "status": "unsupported_insn", "proved_equiv": False}
 
     with _Z3_LOCK:
-        xs = [z3.BitVec(f"x{i}", 64) for i in range(6)]
-        eb = _eval_z3_sequence(ops_base, xs, uninit_tag="base", ret_regs=ret_regs)
-        ec = _eval_z3_sequence(ops_cand, xs, uninit_tag="cand", ret_regs=ret_regs)
-        if eb is None or ec is None:
-            return {"available": True, "status": "unsupported_ir", "proved_equiv": False}
+        try:
+            xs = [z3.BitVec(f"x{i}", 64) for i in range(6)]
+            eb = _eval_z3_sequence(ops_base, xs, uninit_tag="base", ret_regs=ret_regs)
+            ec = _eval_z3_sequence(ops_cand, xs, uninit_tag="cand", ret_regs=ret_regs)
+            if eb is None or ec is None:
+                return {"available": True, "status": "unsupported_ir", "proved_equiv": False}
 
-        eb_tuple = eb if isinstance(eb, tuple) else (eb,)
-        ec_tuple = ec if isinstance(ec, tuple) else (ec,)
+            eb_tuple = eb if isinstance(eb, tuple) else (eb,)
+            ec_tuple = ec if isinstance(ec, tuple) else (ec,)
 
-        solver = z3.Solver()
-        solver.set("timeout", int(timeout_ms))
-        solver.add(z3.Or(*[b != c for b, c in zip(eb_tuple, ec_tuple)]))
-        chk = solver.check()
+            solver = z3.Solver()
+            solver.set("timeout", int(timeout_ms))
+            solver.add(z3.Or(*[b != c for b, c in zip(eb_tuple, ec_tuple)]))
+            chk = solver.check()
+        except Exception as exc:
+            return {"available": True, "status": f"z3_eval_error:{type(exc).__name__}", "proved_equiv": False}
         if chk == z3.unsat:
             tag = "proved_equiv_all_2_384" if ret_regs == (0,) else f"proved_equiv_all_2_384_regs_{'_'.join(str(r) for r in ret_regs)}"
             return {"available": True, "status": tag, "proved_equiv": True, "ret_regs": list(ret_regs)}
