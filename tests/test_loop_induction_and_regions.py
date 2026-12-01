@@ -579,3 +579,59 @@ _gfn:
     g_bad = bench_mem64_interleaved_gate(orig, bad, in_rw=False, min_speedup=0.50, rounds=2, bench_iters=500)
     assert g_bad["outputs_match"] is False
     assert g_bad["passed"] is False
+
+
+def test_region_coalescing_reload_and_gap1_passes(tmp_path: Path) -> None:
+    """Verify SIMD q/d pair coalescing, redundant spill-reload elimination, gap-1 scheduled pairing, and dead-mov/ALU cleanup."""
+    src_s = tmp_path / "coalesce.s"
+    orig_o = tmp_path / "coalesce.o"
+    opt_o = tmp_path / "coalesce.opt.o"
+    src_s.write_text(
+        """
+.text
+.global _coalesce_kernel
+.p2align 2
+_coalesce_kernel:
+    // 1. Adjacent 128-bit SIMD loads -> ldp q0, q1, [x0]
+    ldr q0, [x0]
+    ldr q1, [x0, #16]
+    // 2. Adjacent 128-bit SIMD stores -> stp q0, q1, [x1]
+    str q0, [x1]
+    str q1, [x1, #16]
+    // 3. Redundant immediate store-then-reload (64-bit)
+    str x8, [sp, #8]
+    ldr x8, [sp, #8]
+    // 4. Gap-1 scheduled GPR load pair separated by independent pure ALU
+    ldr x10, [x0, #32]
+    add x12, x12, #1
+    ldr x11, [x0, #40]
+    // 5. Dead overwritten mov + round-trip mov cancel + 64-bit identity ALU noop
+    mov x13, x14
+    mov x13, x15
+    mov x16, x17
+    mov x17, x16
+    add x9, x9, #0
+    ret
+"""
+    )
+    subprocess.run(["clang", "-c", str(src_s), "-o", str(orig_o)], check=True)
+    sym = parse_macho_obj(orig_o)[0]
+    r = optimize_symbol_regions(sym)
+    assert r["patched"] is True, r
+    for tag in (
+        "region_simd_ldr_to_ldp",
+        "region_simd_str_to_stp",
+        "region_redundant_reload_elim",
+        "region_ldr_to_ldp_gap1",
+        "region_dead_mov_elim",
+        "region_roundtrip_mov_elim",
+        "region_alu_noop_elim",
+    ):
+        assert tag in r["candidate_name"], r["candidate_name"]
+    assert r["insns_eliminated"] >= 7, r
+
+    patch_macho_obj(orig_o, opt_o, {sym.name: r["new_raw"]}, allow_reloc_safe=True)
+    rec = recheck_object_pair(orig_o, opt_o, require_ct=True, strict_cert=True, secondary_solver="auto")
+    assert rec["verified"] is True, rec
+    assert rec["modified_symbols"][0]["smt2_cert"]["status"] == "dual_solver_unsat_confirmed"
+

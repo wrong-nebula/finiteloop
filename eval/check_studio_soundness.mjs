@@ -95,6 +95,115 @@ const EQUIV_PAIRS = [
   },
 ];
 
+const EXTRA_ABI_CASES = [
+  {
+    name: 'region_keccak_rax1_bcax_proved',
+    abi: 'region',
+    inRw: false,
+    x2IsBuf: false,
+    base: [0x6f410423, 0x6f415423, 0x6e231c03, 0x4e631c44, 0x6e241c04],
+    cand: [0xce618c03, 0xce220c04],
+    expect: 'PROVED',
+  },
+  {
+    name: 'region_keccak_rax1_bcax_mutated_counterexample',
+    abi: 'region',
+    inRw: false,
+    x2IsBuf: false,
+    base: [0x6f410423, 0x6f415423, 0x6e231c03, 0x4e631c44, 0x6e241c04],
+    cand: [0xce618c03, 0xce020c04], // bcax -> eor3 mutation!
+    expect: 'COUNTEREXAMPLE',
+  },
+  {
+    name: 'loop_ind_k8_vs_2x_k4_ro_x2_proved',
+    abi: 'loop_ind',
+    inRw: false,
+    x2IsBuf: true,
+    base: [
+      0xad400400, 0xad410c02, 0x52800108, 0x3dc00044, 0x91004042,
+      0x6e241c00, 0x4ee48421, 0x6e201c42, 0x4ee18463, 0x71000508,
+      0x54ffff21, 0xad000420, 0xad010c22, RET,
+    ],
+    cand: [
+      0xad400400, 0xad410c02, 0x52800088, 0x3dc00044, 0x6e241c00,
+      0x4ee48421, 0x6e201c42, 0x4ee18463, 0x3dc00444, 0x91008042,
+      0x6e241c00, 0x4ee48421, 0x6e201c42, 0x4ee18463, 0x71000508,
+      0x54fffe81, 0xad000420, 0xad010c22, RET,
+    ],
+    expect: 'PROVED',
+  },
+  {
+    name: 'loop_ind_k8_vs_2x_k4_ro_x2_stride_bug_rejected',
+    abi: 'loop_ind',
+    inRw: false,
+    x2IsBuf: true,
+    base: [
+      0xad400400, 0xad410c02, 0x52800108, 0x3dc00044, 0x91004042,
+      0x6e241c00, 0x4ee48421, 0x6e201c42, 0x4ee18463, 0x71000508,
+      0x54ffff21, 0xad000420, 0xad010c22, RET,
+    ],
+    cand: [
+      0xad400400, 0xad410c02, 0x52800088, 0x3dc00044, 0x6e241c00,
+      0x4ee48421, 0x6e201c42, 0x4ee18463, 0x3dc00444, 0x91004042, // wrong +16B stride instead of +32B!
+      0x6e241c00, 0x4ee48421, 0x6e201c42, 0x4ee18463, 0x71000508,
+      0x54fffe81, 0xad000420, 0xad010c22, RET,
+    ],
+    expect: 'UNSUPPORTED',
+  },
+  {
+    name: 'loop_ind_k8_vs_2x_k4_ro_x2_body_bug_counterexample',
+    abi: 'loop_ind',
+    inRw: false,
+    x2IsBuf: true,
+    base: [
+      0xad400400, 0xad410c02, 0x52800108, 0x3dc00044, 0x91004042,
+      0x6e241c00, 0x4ee48421, 0x6e201c42, 0x4ee18463, 0x71000508,
+      0x54ffff21, 0xad000420, 0xad010c22, RET,
+    ],
+    cand: [
+      0xad400400, 0xad410c02, 0x52800088, 0x3dc00044, 0x6e241c00,
+      0x4ee48421, 0x6e201c42, 0x4ee18463, 0x3dc00444, 0x91008042,
+      0x6e241c00, 0x4ee48421, 0x4ea01c42, 0x4ee18463, 0x71000508, // eor -> orr bug!
+      0x54fffe81, 0xad000420, 0xad010c22, RET,
+    ],
+    expect: 'COUNTEREXAMPLE',
+  },
+  {
+    name: 'loop_ind_24r_eor3_proved',
+    abi: 'loop_ind',
+    inRw: false,
+    x2IsBuf: false,
+    base: [
+      0xad400400, 0xad410c02, 0x52800308, 0x6e211c00, 0x6e221c00,
+      0x4ee08421, 0x6e211c42, 0x6e231c42, 0x4ee28463, 0x71000508,
+      0x54ffff21, 0xad000420, 0xad010c22, RET,
+    ],
+    cand: [
+      0xad400400, 0xad410c02, 0x52800308, 0xce010800, 0x4ee08421,
+      0xce010c42, 0x4ee28463, 0x71000508, 0x54ffff61, 0xad000420,
+      0xad010c22, RET,
+    ],
+    expect: 'PROVED',
+  },
+  {
+    name: 'loop_ind_24r_eor3_mutated_counterexample',
+    abi: 'loop_ind',
+    inRw: false,
+    x2IsBuf: false,
+    base: [
+      0xad400400, 0xad410c02, 0x52800308, 0x6e211c00, 0x6e221c00,
+      0x4ee08421, 0x6e211c42, 0x6e231c42, 0x4ee28463, 0x71000508,
+      0x54ffff21, 0xad000420, 0xad010c22, RET,
+    ],
+    cand: [
+      0xad400400, 0xad410c02, 0x52800308, 0xce210800, 0x4ee08421, // eor3 -> bcax mutation!
+      0xce010c42, 0x4ee28463, 0x71000508, 0x54ffff61, 0xad000420,
+      0xad010c22, RET,
+    ],
+    expect: 'COUNTEREXAMPLE',
+  },
+];
+
 let failures = 0;
 let checked = 0;
 
@@ -123,6 +232,22 @@ for (const tc of EQUIV_PAIRS) {
     abi: 'scalar',
     inRw: false,
     secretX2: false,
+  });
+  if (res.status !== tc.expect) {
+    errors.push({ name: tc.name, expect: tc.expect, got: res.status, summary: res.summary });
+    failures++;
+  }
+}
+
+for (const tc of EXTRA_ABI_CASES) {
+  checked++;
+  const res = await proveArm64Equivalence({
+    baselineWords: tc.base,
+    candidateWords: tc.cand,
+    abi: tc.abi,
+    inRw: tc.inRw,
+    secretX2: false,
+    x2IsBuf: tc.x2IsBuf,
   });
   if (res.status !== tc.expect) {
     errors.push({ name: tc.name, expect: tc.expect, got: res.status, summary: res.summary });

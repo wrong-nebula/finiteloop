@@ -93,6 +93,36 @@ def _enc_ldp(rt1: int, rt2: int, rn: int, imm: int, bits: int = 64) -> bytes:
     return struct.pack("<I", word)
 
 
+def _enc_stp_fp(rt1: int, rt2: int, rn: int, imm: int, bits: int = 128) -> bytes:
+    scale = bits // 8
+    opc = {32: 0b00, 64: 0b01, 128: 0b10}[bits]
+    imm7 = (imm // scale) & 0x7F
+    word = (
+        (opc << 30)
+        | (0b10110100 << 22)
+        | (imm7 << 15)
+        | ((rt2 & 0x1F) << 10)
+        | ((rn & 0x1F) << 5)
+        | (rt1 & 0x1F)
+    )
+    return struct.pack("<I", word)
+
+
+def _enc_ldp_fp(rt1: int, rt2: int, rn: int, imm: int, bits: int = 128) -> bytes:
+    scale = bits // 8
+    opc = {32: 0b00, 64: 0b01, 128: 0b10}[bits]
+    imm7 = (imm // scale) & 0x7F
+    word = (
+        (opc << 30)
+        | (0b10110101 << 22)
+        | (imm7 << 15)
+        | ((rt2 & 0x1F) << 10)
+        | ((rn & 0x1F) << 5)
+        | (rt1 & 0x1F)
+    )
+    return struct.pack("<I", word)
+
+
 def _enc_str_u(rt: int, rn: int, imm: int, size_bytes: int) -> bytes:
     sz = {1: 0, 2: 1, 4: 2, 8: 3}[size_bytes]
     imm12 = (imm // size_bytes) & 0xFFF
@@ -224,6 +254,77 @@ _GPR_MEM_RE = re.compile(
     r"^(str|ldr)\s+([xw]\d+|xzr|wzr),\s*\[(x\d+|sp)(?:,\s*#(0x[0-9a-f]+|\d+))?\]$",
     re.I,
 )
+_ANY_MEM_RE = re.compile(
+    r"^(str|stur|ldr|ldur)\s+([xw]\d+|xzr|wzr|[qd]\d+),\s*\[(x\d+|sp)(?:,\s*#(-?0x[0-9a-f]+|-?\d+))?\]$",
+    re.I,
+)
+_PURE_ALU_PREFIXES = (
+    "add", "adds", "sub", "subs", "adc", "sbc", "and", "ands", "orr", "orn",
+    "eor", "eon", "bic", "bics", "lsl", "lsr", "asr", "ror", "mov", "movz",
+    "movk", "movn", "mvn", "neg", "negs", "mul", "madd", "msub", "umulh",
+    "smulh", "udiv", "sdiv", "ubfm", "sbfm", "bfm", "ubfx", "sbfx", "extr",
+    "csel", "csinc", "csinv", "csneg", "cset", "csetm", "cmp", "cmn", "tst",
+    "uxtw", "sxtw", "uxtb", "uxth", "rev", "rbit", "clz",
+)
+
+
+def _parse_mem_op(insn: str) -> tuple[str, str, str, int] | None:
+    """Parse `(kind='str'|'ldr', reg, base, offset)` for GPR x/w/xzr/wzr and SIMD q/d."""
+    m = _ANY_MEM_RE.match(insn.strip())
+    if not m:
+        return None
+    mnem = m.group(1).lower()
+    kind = "str" if mnem.startswith("st") else "ldr"
+    reg = m.group(2).lower()
+    base = m.group(3).lower()
+    off = int(m.group(4), 0) if m.group(4) is not None else 0
+    return kind, reg, base, off
+
+
+def _try_encode_mem_pair(
+    op1: tuple[str, str, str, int],
+    op2: tuple[str, str, str, int],
+) -> tuple[str, bytes] | None:
+    """If two same-kind, same-base adjacent-offset mem ops fuse into `stp`/`ldp`, return `(pass_kind, 4B)`."""
+    k1, r1, b1, o1 = op1
+    k2, r2, b2, o2 = op2
+    if k1 != k2 or b1 != b2 or r1[0] != r2[0]:
+        return None
+    rc = r1[0]
+    if rc == "q":
+        bits, step, lo_lim, hi_lim, is_fp = 128, 16, -1024, 1008, True
+    elif rc == "d":
+        bits, step, lo_lim, hi_lim, is_fp = 64, 8, -512, 504, True
+    elif rc == "x":
+        bits, step, lo_lim, hi_lim, is_fp = 64, 8, -512, 504, False
+    elif rc == "w":
+        bits, step, lo_lim, hi_lim, is_fp = 32, 4, -256, 252, False
+    else:
+        return None
+    pair: tuple[int, int, int] | None = None
+    if o2 == o1 + step and (o1 % step == 0) and lo_lim <= o1 <= hi_lim:
+        pair = (_reg_num(r1), _reg_num(r2), o1)
+    elif o1 == o2 + step and (o2 % step == 0) and lo_lim <= o2 <= hi_lim:
+        pair = (_reg_num(r2), _reg_num(r1), o2)
+    if pair is None:
+        return None
+    rt1, rt2, base_off = pair
+    bn = _reg_num(b1)
+    if k1 == "str":
+        enc = _enc_stp_fp(rt1, rt2, bn, base_off, bits=bits) if is_fp else _enc_stp(rt1, rt2, bn, base_off, bits=bits)
+        return ("region_simd_str_to_stp" if is_fp else "region_str_to_stp", enc)
+    if r1 == r2 or (not is_fp and (r1 == b1 or r2 == b1)):
+        return None
+    enc = _enc_ldp_fp(rt1, rt2, bn, base_off, bits=bits) if is_fp else _enc_ldp(rt1, rt2, bn, base_off, bits=bits)
+    return ("region_simd_ldr_to_ldp" if is_fp else "region_ldr_to_ldp", enc)
+
+
+def _is_pure_alu_insn(insn: str) -> bool:
+    s = insn.strip().lower()
+    if not s:
+        return False
+    mnem = s.split()[0].split(".")[0]
+    return mnem in _PURE_ALU_PREFIXES and "[" not in s
 
 
 def _parse_zero_store(insn: str) -> tuple[str, int, int] | None:
@@ -504,60 +605,123 @@ def _propose_span_rewrites(
                     i += 3
                     continue
 
-        # ---- Pass 4: Adjacent same-base `str`/`ldr` -> `stp`/`ldp` pair coalescing ----
-        if i + 1 < span_end:
-            m1 = _GPR_MEM_RE.match(dis[i][1].strip())
-            m2 = _GPR_MEM_RE.match(dis[i + 1][1].strip())
-            if m1 and m2 and m1.group(1).lower() == m2.group(1).lower():
-                mnem = m1.group(1).lower()
-                r1, b1 = m1.group(2).lower(), m1.group(3).lower()
-                r2, b2 = m2.group(2).lower(), m2.group(3).lower()
-                if b1 == b2 and r1[0] == r2[0]:
-                    bits = 64 if r1[0] == "x" else 32
-                    step = bits // 8
-                    lo_lim, hi_lim = (-512, 504) if bits == 64 else (-256, 252)
-                    o1 = int(m1.group(4), 0) if m1.group(4) is not None else 0
-                    o2 = int(m2.group(4), 0) if m2.group(4) is not None else 0
-                    pair: tuple[int, int, int] | None = None
-                    if o2 == o1 + step and (o1 % step == 0) and lo_lim <= o1 <= hi_lim:
-                        pair = (_reg_num(r1), _reg_num(r2), o1)
-                    elif o1 == o2 + step and (o2 % step == 0) and lo_lim <= o2 <= hi_lim:
-                        pair = (_reg_num(r2), _reg_num(r1), o2)
-                    if pair is not None:
-                        rt1, rt2, base_off = pair
-                        bn = _reg_num(b1)
-                        if mnem == "str":
-                            enc = _enc_stp(rt1, rt2, bn, base_off, bits=bits) + ARM64_NOP
-                            cands.append((i, i + 2, "region_str_to_stp", enc, 1))
-                            i += 2
-                            continue
-                        if mnem == "ldr" and r1 != r2 and r1 != b1 and r2 != b1:
-                            enc = _enc_ldp(rt1, rt2, bn, base_off, bits=bits) + ARM64_NOP
-                            cands.append((i, i + 2, "region_ldr_to_ldp", enc, 1))
-                            i += 2
-                            continue
-                    elif o1 == o2:
-                        # ---- Pass 5: Exact same-slot dead-store or duplicate-load elimination ----
-                        if mnem == "str":
-                            # Second store completely overwrites first store to identical [base, #o1]
-                            second_word = raw[(i + 1) * 4 : (i + 2) * 4]
-                            cands.append((i, i + 2, "region_dead_store_elim", second_word + ARM64_NOP, 1))
-                            i += 2
-                            continue
-                        if mnem == "ldr" and r1 == r2 and r1 != b1:
+        # ---- Pass 4: Adjacent same-base `str/stur/ldr/ldur` (GPR + SIMD q/d) -> `stp`/`ldp` ----
+        op_i = _parse_mem_op(dis[i][1])
+        if op_i is not None and i + 1 < span_end:
+            op_next = _parse_mem_op(dis[i + 1][1])
+            if op_next is not None:
+                paired = _try_encode_mem_pair(op_i, op_next)
+                if paired is not None:
+                    p_kind, p_word = paired
+                    cands.append((i, i + 2, p_kind, p_word + ARM64_NOP, 1))
+                    i += 2
+                    continue
+                k1, r1, b1, o1 = op_i
+                k2, r2, b2, o2 = op_next
+                if b1 == b2 and o1 == o2 and r1[0] == r2[0]:
+                    # ---- Pass 5: Exact same-slot dead-store, duplicate-load, or immediate str->ldr reload ----
+                    if k1 == "str" and k2 == "str":
+                        second_word = raw[(i + 1) * 4 : (i + 2) * 4]
+                        cands.append((i, i + 2, "region_dead_store_elim", second_word + ARM64_NOP, 1))
+                        i += 2
+                        continue
+                    if k1 == "ldr" and k2 == "ldr" and r1 == r2 and r1 != b1:
+                        first_word = raw[i * 4 : (i + 1) * 4]
+                        cands.append((i, i + 2, "region_dup_load_elim", first_word + ARM64_NOP, 1))
+                        i += 2
+                        continue
+                    if k1 == "str" and k2 == "ldr" and r1 == r2 and r1 not in ("xzr", "wzr"):
+                        # For 32-bit `w` registers, include the immediately preceding instruction if it
+                        # wrote `w` (which proves upper 32 bits are already 0 to Z3) and doesn't overlap.
+                        prev_free = (not cands) or (cands[-1][1] <= i - 1)
+                        if prev_free and r1.startswith("w") and i > span_start and re.search(rf"\b{r1}\b", dis[i - 1][1]):
+                            prefix = raw[(i - 1) * 4 : (i + 1) * 4]
+                            cands.append((i - 1, i + 2, "region_redundant_reload_elim", prefix + ARM64_NOP, 2))
+                        else:
                             first_word = raw[i * 4 : (i + 1) * 4]
-                            cands.append((i, i + 2, "region_dup_load_elim", first_word + ARM64_NOP, 1))
-                            i += 2
-                            continue
+                            cands.append((i, i + 2, "region_redundant_reload_elim", first_word + ARM64_NOP, 1))
+                        i += 2
+                        continue
 
-        # ---- Pass 5b: Redundant 64-bit / 128-bit identity self-move elimination ----
-        m_smov = re.match(r"(?:mov\s+(x\d+),\s*(x\d+)|mov\.16b\s+(v\d+),\s*(v\d+))$", dis[i][1].strip(), re.I)
+        # ---- Pass 6: Windowed redundant reload elimination (`str/ldr R, [base, #off]` ... `ldr R, [base, #off]`) ----
+        if op_i is not None and op_i[1] not in ("xzr", "wzr") and op_i[1] != op_i[2]:
+            k1, r1, b1, o1 = op_i
+            reg_id_pat = re.compile(rf"\b[xwqdsv]{r1[1:]}\b" if r1[1:].isdigit() else rf"\b{re.escape(r1)}\b", re.I)
+            base_id_pat = re.compile(rf"\b[xw]{b1[1:]}\b" if b1.startswith("x") else r"\bsp\b", re.I)
+            max_j = min(span_end, i + 8)
+            found_reload: int | None = None
+            for j in range(i + 2, max_j):
+                ins_j = dis[j][1].strip()
+                op_j = _parse_mem_op(ins_j)
+                if op_j is not None and op_j == ("ldr", r1, b1, o1):
+                    found_reload = j
+                    break
+                # Stop conservatively on any store or any write that could touch r1 or base
+                low_j = ins_j.lower()
+                if low_j.startswith(("st", "cas", "swp", "ldadd", "ldclr", "ldset")):
+                    break
+                if base_id_pat.search(low_j.split(",")[0]):
+                    break
+                if reg_id_pat.search(low_j.split(",")[0]):
+                    break
+            if found_reload is not None:
+                # Replace [i .. found_reload] by keeping [i .. found_reload-1] + NOP
+                keep_bytes = raw[i * 4 : found_reload * 4] + ARM64_NOP
+                cands.append((i, found_reload + 1, "region_window_reload_elim", keep_bytes, found_reload - i))
+                i = found_reload + 1
+                continue
+
+        # ---- Pass 7: Gap-1 scheduled pair coalescing (`ldr/str` + pure ALU + adjacent `ldr/str`) ----
+        if op_i is not None and i + 2 < span_end and _is_pure_alu_insn(dis[i + 1][1]):
+            op_2 = _parse_mem_op(dis[i + 2][1])
+            if op_2 is not None:
+                paired = _try_encode_mem_pair(op_i, op_2)
+                if paired is not None:
+                    p_kind, p_word = paired
+                    mid_word = raw[(i + 1) * 4 : (i + 2) * 4]
+                    # Propose `[ldp, mid, nop]` for loads and `[mid, stp, nop]` (or `[stp, mid, nop]`) for stores;
+                    # Z3 formally verifies both data & memory equivalence across all machine states.
+                    if op_i[0] == "ldr":
+                        cands.append((i, i + 3, f"{p_kind}_gap1", p_word + mid_word + ARM64_NOP, 2))
+                    else:
+                        cands.append((i, i + 3, f"{p_kind}_gap1", mid_word + p_word + ARM64_NOP, 2))
+                    i += 3
+                    continue
+
+        # ---- Pass 8: Identity moves, dead overwritten moves, round-trip moves, 64-bit ALU no-ops ----
+        ins_i_s = dis[i][1].strip()
+        m_smov = re.match(r"(?:mov\s+(x\d+),\s*(x\d+)|mov\.16b\s+(v\d+),\s*(v\d+))$", ins_i_s, re.I)
         if m_smov:
             g = [x.lower() for x in m_smov.groups() if x is not None]
             if len(g) == 2 and g[0] == g[1]:
                 cands.append((i, i + 1, "region_self_mov_elim", ARM64_NOP, 0))
                 i += 1
                 continue
+        if re.match(r"(?:add|sub|orr|eor|lsl|lsr)\s+(x\d+),\s*\1,\s*#0x?0$", ins_i_s, re.I):
+            cands.append((i, i + 1, "region_alu_noop_elim", ARM64_NOP, 0))
+            i += 1
+            continue
+        m_mov = re.match(r"mov\s+([xw]\d+),\s*([xw]\d+)$", ins_i_s, re.I)
+        if m_mov and i + 1 < span_end:
+            md, ms = m_mov.group(1).lower(), m_mov.group(2).lower()
+            next_s = dis[i + 1][1].strip()
+            # Round-trip identity cancel: `mov xA, xB; mov xB, xA` -> `mov xA, xB; nop`
+            m_mov2 = re.match(r"mov\s+([xw]\d+),\s*([xw]\d+)$", next_s, re.I)
+            if m_mov2 and m_mov2.group(1).lower() == ms and m_mov2.group(2).lower() == md and md.startswith("x"):
+                cands.append((i, i + 2, "region_roundtrip_mov_elim", raw[i * 4 : (i + 1) * 4] + ARM64_NOP, 1))
+                i += 2
+                continue
+            # Dead move immediately overwritten without being read
+            if md != ms and not next_s.lower().startswith(("st", "cmp", "cmn", "tst", "b", "c", "t")):
+                parts = [p.strip().lower() for p in next_s.split(",")]
+                if parts:
+                    first_op = parts[0].split()[-1] if parts[0].split() else ""
+                    rhs_str = ",".join(parts[1:])
+                    md_pat = re.compile(rf"\b[xw]{md[1:]}\b")
+                    if first_op == md and not md_pat.search(rhs_str):
+                        cands.append((i, i + 2, "region_dead_mov_elim", raw[(i + 1) * 4 : (i + 2) * 4] + ARM64_NOP, 1))
+                        i += 2
+                        continue
 
         i += 1
 

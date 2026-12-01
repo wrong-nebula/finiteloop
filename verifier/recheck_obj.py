@@ -539,6 +539,27 @@ def _recheck_symbol_regions(
             all_barriers = barriers1 | barriers2
             all_targets = targets1 | targets2
             reloc_indices = {r // 4 for r in reloc_rel}
+
+            # Soundly coalesce adjacent small hunks separated by 1 unchanged straight-line
+            # instruction (no barriers/targets in between, combined <= 16 insns) so 3-insn
+            # scheduled pair rewrites `[ldr, mid, ldr] -> [ldp, mid, nop]` verify as one hunk.
+            merged_hunks: list[tuple[int, int]] = []
+            for hs, he in hunks:
+                if merged_hunks:
+                    ps, pe = merged_hunks[-1]
+                    gap = hs - pe
+                    if (
+                        gap == 1
+                        and (he - ps) <= 16
+                        and pe not in all_barriers
+                        and pe not in all_targets
+                        and hs not in all_targets
+                    ):
+                        merged_hunks[-1] = (ps, he)
+                        continue
+                merged_hunks.append((hs, he))
+            hunks = merged_hunks
+
             region_certs: list[dict[str, Any]] = []
             active_insns_saved = 0
             ct_ok = True
@@ -582,30 +603,38 @@ def _recheck_symbol_regions(
                         orig_dis=dis1[h_start:h_end],
                         opt_dis=dis2[h_start:h_end],
                     )
-                    if (
-                        not zres.get("proved_equiv")
-                        and h_start > 0
-                        and (h_start - 1) not in barriers1
-                        and (h_start - 1) not in barriers2
-                        and h_start not in targets1
-                        and h_start not in targets2
-                        and s1.slot_raw[(h_start - 1) * 4 : h_start * 4]
-                        == s2.slot_raw[(h_start - 1) * 4 : h_start * 4]
-                    ):
-                        # Sound 1-insn backward context extension within the same straight-line basic block
-                        # (required for duplicate-load elimination `ldr; ldr -> ldr; nop` where insn 0 is unchanged).
-                        h_ext = h_start - 1
-                        zres = prove_region_equiv_z3(
-                            s1.slot_raw[h_ext * 4 : h_end * 4],
-                            s2.slot_raw[h_ext * 4 : h_end * 4],
-                            live_out_gprs=live_g,
-                            live_out_vregs=live_v,
-                            live_out_flags=live_f,
-                            timeout_ms=timeout_ms,
-                            return_smt2=True,
-                            orig_dis=dis1[h_ext:h_end],
-                            opt_dis=dis2[h_ext:h_end],
-                        )
+                    if not zres.get("proved_equiv"):
+                        # Sound backward context extension (up to 8 insns) within the same
+                        # barrier-free, branch-target-free straight-line basic block:
+                        # required for redundant reload / duplicate-load / round-trip mov elimination
+                        # where prefix instructions establishing the invariant are unchanged.
+                        h_ext = h_start
+                        for _step in range(8):
+                            if (
+                                h_ext <= 0
+                                or (h_ext - 1) in barriers1
+                                or (h_ext - 1) in barriers2
+                                or h_ext in targets1
+                                or h_ext in targets2
+                                or s1.slot_raw[(h_ext - 1) * 4 : h_ext * 4]
+                                != s2.slot_raw[(h_ext - 1) * 4 : h_ext * 4]
+                            ):
+                                break
+                            h_ext -= 1
+                            zres_ext = prove_region_equiv_z3(
+                                s1.slot_raw[h_ext * 4 : h_end * 4],
+                                s2.slot_raw[h_ext * 4 : h_end * 4],
+                                live_out_gprs=live_g,
+                                live_out_vregs=live_v,
+                                live_out_flags=live_f,
+                                timeout_ms=timeout_ms,
+                                return_smt2=True,
+                                orig_dis=dis1[h_ext:h_end],
+                                opt_dis=dis2[h_ext:h_end],
+                            )
+                            if zres_ext.get("proved_equiv"):
+                                zres = zres_ext
+                                break
                     if not zres.get("proved_equiv"):
                         errors.append(f"region_hunk_{h_idx}_not_proved:{zres.get('status')}")
                         break

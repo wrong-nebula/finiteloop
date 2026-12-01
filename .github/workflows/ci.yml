@@ -59,7 +59,7 @@ jobs:
           PY
 
   studio-build-and-soundness:
-    name: Studio Build & Z3-Wasm Soundness (24 cases)
+    name: Studio Build & Z3-Wasm Soundness (31 cases)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,7 +71,7 @@ jobs:
         run: |
           npm ci
           npm run build
-      - name: Run 24-case Node + Z3-Wasm soundness harness
+      - name: Run 31-case Node + Z3-Wasm soundness harness
         run: |
           python3 - <<'PY'
           import subprocess, tempfile
