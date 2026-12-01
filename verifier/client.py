@@ -113,6 +113,9 @@ def is_pure_register_leaf_arm64(raw: bytes, max_bytes: int = 256) -> tuple[bool,
             # 00x is PC-rel addressing (ADR / ADRP) -> reject!
             if (op1 & 0x6) == 0x0:
                 return False, "pc_rel_adr"
+            # 011 is FEAT_MTE ADDG/SUBG (unallocated on M1) -> reject!
+            if op1 == 0x3:
+                return False, "mte_addsub_tags"
             continue
 
         # Branches, Exception Generating, System: 101x (op0 in {10, 11})

@@ -72,8 +72,8 @@ Plus **8/8 live standalone Apple Clang `-O2` & `-O3` C/NEON reproducers** (`pyth
 - **Wave 1 (`UPSTREAM_CRYPTO_AUDIT.md`):** Unmodified **`kokke/tiny-AES-c`**, **`TweetNaCl`**, and **`LoupVaillant/Monocypher`** (`5/5` verify kernels auto-patched via `CC=./anc-cc -O2`, `TweetNaCl ≡ Monocypher` binary proof, `Monocypher::_fe_cswap` `384B → 92B` with `0` stack spills, `tiny-AES-c` `FEAT_AES` `16.5×` faster).
 - **Wave 2 (`runs/upstream_crypto_audit_v2.json`, `LLVM_BUG_REPORTS.md`):** `12/12` Z3-proved (`UNSAT`), `12/12` `dudect |t| <= 1.53`:
   - **`jedisct1/libsodium`** (`crypto_verify_{16,32,64}`): NEON `umaxv.4s` cuts size `-50%` to `-75%` and runs **`34.9×`–`111.6×` faster** on M1.
-  - **`bitcoin-core/secp256k1`**: `scalar_cmov` (`116B → 40B`, `-65.5%`, `1.73×`, `0` spills), `fe_cmov` (`140B → 64B`, `1.58×`), `fe_add` (`76B → 40B`, `1.33×`), `scalar_eq`, `scalar_is_zero`.
-  - **`Mbed-TLS/mbedtls` v3.6.2**: `FEAT_DIT` `cmp + csetm` across `ct_uint_lt` (`2.10×`), `ct_uint_eq` (`2.33×`), `ct_bool` (`1.67×`), `ct_uint_if` (`1.36×`).
+  - **`bitcoin-core/secp256k1`**: `scalar_cmov` (`116B → 40B`, `-65.5%`, `1.58×` aliased / **`1.82×` disjoint**, `0` spills), `fe_cmov` (`140B → 64B`, `1.58×` aliased / **`1.74×` disjoint**), `fe_add` (`76B → 40B`, `0.81×` aliased due to M1 128b store-to-load forwarding / **`1.33×` disjoint**), `scalar_eq`, `scalar_is_zero`.
+  - **`Mbed-TLS/mbedtls` v3.6.2**: `FEAT_DIT` `cmp + csetm` across `ct_uint_lt` (16-alignment debiased **`1.056×`** confirmed ISA win; `-1` to `-2` insns across `ct_uint_eq`, `ct_bool`, `ct_uint_if` — see 16-alignment audit below).
 
 ---
 
@@ -89,4 +89,41 @@ Warm-merged from `exp52` (`Qwen2.5-Coder-0.5B`, LoRA `r=64, alpha=128`) on Colab
 **Takeaways directly applied in Round 8.5 (`exp71`):**
 1. Shipped `exp70` Stage 1 SFT as exact stacked rank-96 MLX adapter (`mlx_adapters/exp70_r8_surgical_patch_sft`, `max_err = 2.5e-5`).
 2. `exp71` replaces untriaged GRPO with **live on-policy Dark-Memory triage** (`0 < k < 6` Z3 passes), protects `exp52` compilation with **`NullSpaceSFTTrainer`** (`λ = 0.15` across 48 `o_proj`/`down_proj` layers), and adds **4–20 word midblock & full-rewrite `PATCH 0 N`** training data (`data/round8_5_exp71/`, `4,700` zero-leakage rows).
+
+---
+
+## Soundness, Alignment-Debiased M1, & Clean-Room Unmodified Library Audits
+
+### 1. Lifter-vs-M1 Hardware Differential Soundness Audit (`eval/fuzz_lifter_soundness.py`, `runs/lifter_soundness_full.json`)
+Differential consistency fuzzing comparing our Python Z3 lifters (`verifier/arm64_lifter.py`, `verifier/neon_lifter.py`, `verifier/mem_lifter.py`) and browser TypeScript Z3-Wasm lifter (`studio/src/engine/z3Prover.ts`) directly against native Apple Silicon M1 (`MAP_JIT`) execution:
+- **Scalar ARM64 (`verifier/arm64_lifter.py`):** `4,580` random & adversarial programs × `24` test vectors = **`109,920` checks — `0` crashes, `0` mismatches** (after fixing 5 discovered fail-open bugs: FEAT_MTE `op1=0b011`, `SP`/`WSP` in `addsub_imm`/`addsub_ext`/`logic_imm`, `x18..x30` callee-saved clobbers, and 32-bit `rev64`/bitfield/`extr` bounds).
+- **128-Bit NEON (`verifier/neon_lifter.py`):** `121` instruction templates × `32` vector states = **`3,872` checks — `0` crashes, `0` mismatches**.
+- **Bounded Memory (`verifier/mem_lifter.py`):** `13` kernel templates × `16` buffer states = **`208` checks — `0` crashes, `0` mismatches** (`ldursh` fails closed cleanly).
+- **Studio Browser Prover (`studio/src/engine/z3Prover.ts`):** `24/24` Node + Z3-Wasm regression checks passing (`eval/check_studio_soundness.mjs`), locking in all 9 fixed unallocated-encoding / bitmask / carry-flag decoder bugs.
+- **Clean-Room Standalone Re-Checker (`./anc verify-obj-equiv`, `verifier/recheck_obj.py`):** Hard TCB split (zero `anc_opt`/`cryptogate`/`mlx_compiler`/`mlx` imports), checks byte-for-byte invariance outside modified slots, exports pure standard SMT-LIB2 (`QF_BV`/`QF_ABV` with zero Z3-proprietary extensions), replays via external `z3 -smt2` (and fails closed under `--strict-cert` unless `bitwuzla` or `cvc5` confirms `unsat`), and embeds `assumptions_and_departures` (`SPEC_LIMITS.md`, `verifier/trust_boundary.py`).
+
+### 2. 16-Alignment Debiased M1 Benchmark & `secp256k1` Store-to-Load Forwarding Audit (`eval/audit_alignment_m1.py`, `runs/alignment_audit_m1.json`)
+To eliminate Apple M1 32B/64B fetch-block alignment artifacts (Mytkowicz et al., ASPLOS '09), every Wave-2 win was re-measured across all **16 entry-point alignments** (`0, 4, 8, ..., 60` bytes inside a 64B `.p2align 6` line) with 95% bootstrap CIs, plus an aliased single-buffer vs 16-buffer disjoint-ring check for `secp256k1` (`runs/third_party_cc_audit.json`):
+
+| Kernel | 16-Align Median (95% CI) | Aliased vs Disjoint Ring (M1) | Honest Verdict |
+|---|---:|---:|---|
+| **`libsodium::crypto_verify_16`** | **`35.40×`** (`[35.22×, 35.62×]`) | — | **`CONFIRMED_ISA_WIN`** |
+| **`libsodium::crypto_verify_32`** | **`70.83×`** (`[70.39×, 71.15×]`) | — | **`CONFIRMED_ISA_WIN`** |
+| **`libsodium::crypto_verify_64`** | **`106.44×`** (`[105.73×, 107.18×]`) | — | **`CONFIRMED_ISA_WIN`** |
+| **`mbedtls_ct_uint_lt`** | **`1.056×`** (`[1.044×, 1.078×]`) | — | **`CONFIRMED_ISA_WIN`** |
+| **`mbedtls_ct_{uint_eq,uint_if,bool}`** | `0.999×–1.003×` | — | **Size/DIT win; earlier `1.36–2.33×` was harness/alignment artifact** |
+| **`secp256k1_scalar_cmov`** | — | `1.583×` aliased / **`1.820×`** disjoint | **`CONFIRMED_ISA_WIN`** (`-65.5%` size, `0` spills) |
+| **`secp256k1_fe_cmov`** | — | `1.582×` aliased / **`1.740×`** disjoint | **`CONFIRMED_ISA_WIN`** (`-54.3%` size, `0` spills) |
+| **`secp256k1_fe_add`** | — | `0.810×` aliased / **`1.334×`** disjoint | **Throughput win on disjoint elements; M1 128b store-to-load penalty when self-aliased** |
+| **`secp256k1_{scalar_eq,is_zero}`** | — | `1.001×` aliased / `0.999–1.042×` disjoint | **Latency tie (size win only)** |
+
+### 3. Unmodified Third-Party Crypto Libraries Built via `CC=./anc-cc -O2` (`eval/audit_third_party_cc.py`, `runs/third_party_cc_audit.json`)
+Built directly from unmodified upstream C sources in `third_party_crypto/`, verified in an isolated clean-room subprocess via `./anc verify-obj-equiv`, and linked against native ARM64 cryptographic test suites (AEAD, BLAKE2b, FIPS-197 AES, NaCl secretbox) confirming 100% bit-identical digests vs vanilla Apple Clang `-O2`:
+
+| Unmodified Library | Total Symbols | Patched & Clean-Room Proved | Per-Symbol Blocker Census | Native Crypto Suite vs Clang `-O2` |
+|---|---:|---:|---|---|
+| **`Monocypher` (`monocypher.c`)** | `77` | **`3/3`** (`_crypto_verify{16,32,64}`) | `57` relocs/calls, `1` >2KB, `16` eligible leaves no win, `3` proved | **100% bit-identical** (`verify` + AEAD + BLAKE2b) |
+| **`TweetNaCl` (`tweetnacl.c`)** | `33` | **`2/2`** (`_crypto_verify_{16,32}_tweet`, `-54.5%`) | `30` relocs/calls, `1` eligible leaf no win, `2` proved | **100% bit-identical** (`verify` + secretbox) |
+| **`tiny-AES-c` (`aes.c`)** | `12` | `0/0` (byte-for-byte invariant) | `10` relocs/calls, `2` eligible leaves no win | **100% bit-identical** (FIPS-197 ECB + CBC) |
+
 

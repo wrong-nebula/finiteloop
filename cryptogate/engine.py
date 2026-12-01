@@ -27,6 +27,7 @@ from verifier.extended_client import (
 from verifier.mem_lifter import analyze_mem64_z3, disassemble_with_addrs, prove_mem64_equiv_z3
 from verifier.neon_client import NeonVerifierPool, default_neon_test_vectors, is_pure_neon_leaf_arm64
 from verifier.neon_lifter import prove_neon_equiv_z3
+from verifier.trust_boundary import get_assumptions_and_departures as _get_trust_boundary_manifest
 
 VAR_TIME_MNEMS = frozenset({"udiv", "sdiv", "fdiv", "fsqrt"})
 BRANCH_MNEMS_PREFIX = ("b.", "cbz", "cbnz", "tbz", "tbnz", "bl", "blr", "br")
@@ -317,24 +318,33 @@ def audit_kernel(
 
     # -------------------------------------------------------------------------
     # LAYER 3: Formal Z3 SMT Equivalence Proof (when reference is provided)
+    # Strict 4-stage pre-filter funnel: skip expensive Z3 if Layer 2 live MAP_JIT
+    # already disproved functional equivalence or crashed!
     # -------------------------------------------------------------------------
     layer3: dict[str, Any] = {"checked": False, "proved_equiv": None, "status": "no_reference_provided"}
     if ref_raw is not None:
-        layer3["checked"] = True
-        if abi == "scalar":
-            zr = prove_arm64_equiv_z3(ref_raw, cand_raw, timeout_ms=timeout_ms)
-        elif abi == "neon":
-            zr = prove_neon_equiv_z3(ref_raw, cand_raw, timeout_ms=timeout_ms)
+        if not layer2.get("jit_ok"):
+            layer3 = {
+                "checked": False,
+                "proved_equiv": False,
+                "status": "skipped_failed_layer2_jit",
+            }
         else:
-            zr = prove_mem64_equiv_z3(
-                ref_raw,
-                cand_raw,
-                timeout_ms=timeout_ms,
-                x2_fixed=x2_fixed,
-                x3_fixed=x3_fixed,
-                in_rw=in_rw,
-            )
-        layer3.update(zr)
+            layer3["checked"] = True
+            if abi == "scalar":
+                zr = prove_arm64_equiv_z3(ref_raw, cand_raw, timeout_ms=timeout_ms)
+            elif abi == "neon":
+                zr = prove_neon_equiv_z3(ref_raw, cand_raw, timeout_ms=timeout_ms)
+            else:
+                zr = prove_mem64_equiv_z3(
+                    ref_raw,
+                    cand_raw,
+                    timeout_ms=timeout_ms,
+                    x2_fixed=x2_fixed,
+                    x3_fixed=x3_fixed,
+                    in_rw=in_rw,
+                )
+            layer3.update(zr)
 
     # -------------------------------------------------------------------------
     # FINAL CRYPTOGATE VERDICT & SHA-256 CERTIFICATE
@@ -408,6 +418,7 @@ def audit_kernel(
             "layer2_silicon_dudect": layer2,
             "layer3_z3_equiv": layer3,
         },
+        "assumptions_and_departures": _get_trust_boundary_manifest(),
         "disassembly": dis,
     }
     cert_digest = hashlib.sha256(

@@ -472,6 +472,7 @@ def _eval_mem64_paths(
     max_steps: int = 1024,
     max_paths: int = 128,
     in_rw: bool = False,
+    init_x_override: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Symbolically execute bounded-memory + bounded-loop ARM64 machine code."""
     dis = disassemble_with_addrs(raw)
@@ -479,12 +480,17 @@ def _eval_mem64_paths(
         raise ValueError("Failed to disassemble ARM64 bytes")
     addr_to_idx = {a: i for i, (a, _) in enumerate(dis)}
 
-    init_x: list[Any] = [
-        _bv(IN_BASE, 64),
-        _bv(OUT_BASE, 64),
-        x2_sym,
-        x3_sym,
-    ] + [z3.BitVec(f"{uninit_tag}_x{i}", 64) for i in range(4, 31)] + [_bv(0, 64), _bv(SP_TOP, 64)]
+    if init_x_override is not None:
+        init_x: list[Any] = list(init_x_override) + [
+            z3.BitVec(f"{uninit_tag}_x{i}", 64) for i in range(len(init_x_override), 31)
+        ] + [_bv(0, 64), _bv(SP_TOP, 64)]
+    else:
+        init_x = [
+            _bv(IN_BASE, 64),
+            _bv(OUT_BASE, 64),
+            x2_sym,
+            x3_sym,
+        ] + [z3.BitVec(f"{uninit_tag}_x{i}", 64) for i in range(4, 31)] + [_bv(0, 64), _bv(SP_TOP, 64)]
     init_v: list[Any] = [z3.BitVec(f"{uninit_tag}_v{i}", 128) for i in range(32)]
     init_stack: list[Any] = [z3.BitVec(f"{uninit_tag}_sp{i}", 8) for i in range(SP_SIZE)]
 
@@ -575,7 +581,8 @@ def _eval_mem64_paths(
             elif op == "asr":
                 v = v >> _bv(sh, bits)
             elif op == "ror":
-                v = z3.RotateRight(v, sh)
+                s = sh % bits
+                v = z3.Concat(z3.Extract(s - 1, 0, v), z3.Extract(bits - 1, s, v)) if s else v
             elif op == "uxtw":
                 v = z3.ZeroExt(bits - 32, z3.Extract(31, 0, v)) << _bv(sh, bits) if bits == 64 else v << _bv(sh, bits)
             elif op == "sxtw":
@@ -833,7 +840,16 @@ def _eval_mem64_paths(
                     sh = _parse_imm(ops[3]) & 63
                     la = _lanes(st.v[vn], 2, 64)
                     lb = _lanes(st.v[vm], 2, 64)
-                    st.v[vd] = _pack([z3.RotateRight(a ^ b, sh) for a, b in zip(la, lb)])
+                    st.v[vd] = _pack(
+                        [
+                            (
+                                z3.Concat(z3.Extract(sh - 1, 0, a ^ b), z3.Extract(63, sh, a ^ b))
+                                if sh
+                                else (a ^ b)
+                            )
+                            for a, b in zip(la, lb)
+                        ]
+                    )
                     st.pc += 1
                     continue
                 if mnem in ("shl", "ushr", "sshr", "sli", "sri"):
@@ -1244,7 +1260,7 @@ def _eval_mem64_paths(
                     if raw_mnem == "lsl": res = a << _bv(sh, bits)
                     elif raw_mnem == "lsr": res = z3.LShR(a, _bv(sh, bits))
                     elif raw_mnem == "asr": res = a >> _bv(sh, bits)
-                    else: res = z3.RotateRight(a, sh)
+                    else: res = z3.Concat(z3.Extract(sh - 1, 0, a), z3.Extract(bits - 1, sh, a)) if sh else a
                 else:
                     rm, _ = _parse_gpreg(ops[2])
                     shv = get_x(st, rm, bits) & _bv(bits - 1, bits)
@@ -1464,6 +1480,9 @@ def _eval_mem64_paths(
     }
 
 
+DEFAULT_MEM64_Z3_RLIMIT = 100_000_000
+
+
 def prove_mem64_equiv_z3(
     base_raw: bytes,
     cand_raw: bytes,
@@ -1473,6 +1492,8 @@ def prove_mem64_equiv_z3(
     max_steps: int = 1024,
     max_paths: int = 128,
     in_rw: bool = False,
+    rlimit: int = DEFAULT_MEM64_Z3_RLIMIT,
+    return_smt2: bool = False,
 ) -> dict[str, Any]:
     """Formally prove BOTH memory safety AND bit-exact equivalence (`x0` + all 64 `out_buf` bytes) across `2^512` `in_buf` states."""
     if not Z3_AVAILABLE:
@@ -1506,13 +1527,20 @@ def prove_mem64_equiv_z3(
     # 1. Prove memory bounds safety for candidate across all paths
     s_bnd = z3.Solver()
     s_bnd.set("timeout", int(timeout_ms))
+    if rlimit and rlimit > 0:
+        s_bnd.set("rlimit", int(rlimit))
     bad_bnd_clauses = []
     for p in res_c["paths"]:
         if p.bounds_conds:
             bad_bnd_clauses.append(z3.And(*p.path_conds, z3.Not(z3.And(*p.bounds_conds))))
     bounds_proved = True
+    smt2_bounds: str | None = None
     if bad_bnd_clauses:
         s_bnd.add(z3.Or(*bad_bnd_clauses))
+        if return_smt2:
+            b_body = s_bnd.to_smt2()
+            b_logic = "QF_ABV" if "Array" in b_body else "QF_BV"
+            smt2_bounds = f"(set-logic {b_logic})\n" + b_body
         chk_b = s_bnd.check()
         if chk_b != z3.unsat:
             bounds_proved = False
@@ -1520,12 +1548,15 @@ def prove_mem64_equiv_z3(
                 "available": True,
                 "proved_equiv": False,
                 "bounds_proved": False,
+                "rlimit": int(rlimit),
                 "status": "memory_oob_violation" if chk_b == z3.sat else "bounds_timeout",
             }
 
     # 2. Prove equivalence across every feasible `(base_path, cand_path)` pair
     solver = z3.Solver()
     solver.set("timeout", int(timeout_ms))
+    if rlimit and rlimit > 0:
+        solver.set("rlimit", int(rlimit))
     pair_mismatches = []
     for pb in res_b["paths"]:
         ob = _extract_out_bytes(pb)
@@ -1539,13 +1570,19 @@ def prove_mem64_equiv_z3(
             pair_mismatches.append(z3.And(*pb.path_conds, *pc.path_conds, z3.Or(*diff_clauses)))
 
     solver.add(z3.Or(*pair_mismatches))
+    smt2_equiv: str | None = None
+    if return_smt2:
+        e_body = solver.to_smt2()
+        e_logic = "QF_ABV" if "Array" in e_body else "QF_BV"
+        smt2_equiv = f"(set-logic {e_logic})\n" + e_body
     chk = solver.check()
     if chk == z3.unsat:
-        return {
+        out_r: dict[str, Any] = {
             "available": True,
             "proved_equiv": True,
             "bounds_proved": bounds_proved,
             "status": "proved_mem64_equiv_and_safe_all_2_512",
+            "rlimit": int(rlimit),
             "base_paths": len(res_b["paths"]),
             "cand_paths": len(res_c["paths"]),
             "base_ct_static": not (res_b["secret_branch"] or res_b["secret_mem_addr"]),
@@ -1553,14 +1590,20 @@ def prove_mem64_equiv_z3(
             "cand_secret_branch": res_c["secret_branch"],
             "cand_secret_mem_addr": res_c["secret_mem_addr"],
         }
+        if smt2_equiv is not None:
+            out_r["smt2"] = smt2_equiv
+        if smt2_bounds is not None:
+            out_r["smt2_bounds"] = smt2_bounds
+        return out_r
     if chk == z3.sat:
         m = solver.model()
         ce_in = bytes(int(m.evaluate(b, model_completion=True).as_long()) for b in in_bytes)
         ce_out_init = bytes(int(m.evaluate(b, model_completion=True).as_long()) for b in out_init)
-        return {
+        out_r = {
             "available": True,
             "proved_equiv": False,
             "bounds_proved": bounds_proved,
+            "rlimit": int(rlimit),
             "status": "counterexample_found",
             "counterexample": {
                 "in_hex": ce_in.hex(),
@@ -1569,7 +1612,93 @@ def prove_mem64_equiv_z3(
                 "x3": int(m.evaluate(x3_sym, model_completion=True).as_long()),
             },
         }
-    return {"available": True, "proved_equiv": False, "bounds_proved": bounds_proved, "status": "z3_timeout"}
+        if smt2_equiv is not None:
+            out_r["smt2"] = smt2_equiv
+        return out_r
+    return {"available": True, "proved_equiv": False, "bounds_proved": bounds_proved, "rlimit": int(rlimit), "status": "z3_timeout"}
+
+
+def prove_branched_scalar_equiv_z3(
+    base_raw: bytes,
+    cand_raw: bytes,
+    timeout_ms: int = 3000,
+    max_steps: int = 256,
+    max_paths: int = 64,
+    rlimit: int = DEFAULT_MEM64_Z3_RLIMIT,
+    return_smt2: bool = False,
+) -> dict[str, Any]:
+    """Formally prove equivalence across all 2^384 `(x0..x5)` inputs for intra-function branched scalar leaves (no memory accesses)."""
+    if not Z3_AVAILABLE:
+        return {"available": False, "proved_equiv": False, "status": "z3_not_installed"}
+
+    ok1, why1 = is_safe_bounded_mem_arm64(base_raw)
+    ok2, why2 = is_safe_bounded_mem_arm64(cand_raw)
+    if not ok1 or not ok2:
+        return {"available": True, "proved_equiv": False, "status": f"unsafe_control_flow:{why1},{why2}"}
+
+    xs = [z3.BitVec(f"x{i}", 64) for i in range(6)]
+    dummy_in = [_bv(0, 8) for _ in range(BUF_SIZE)]
+    dummy_out = [_bv(0, 8) for _ in range(BUF_SIZE)]
+    try:
+        res_b = _eval_mem64_paths(
+            base_raw, dummy_in, dummy_out, xs[2], xs[3],
+            uninit_tag="base", max_steps=max_steps, max_paths=max_paths, init_x_override=xs,
+        )
+        res_c = _eval_mem64_paths(
+            cand_raw, dummy_in, dummy_out, xs[2], xs[3],
+            uninit_tag="cand", max_steps=max_steps, max_paths=max_paths, init_x_override=xs,
+        )
+    except Exception as exc:
+        return {"available": True, "proved_equiv": False, "status": f"unsupported_branched_scalar:{exc}"}
+
+    if res_b["truncated"] or res_c["truncated"] or not res_b["paths"] or not res_c["paths"]:
+        return {"available": True, "proved_equiv": False, "status": "bounded_unroll_truncated"}
+
+    # Refuse if either side actually touched memory (bounds_conds non-empty)
+    if any(p.bounds_conds for p in res_b["paths"]) or any(p.bounds_conds for p in res_c["paths"]):
+        return {"available": True, "proved_equiv": False, "status": "unexpected_memory_access"}
+
+    solver = z3.Solver()
+    solver.set("timeout", int(timeout_ms))
+    if rlimit and rlimit > 0:
+        solver.set("rlimit", int(rlimit))
+    pair_mismatches = []
+    for pb in res_b["paths"]:
+        for pc in res_c["paths"]:
+            pair_mismatches.append(z3.And(*pb.path_conds, *pc.path_conds, pb.x[0] != pc.x[0]))
+    solver.add(z3.Or(*pair_mismatches))
+    smt2_equiv: str | None = None
+    if return_smt2:
+        body = solver.to_smt2()
+        logic = "QF_ABV" if "Array" in body else "QF_BV"
+        smt2_equiv = f"(set-logic {logic})\n" + body
+    chk = solver.check()
+    if chk == z3.unsat:
+        out_r: dict[str, Any] = {
+            "available": True,
+            "proved_equiv": True,
+            "status": "proved_branched_scalar_equiv_all_2_384",
+            "rlimit": int(rlimit),
+            "base_paths": len(res_b["paths"]),
+            "cand_paths": len(res_c["paths"]),
+        }
+        if smt2_equiv is not None:
+            out_r["smt2"] = smt2_equiv
+        return out_r
+    if chk == z3.sat:
+        m = solver.model()
+        ce = [int(m.evaluate(v, model_completion=True).as_long()) for v in xs]
+        out_r = {
+            "available": True,
+            "proved_equiv": False,
+            "status": "counterexample_found",
+            "rlimit": int(rlimit),
+            "counterexample": {"inputs": ce},
+        }
+        if smt2_equiv is not None:
+            out_r["smt2"] = smt2_equiv
+        return out_r
+    return {"available": True, "proved_equiv": False, "rlimit": int(rlimit), "status": "z3_timeout"}
 
 
 def analyze_mem64_z3(

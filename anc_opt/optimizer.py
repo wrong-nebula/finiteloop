@@ -47,6 +47,7 @@ from verifier.extended_client import (
 from verifier.mem_lifter import analyze_mem64_z3, disassemble_with_addrs
 from verifier.neon_client import NeonVerifierPool, default_neon_test_vectors, is_pure_neon_leaf_arm64
 from verifier.neon_lifter import prove_neon_equiv_z3
+from verifier.trust_boundary import get_assumptions_and_departures
 
 
 def _assemble_arm64_text(asm_lines: list[str]) -> bytes:
@@ -595,7 +596,7 @@ def optimize_object_file(
     repair_ct: bool = True,
     run_dudect: bool = False,
     dudect_rounds: int = 120,
-    timeout_ms: int = 6000,
+    timeout_ms: int = 12000,
     neural: bool = False,
     neural_n: int = 4,
     manifest_out: Path | str | None = None,
@@ -703,6 +704,7 @@ def optimize_object_file(
         },
         "applied_patches": applied,
         "symbols": results,
+        "assumptions_and_departures": get_assumptions_and_departures(),
     }
     manifest_sha256 = hashlib.sha256(
         json.dumps(manifest_core, sort_keys=True, separators=(",", ":")).encode("utf-8")

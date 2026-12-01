@@ -92,12 +92,16 @@ def decode_arm64_insn(w: int) -> DecodedOp | None:
     # --- Data processing -- Immediate (100x) ---
     if (op0 & 0xE) == 0x8:
         op1 = (w >> 23) & 0x7
-        # Add/Sub immediate: op1 in {0b010, 0b011} (bits 28:24 == 10001)
-        if (op1 & 0x6) == 0x2:
+        # Add/Sub immediate: op1 == 0b010 ONLY (op1 == 0b011 is FEAT_MTE ADDG/SUBG / unallocated on M1)
+        if op1 == 0x2:
             sub = (w >> 30) & 1
             setflags = (w >> 29) & 1
             sh = (w >> 22) & 1
             imm12 = (w >> 10) & 0xFFF
+            # In AArch64 addsub_imm, rn==31 is ALWAYS SP/WSP, and rd==31 is SP/WSP when setflags==0.
+            # Pure register-only leaf functions must not read or clobber SP.
+            if rn == 31 or (setflags == 0 and rd == 31):
+                return None
             imm = imm12 << (12 if sh else 0)
             return DecodedOp("addsub_imm", {"sf": sf, "sub": sub, "setflags": setflags, "rd": rd, "rn": rn, "imm": imm})
 
@@ -108,6 +112,9 @@ def decode_arm64_insn(w: int) -> DecodedOp | None:
             immr = (w >> 16) & 0x3F
             imms = (w >> 10) & 0x3F
             if sf == 0 and N != 0:
+                return None
+            # In AArch64 logic_imm, rd==31 writes SP/WSP when opc != 3 (AND/ORR/EOR), only XZR for ANDS (opc==3).
+            if opc != 3 and rd == 31:
                 return None
             imm = decode_bitmask_imm(sf, N, immr, imms)
             if imm is None:
@@ -131,7 +138,7 @@ def decode_arm64_insn(w: int) -> DecodedOp | None:
             N = (w >> 22) & 1
             immr = (w >> 16) & 0x3F
             imms = (w >> 10) & 0x3F
-            if N != sf or opc == 3:
+            if N != sf or opc == 3 or (sf == 0 and (immr >= 32 or imms >= 32)):
                 return None
             return DecodedOp("bitfield", {"sf": sf, "opc": opc, "rd": rd, "rn": rn, "immr": immr, "imms": imms})
 
@@ -141,7 +148,7 @@ def decode_arm64_insn(w: int) -> DecodedOp | None:
             N = (w >> 22) & 1
             o0 = (w >> 21) & 1
             imms = (w >> 10) & 0x3F
-            if op21 == 0 and N == sf and o0 == 0:
+            if op21 == 0 and N == sf and o0 == 0 and not (sf == 0 and imms >= 32):
                 return DecodedOp("extr", {"sf": sf, "rd": rd, "rn": rn, "rm": rm, "lsb": imms})
             return None
 
@@ -185,6 +192,9 @@ def decode_arm64_insn(w: int) -> DecodedOp | None:
             imm3 = (w >> 10) & 0x7
             if imm3 > 4:
                 return None
+            # In AArch64 addsub_ext, rn==31 is ALWAYS SP/WSP, and rd==31 is SP/WSP when setflags==0.
+            if rn == 31 or (setflags == 0 and rd == 31):
+                return None
             return DecodedOp("addsub_ext", {
                 "sf": sf, "sub": sub, "setflags": setflags, "option": option, "amount": imm3,
                 "rd": rd, "rn": rn, "rm": rm,
@@ -224,7 +234,7 @@ def decode_arm64_insn(w: int) -> DecodedOp | None:
         # Data-processing (1 source): op1==1, op2==0b0110, bit30==1, bit29==0, bits[20:16]==0 (RBIT/REV/CLZ/CLS)
         if op1 == 1 and op2 == 0x6 and ((w >> 29) & 0x3) == 2 and rm == 0:
             opcode = (w >> 10) & 0x3F
-            if opcode in (0, 1, 2, 3, 4, 5):
+            if opcode in (0, 1, 2, 4, 5) or (opcode == 3 and sf == 1):
                 return DecodedOp("dp1", {"sf": sf, "opcode": opcode, "rd": rd, "rn": rn})
             return None
 
@@ -244,8 +254,12 @@ def decode_arm64_insn(w: int) -> DecodedOp | None:
     return None
 
 
-def decode_arm64_sequence(raw: bytes) -> list[DecodedOp] | None:
-    """Decode a complete straight-line ARM64 leaf function ending in `ret`. Returns None if any insn is unsupported."""
+def decode_arm64_sequence(raw: bytes, allow_callee_saved_writes: bool = False) -> list[DecodedOp] | None:
+    """Decode a complete straight-line ARM64 leaf function ending in `ret`. Returns None if any insn is unsupported.
+
+    Unless `allow_callee_saved_writes=True`, rejects writes to Darwin platform / callee-saved / FP / LR
+    registers (`x18..x30`) so stackless pure-register proofs cannot falsely certify ABI-clobbering code.
+    """
     if not raw or (len(raw) % 4) != 0:
         return None
     ops: list[DecodedOp] = []
@@ -254,6 +268,10 @@ def decode_arm64_sequence(raw: bytes) -> list[DecodedOp] | None:
         op = decode_arm64_insn(w)
         if op is None:
             return None
+        if not allow_callee_saved_writes:
+            rd = op.args.get("rd")
+            if isinstance(rd, int) and 18 <= rd <= 30:
+                return None
         ops.append(op)
         if op.kind == "ret":
             return ops
@@ -666,7 +684,8 @@ def _eval_z3_sequence(
             return z3.LShR(val, amt)
         if shift_t == 2:
             return val >> amt
-        return z3.RotateRight(val, amt)
+        s = amt % w
+        return z3.Concat(z3.Extract(s - 1, 0, val), z3.Extract(w - 1, s, val)) if s else val
 
     for op in ops:
         k, a = op.kind, op.args
@@ -852,11 +871,16 @@ def _eval_z3_sequence(
     return None
 
 
+DEFAULT_Z3_RLIMIT = 20_000_000
+
+
 def prove_arm64_equiv_z3(
     base_raw: bytes,
     cand_raw: bytes,
     timeout_ms: int = 1000,
     ret_regs: tuple[int, ...] = (0,),
+    rlimit: int = DEFAULT_Z3_RLIMIT,
+    return_smt2: bool = False,
 ) -> dict[str, Any]:
     """Formally prove equivalence across ALL `2^384` (x0..x5) inputs via Z3, supporting single (`x0`) or multi-register (`x0..x1`) returns."""
     try:
@@ -882,30 +906,48 @@ def prove_arm64_equiv_z3(
 
             solver = z3.Solver()
             solver.set("timeout", int(timeout_ms))
+            if rlimit and rlimit > 0:
+                solver.set("rlimit", int(rlimit))
             solver.add(z3.Or(*[b != c for b, c in zip(eb_tuple, ec_tuple)]))
+            smt2_cert: str | None = None
+            if return_smt2:
+                smt2_cert = "(set-logic QF_BV)\n" + solver.to_smt2()
             chk = solver.check()
         except Exception as exc:
             return {"available": True, "status": f"z3_eval_error:{type(exc).__name__}", "proved_equiv": False}
         if chk == z3.unsat:
             tag = "proved_equiv_all_2_384" if ret_regs == (0,) else f"proved_equiv_all_2_384_regs_{'_'.join(str(r) for r in ret_regs)}"
-            return {"available": True, "status": tag, "proved_equiv": True, "ret_regs": list(ret_regs)}
+            res: dict[str, Any] = {
+                "available": True,
+                "status": tag,
+                "proved_equiv": True,
+                "ret_regs": list(ret_regs),
+                "rlimit": int(rlimit),
+            }
+            if smt2_cert is not None:
+                res["smt2"] = smt2_cert
+            return res
         if chk == z3.sat:
             m = solver.model()
             ce = [int(m.evaluate(x, model_completion=True).as_long()) for x in xs]
             out_b = [int(m.evaluate(e, model_completion=True).as_long()) for e in eb_tuple]
             out_c = [int(m.evaluate(e, model_completion=True).as_long()) for e in ec_tuple]
-            return {
+            res = {
                 "available": True,
                 "status": "counterexample_found",
                 "proved_equiv": False,
                 "ret_regs": list(ret_regs),
+                "rlimit": int(rlimit),
                 "counterexample": {
                     "inputs": ce,
                     "expected": out_b[0] if len(out_b) == 1 else out_b,
                     "actual": out_c[0] if len(out_c) == 1 else out_c,
                 },
             }
-        return {"available": True, "status": "timeout", "proved_equiv": False}
+            if smt2_cert is not None:
+                res["smt2"] = smt2_cert
+            return res
+        return {"available": True, "status": "timeout", "proved_equiv": False, "rlimit": int(rlimit)}
 
 
 # =====================================================================

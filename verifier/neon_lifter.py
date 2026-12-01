@@ -19,15 +19,36 @@ from __future__ import annotations
 
 import re
 import struct
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from mlx_compiler.anc_cli import disassemble_arm64  # noqa: E402
 from verifier.neon_client import is_pure_neon_leaf_arm64  # noqa: E402
+
+_OBJDUMP_INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s*\t(.*)$")
+
+
+def disassemble_arm64(raw: bytes) -> list[str]:
+    """Self-contained TCB ARM64 disassembler using system `clang` + `objdump` (zero `mlx_compiler` imports)."""
+    with tempfile.TemporaryDirectory() as td:
+        s_path = Path(td) / "fn.s"
+        o_path = Path(td) / "fn.o"
+        words = [int.from_bytes(raw[i : i + 4], "little") for i in range(0, len(raw), 4)]
+        asm_body = ".text\n.p2align 2\n_fn:\n" + "".join(f"  .long 0x{w:08x}\n" for w in words)
+        s_path.write_text(asm_body)
+        subprocess.run(
+            ["/usr/bin/clang", "-arch", "arm64", "-c", str(s_path), "-o", str(o_path)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        out = subprocess.check_output(["/usr/bin/objdump", "-d", "--no-show-raw-insn", str(o_path)], text=True)
+        return [m.group(1).strip() for ln in out.splitlines() if (m := _OBJDUMP_INSN_RE.match(ln))]
 
 try:
     import z3  # type: ignore
@@ -469,7 +490,10 @@ def _eval_neon_symbolic(
             rm, _, _ = vreg(ops[2])
             sh = _parse_imm(ops[3]) & 63
             la = _lanes(v[rn] ^ v[rm], 2, 64)
-            out_x = [z3.RotateRight(a, sh) for a in la]
+            out_x = [
+                (z3.Concat(z3.Extract(sh - 1, 0, a), z3.Extract(63, sh, a)) if sh else a)
+                for a in la
+            ]
             v[rd] = _pack(out_x)
             continue
 
@@ -950,6 +974,9 @@ def _eval_neon_symbolic(
     return v[ret_regs[0]] if len(ret_regs) == 1 else tuple(v[r] for r in ret_regs)
 
 
+DEFAULT_NEON_Z3_RLIMIT = 50_000_000
+
+
 def prove_neon_equiv_z3(
     baseline_raw: bytes,
     candidate_raw: bytes,
@@ -957,6 +984,8 @@ def prove_neon_equiv_z3(
     ret_regs: tuple[int, ...] = (0,),
     n_input_regs: int = 4,
     ret_bits: int = 128,
+    rlimit: int = DEFAULT_NEON_Z3_RLIMIT,
+    return_smt2: bool = False,
 ) -> dict[str, Any]:
     """Formally prove bit-exact equivalence across ALL `2^(128*n_input_regs)` `(v0..v{n-1})` inputs via Z3.
 
@@ -965,8 +994,8 @@ def prove_neon_equiv_z3(
     """
     if not Z3_AVAILABLE:
         return {"available": False, "proved_equiv": False, "status": "z3_not_installed"}
-    if baseline_raw == candidate_raw:
-        return {"available": True, "proved_equiv": True, "status": "identical_bytes", "ret_regs": list(ret_regs)}
+    if baseline_raw == candidate_raw and not return_smt2:
+        return {"available": True, "proved_equiv": True, "status": "identical_bytes", "ret_regs": list(ret_regs), "rlimit": int(rlimit)}
     ok1, why1 = is_pure_neon_leaf_arm64(baseline_raw)
     ok2, why2 = is_pure_neon_leaf_arm64(candidate_raw)
     if not ok1 or not ok2:
@@ -989,12 +1018,22 @@ def prove_neon_equiv_z3(
 
     solver = z3.Solver()
     solver.set("timeout", int(timeout_ms))
+    if rlimit and rlimit > 0:
+        solver.set("rlimit", int(rlimit))
     solver.add(z3.Or(*[b != c for b, c in zip(ob_cmp, oc_cmp)]))
+    smt2_cert: str | None = None
+    if return_smt2:
+        body = solver.to_smt2()
+        logic = "QF_FPBV" if ("FloatingPoint" in body or "fp." in body) else "QF_BV"
+        smt2_cert = f"(set-logic {logic})\n" + body
     chk = solver.check()
     if chk == z3.unsat:
         dom_bits = 128 * n_input_regs
         tag = f"proved_equiv_all_2_{dom_bits}" if ret_regs == (0,) else f"proved_equiv_all_2_{dom_bits}_regs_{'_'.join(str(r) for r in ret_regs)}"
-        return {"available": True, "proved_equiv": True, "status": tag, "ret_regs": list(ret_regs)}
+        out_d: dict[str, Any] = {"available": True, "proved_equiv": True, "status": tag, "ret_regs": list(ret_regs), "rlimit": int(rlimit)}
+        if smt2_cert is not None:
+            out_d["smt2"] = smt2_cert
+        return out_d
     if chk == z3.sat:
         m = solver.model()
         def split128(val_expr: Any) -> list[int]:
@@ -1003,18 +1042,22 @@ def prove_neon_equiv_z3(
         in_flat: list[int] = []
         for vi in v_in:
             in_flat.extend(split128(vi))
-        return {
+        out_d = {
             "available": True,
             "proved_equiv": False,
             "status": "counterexample_found",
             "ret_regs": list(ret_regs),
+            "rlimit": int(rlimit),
             "counterexample": {
                 "inputs_u64x8": in_flat,
                 "expected_u64x2": split128(ob_t[0]) if len(ob_t) == 1 else [split128(e) for e in ob_t],
                 "actual_u64x2": split128(oc_t[0]) if len(oc_t) == 1 else [split128(e) for e in oc_t],
             },
         }
-    return {"available": True, "proved_equiv": False, "status": "z3_timeout"}
+        if smt2_cert is not None:
+            out_d["smt2"] = smt2_cert
+        return out_d
+    return {"available": True, "proved_equiv": False, "status": "z3_timeout", "rlimit": int(rlimit)}
 
 
 def _lanes_match_ieee(z3_lo: int, z3_hi: int, m1_lo: int, m1_hi: int) -> bool:

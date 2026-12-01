@@ -32,7 +32,20 @@ SEATBELT_PROFILE = """(version 1)
 (deny network*)
 (deny file-write*)
 (deny process-fork)
+(deny mach-register)
+(deny ipc-posix-shm-write*)
+(deny sysctl-write)
 """
+
+_ALLOWED_CHILD_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR")
+
+
+def _minimal_child_env() -> dict[str, str]:
+    """Scrub API keys, GitHub/HF/cloud tokens, and user-site paths from sandboxed child env."""
+    env = {k: os.environ[k] for k in _ALLOWED_CHILD_ENV_KEYS if k in os.environ}
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
 
 # Executed inside the isolated child `python3 -I` process.
 # Receives RPC FD, user code (base64-encoded via stdin to avoid argv size limits).
@@ -157,15 +170,29 @@ def run_anc_code(
     if not code or not code.strip():
         return {"ok": False, "error": "Empty `code` script.", "elapsed_ms": 0.0}
 
+    use_seatbelt = seatbelt_available()
+    if not use_seatbelt:
+        return {
+            "ok": False,
+            "error": "Seatbelt sandbox (`/usr/bin/sandbox-exec`) is unavailable; refusing unsandboxed `anc_run` execution (fail-closed).",
+            "error_category": "sandbox_unavailable",
+            "sandboxed": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+
     parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     os.set_inheritable(child_sock.fileno(), True)
 
-    use_seatbelt = seatbelt_available()
-    cmd = (
-        [str(SANDBOX_EXEC_BIN), "-p", SEATBELT_PROFILE, sys.executable, "-I", "-c", _CHILD_BOOTSTRAP, str(child_sock.fileno())]
-        if use_seatbelt
-        else [sys.executable, "-I", "-c", _CHILD_BOOTSTRAP, str(child_sock.fileno())]
-    )
+    cmd = [
+        str(SANDBOX_EXEC_BIN),
+        "-p",
+        SEATBELT_PROFILE,
+        sys.executable,
+        "-I",
+        "-c",
+        _CHILD_BOOTSTRAP,
+        str(child_sock.fileno()),
+    ]
 
     proc = subprocess.Popen(
         cmd,
@@ -173,6 +200,7 @@ def run_anc_code(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         pass_fds=(child_sock.fileno(),),
+        env=_minimal_child_env(),
     )
     child_sock.close()
 

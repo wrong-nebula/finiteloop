@@ -514,8 +514,16 @@ def capabilities_payload() -> dict[str, Any]:
             "verify-mem": "Run Track 3 extended-ABI suite (`arm64-u128-pair`, `arm64-hfa4`, guard-paged `arm64-mem64-leaf` + loops + Z3 + dudect)",
             "cryptogate": "Track 2 CryptoGate 3-layer constant-time cryptographic CI gate (`audit`, `repair`, `suite` + SHA-256 CT certificates)",
             "opt": "Drop-in ARM64 Mach-O `.o` binary-rewriting superoptimizer & CT hardener (`anc-opt` / `CC=./anc-cc` + SHA-256 proof manifest)",
+            "verify-obj-equiv": "Clean-room standalone subprocess re-checker (`verifier/recheck_obj.py`) for `(orig.o, opt.o)` + SMT-LIB2 export & dual-solver replay",
         },
+        "assumptions_and_departures": _get_trust_boundary(),
     }
+
+
+def _get_trust_boundary() -> dict[str, Any]:
+    from verifier.trust_boundary import get_assumptions_and_departures
+
+    return get_assumptions_and_departures()
 
 
 def _emit_response(payload: dict[str, Any], as_json: bool) -> None:
@@ -551,6 +559,11 @@ def _emit_response(payload: dict[str, Any], as_json: bool) -> None:
 
 
 def main() -> None:
+    if len(sys.argv) >= 2 and sys.argv[1] == "verify-obj-equiv":
+        # Hard TCB split: run clean-room re-checker in a completely fresh isolated subprocess
+        recheck_script = ROOT / "verifier" / "recheck_obj.py"
+        p = subprocess.run([sys.executable, str(recheck_script), *sys.argv[2:]])
+        sys.exit(p.returncode)
     if len(sys.argv) >= 2 and sys.argv[1] == "cryptogate":
         from cryptogate.cli import main as cg_main
 
@@ -664,6 +677,10 @@ def main() -> None:
     sub.add_parser(
         "opt",
         help="Drop-in ARM64 Mach-O `.o` binary-rewriting superoptimizer & CryptoGate CT hardener",
+    )
+    sub.add_parser(
+        "verify-obj-equiv",
+        help="Clean-room standalone subprocess re-checker for `(orig.o, opt.o)` equivalence + SMT-LIB2 export",
     )
 
     args = parser.parse_args()

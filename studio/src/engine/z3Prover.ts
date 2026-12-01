@@ -55,7 +55,7 @@ let z3Promise: Promise<Z3Module> | null = null;
 
 async function ensureZ3ScriptLoaded(): Promise<void> {
   const g = globalThis as Record<string, unknown>;
-  if (typeof g.initZ3 === 'function') return;
+  if (typeof g.initZ3 === 'function' || typeof document === 'undefined') return;
   await new Promise<void>((resolve, reject) => {
     const existing = document.querySelector('script[data-z3-built="1"]');
     if (existing) {
@@ -477,8 +477,8 @@ class Arm64Z3Lifter {
   }
 
   async stepInstruction(s: SymState, u: number): Promise<void> {
-    // 1. Add/Sub immediate (`add`, `adds`, `sub`, `subs`, `cmp`, `cmn`)
-    if ((u & 0x1f000000) === 0x11000000) {
+    // 1. Add/Sub immediate (`add`, `adds`, `sub`, `subs`, `cmp`, `cmn`) — bit 23 must be 0 (bit 23=1 is MTE ADDG/SUBG)
+    if ((u & 0x1f800000) === 0x11000000) {
       const is64 = (u >>> 31) === 1;
       const isSub = ((u >>> 30) & 1) === 1;
       const setFlags = ((u >>> 29) & 1) === 1;
@@ -547,7 +547,11 @@ class Arm64Z3Lifter {
     if ((u & 0x1f800000) === 0x12800000) {
       const is64 = (u >>> 31) === 1;
       const opc = (u >>> 29) & 3;
-      const hw = ((u >>> 21) & 3) * 16;
+      const hwField = (u >>> 21) & 3;
+      if (opc === 1 || (!is64 && hwField >= 2)) {
+        throw new Error(`Unallocated move-wide encoding 0x${u.toString(16)}`);
+      }
+      const hw = hwField * 16;
       const imm16 = BigInt((u >>> 5) & 0xffff);
       const rd = u & 0x1f;
       const bits = is64 ? 64 : 32;
@@ -573,8 +577,12 @@ class Arm64Z3Lifter {
     if ((u & 0x1f800000) === 0x13000000) {
       const is64 = (u >>> 31) === 1;
       const opc = (u >>> 29) & 3;
+      const nBit = (u >>> 22) & 1;
       const immr = (u >>> 16) & 0x3f;
       const imms = (u >>> 10) & 0x3f;
+      if (opc === 3 || nBit !== (is64 ? 1 : 0) || (!is64 && (immr >= 32 || imms >= 32))) {
+        throw new Error(`Unallocated bitfield encoding 0x${u.toString(16)}`);
+      }
       const rn = (u >>> 5) & 0x1f;
       const rd = u & 0x1f;
       const bits = is64 ? 64 : 32;
@@ -637,10 +645,14 @@ class Arm64Z3Lifter {
     }
 
     // 5. Extract (`extr` / `ror`)
-    if ((u & 0x1f800000) === 0x13800000) {
+    if ((u & 0x7fa00000) === 0x13800000) {
       const is64 = (u >>> 31) === 1;
+      const nBit = (u >>> 22) & 1;
       const rm = (u >>> 16) & 0x1f;
       const imms = (u >>> 10) & 0x3f;
+      if (nBit !== (is64 ? 1 : 0) || (!is64 && imms >= 32)) {
+        throw new Error(`Unallocated extr encoding 0x${u.toString(16)}`);
+      }
       const rn = (u >>> 5) & 0x1f;
       const rd = u & 0x1f;
       const bits = is64 ? 64 : 32;
@@ -660,6 +672,9 @@ class Arm64Z3Lifter {
       const inv = (u >>> 21) & 1;
       const rm = (u >>> 16) & 0x1f;
       const imm6 = (u >>> 10) & 0x3f;
+      if (!is64 && imm6 >= 32) {
+        throw new Error(`Unallocated 32-bit logical shift imm6=${imm6} in 0x${u.toString(16)}`);
+      }
       const rn = (u >>> 5) & 0x1f;
       const rd = u & 0x1f;
       const bits = is64 ? 64 : 32;
@@ -704,6 +719,9 @@ class Arm64Z3Lifter {
       const shift = (u >>> 22) & 3;
       const rm = (u >>> 16) & 0x1f;
       const imm6 = (u >>> 10) & 0x3f;
+      if (shift === 3 || (!is64 && imm6 >= 32)) {
+        throw new Error(`Unallocated addsub_reg shift=${shift} imm6=${imm6} in 0x${u.toString(16)}`);
+      }
       const rn = (u >>> 5) & 0x1f;
       const rd = u & 0x1f;
       const bits = is64 ? 64 : 32;
@@ -741,8 +759,8 @@ class Arm64Z3Lifter {
       return;
     }
 
-    // 9. Conditional compare (`ccmp`, `ccmn`)
-    if ((u & 0x1fe00410) === 0x1a400000) {
+    // 9. Conditional compare (`ccmp`, `ccmn`) — bit 29 must be 1
+    if ((u & 0x3fe00410) === 0x3a400000) {
       const is64 = (u >>> 31) === 1;
       const isSub = ((u >>> 30) & 1) === 1;
       const isImm = ((u >>> 11) & 1) === 1;
@@ -775,8 +793,8 @@ class Arm64Z3Lifter {
       return;
     }
 
-    // 10. Conditional select (`csel`, `csinc`, `csinv`, `csneg`, `cset`, `csetm`)
-    if ((u & 0x1fe00800) === 0x1a800000) {
+    // 10. Conditional select (`csel`, `csinc`, `csinv`, `csneg`, `cset`, `csetm`) — bit 29 must be 0
+    if ((u & 0x3fe00800) === 0x1a800000) {
       const is64 = (u >>> 31) === 1;
       const op = (u >>> 30) & 1;
       const op2 = (u >>> 10) & 3;
@@ -795,8 +813,8 @@ class Arm64Z3Lifter {
       return;
     }
 
-    // 11. Data-processing 2-source (`udiv`, `sdiv`, `lsl`, `lsr`, `asr`, `ror`)
-    if ((u & 0x5fe00000) === 0x1ac00000) {
+    // 11. Data-processing 2-source (`udiv`, `sdiv`, `lsl`, `lsr`, `asr`, `ror`) — bits 30:29 must be 00
+    if ((u & 0x7fe00000) === 0x1ac00000) {
       const is64 = (u >>> 31) === 1;
       const rm = (u >>> 16) & 0x1f;
       const opcode = (u >>> 10) & 0x3f;
