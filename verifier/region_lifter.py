@@ -1416,6 +1416,14 @@ def compute_conservative_live_out(
             if mnem.startswith("b."):
                 read_flags = True
             _scan_reads(ops)
+            if mnem in ("bl", "blr", "blraa", "blrab", "blraaz", "blrabz"):
+                # AAPCS64 & ARM64 linker veneers unconditionally allow clobbering IP0/IP1 (`x16`/`x17`)
+                # and PSTATE `NZCV` flags across any subroutine call.
+                for r in (16, 17):
+                    if r not in read_g:
+                        live_g.discard(r)
+                if not read_flags:
+                    live_flags = False
             break
 
         if base in ("pacibsp", "autibsp", "paciasp", "autiasp", "xpaclri"):
@@ -1518,7 +1526,7 @@ def find_region_barriers_and_targets(
             barriers.add(i)
             # Extract internal branch target address if present
             if mnem in ("b", "cbz", "cbnz", "tbz", "tbnz") or mnem.startswith("b."):
-                m = re.search(r"0x([0-9a-fA-F]+)", rest)
+                m = re.search(r"(?<!#)0x([0-9a-fA-F]+)", rest)
                 if m:
                     t_addr = int(m.group(1), 16)
                     if t_addr in addr_to_idx:

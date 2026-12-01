@@ -337,7 +337,7 @@ def prove_region_relational_ct_z3(
 # =====================================================================
 
 def _parse_branch_target(rest: str, addr_to_idx: dict[int, int]) -> int | None:
-    m = re.search(r"0x([0-9a-fA-F]+)", rest)
+    m = re.search(r"(?<!#)0x([0-9a-fA-F]+)", rest)
     if not m:
         return None
     t_addr = int(m.group(1), 16)

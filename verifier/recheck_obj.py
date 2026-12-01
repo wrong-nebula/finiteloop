@@ -57,6 +57,12 @@ from verifier.region_lifter import (  # noqa: E402
     find_region_barriers_and_targets,
     prove_region_equiv_z3,
 )
+from verifier.relational_ct import CTPolicy, prove_region_relational_ct_z3  # noqa: E402
+from verifier.sese_diamond import (  # noqa: E402
+    prove_sese_diamond_equiv_z3,
+    split_sese_subregions,
+    validate_sese_region,
+)
 from verifier.smt_cert import replay_smt2_certificate  # noqa: E402
 from verifier.trust_boundary import get_assumptions_and_departures  # noqa: E402
 
@@ -517,8 +523,6 @@ def _recheck_symbol_regions(
             safe2, barriers2, targets2 = find_region_barriers_and_targets(dis2, reloc_rel)
             if not safe1 or not safe2:
                 errors.append("region_indirect_branch_forbidden")
-            if targets1 != targets2:
-                errors.append("region_branch_targets_changed")
 
             # Compute exact maximal contiguous modified instruction hunks
             hunks: list[tuple[int, int]] = []
@@ -540,9 +544,10 @@ def _recheck_symbol_regions(
             all_targets = targets1 | targets2
             reloc_indices = {r // 4 for r in reloc_rel}
 
-            # Soundly coalesce adjacent small hunks separated by 1 unchanged straight-line
-            # instruction (no barriers/targets in between, combined <= 16 insns) so 3-insn
-            # scheduled pair rewrites `[ldr, mid, ldr] -> [ldp, mid, nop]` verify as one hunk.
+            # Soundly coalesce adjacent small hunks:
+            #  (a) straight-line gap-1 rewrites (`[ldr, mid, ldr] -> [ldp, mid, nop]`, <= 16 insns)
+            #  (b) bounded SESE acyclic CFG diamonds (`<= 4` blocks, `<= 32` insns) where an unchanged
+            #      instruction sits inside the diamond between modified branch/merge instructions.
             merged_hunks: list[tuple[int, int]] = []
             for hs, he in hunks:
                 if merged_hunks:
@@ -557,24 +562,65 @@ def _recheck_symbol_regions(
                     ):
                         merged_hunks[-1] = (ps, he)
                         continue
+                    if (
+                        (he - ps) <= 32
+                        and any(k in all_barriers for k in range(ps, he))
+                        and validate_sese_region(dis1, ps, he, reloc_indices).ok
+                        and validate_sese_region(dis2, ps, he, reloc_indices).ok
+                    ):
+                        merged_hunks[-1] = (ps, he)
+                        continue
                 merged_hunks.append((hs, he))
             hunks = merged_hunks
 
+            # Decompose any hunk containing internal branches at sound SESE cut-points so
+            # consecutive adjacent branch diamonds verify independently (<= 4 blocks each).
+            expanded_hunks: list[tuple[int, int]] = []
+            for hs, he in hunks:
+                if any(k in all_barriers for k in range(hs, he)) or any(hs < t < he for t in all_targets):
+                    sub = split_sese_subregions(dis1, dis2, hs, he, reloc_indices, max_blocks=4, max_insns=32)
+                    if sub:
+                        expanded_hunks.extend(sub)
+                        continue
+                expanded_hunks.append((hs, he))
+            hunks = expanded_hunks
+
             region_certs: list[dict[str, Any]] = []
             active_insns_saved = 0
+            sese_diamonds_verified = 0
             ct_ok = True
             ct_why = "ok"
 
             if not errors:
                 for h_idx, (h_start, h_end) in enumerate(hunks):
+                    # First reject any relocation modification unconditionally
                     for idx in range(h_start, h_end):
                         if idx in reloc_indices:
                             errors.append(f"reloc_instruction_modified:0x{idx * 4:x}")
-                        elif idx in all_barriers:
-                            errors.append(f"barrier_instruction_modified:0x{idx * 4:x}")
-                    for t in all_targets:
-                        if h_start < t < h_end:
-                            errors.append(f"branch_target_inside_modified_region:0x{t * 4:x}")
+                    if errors:
+                        break
+
+                    has_internal_barrier = any(idx in all_barriers for idx in range(h_start, h_end))
+                    has_internal_target = any(h_start < t < h_end for t in all_targets)
+                    is_sese_hunk = False
+
+                    if has_internal_barrier or has_internal_target:
+                        val1 = validate_sese_region(dis1, h_start, h_end, reloc_indices)
+                        val2 = validate_sese_region(dis2, h_start, h_end, reloc_indices)
+                        if val1.ok and val2.ok:
+                            is_sese_hunk = True
+                            if require_ct and val2.branch_count > 0:
+                                ct_ok = False
+                                ct_why = f"sese_opt_has_branch:{val2.branch_count}"
+                        else:
+                            for idx in range(h_start, h_end):
+                                if idx in all_barriers:
+                                    errors.append(f"barrier_instruction_modified:0x{idx * 4:x}")
+                            for t in all_targets:
+                                if h_start < t < h_end:
+                                    errors.append(f"branch_target_inside_modified_region:0x{t * 4:x}")
+                            if not errors:
+                                errors.append(f"sese_validation_failed:{val1.reason}|{val2.reason}")
 
                     if errors:
                         break
@@ -589,52 +635,112 @@ def _recheck_symbol_regions(
                         errors.append(f"ct_static_failed:{ct_why}")
                         break
 
-                    live_g, live_v, live_f = compute_conservative_live_out(dis1, h_end)
+                    # Sound by backward congruence across verified hunks: computing live-out on `dis2`
+                    # accurately reflects post-hunk dead scratch/flags after consecutive SESE diamonds.
+                    live_g, live_v, live_f = compute_conservative_live_out(dis2, h_end)
                     orig_slice = s1.slot_raw[h_start * 4 : h_end * 4]
                     opt_slice = s2.slot_raw[h_start * 4 : h_end * 4]
-                    zres = prove_region_equiv_z3(
-                        orig_slice,
-                        opt_slice,
-                        live_out_gprs=live_g,
-                        live_out_vregs=live_v,
-                        live_out_flags=live_f,
-                        timeout_ms=timeout_ms,
-                        return_smt2=True,
-                        orig_dis=dis1[h_start:h_end],
-                        opt_dis=dis2[h_start:h_end],
-                    )
-                    if not zres.get("proved_equiv"):
-                        # Sound backward context extension (up to 8 insns) within the same
-                        # barrier-free, branch-target-free straight-line basic block:
-                        # required for redundant reload / duplicate-load / round-trip mov elimination
-                        # where prefix instructions establishing the invariant are unchanged.
-                        h_ext = h_start
-                        for _step in range(8):
-                            if (
-                                h_ext <= 0
-                                or (h_ext - 1) in barriers1
-                                or (h_ext - 1) in barriers2
-                                or h_ext in targets1
-                                or h_ext in targets2
-                                or s1.slot_raw[(h_ext - 1) * 4 : h_ext * 4]
-                                != s2.slot_raw[(h_ext - 1) * 4 : h_ext * 4]
-                            ):
-                                break
-                            h_ext -= 1
-                            zres_ext = prove_region_equiv_z3(
-                                s1.slot_raw[h_ext * 4 : h_end * 4],
-                                s2.slot_raw[h_ext * 4 : h_end * 4],
-                                live_out_gprs=live_g,
-                                live_out_vregs=live_v,
-                                live_out_flags=live_f,
+
+                    if is_sese_hunk:
+                        if require_ct:
+                            rct = prove_region_relational_ct_z3(
+                                opt_slice,
+                                policy=CTPolicy.from_preset("abi_secret_all_args"),
+                                dis=dis2[h_start:h_end],
                                 timeout_ms=timeout_ms,
-                                return_smt2=True,
-                                orig_dis=dis1[h_ext:h_end],
-                                opt_dis=dis2[h_ext:h_end],
                             )
-                            if zres_ext.get("proved_equiv"):
-                                zres = zres_ext
+                            if not rct.get("ct_proved"):
+                                ct_ok = False
+                                ct_why = f"sese_relational_ct_failed:{rct.get('status')}"
+                                errors.append(f"ct_static_failed:{ct_why}")
                                 break
+                        zres = prove_sese_diamond_equiv_z3(
+                            orig_slice,
+                            opt_slice,
+                            live_out_gprs=live_g,
+                            live_out_vregs=live_v,
+                            live_out_flags=live_f,
+                            timeout_ms=timeout_ms,
+                            return_smt2=True,
+                            orig_dis=dis1[h_start:h_end],
+                            opt_dis=dis2[h_start:h_end],
+                        )
+                        if not zres.get("proved_equiv"):
+                            # Sound backward context extension (up to 4 unchanged straight-line insns
+                            # immediately preceding the diamond, e.g. `cmp` / `tst` feeding `b.cc`)
+                            h_ext = h_start
+                            for _step in range(4):
+                                if (
+                                    h_ext <= 0
+                                    or (h_ext - 1) in barriers1
+                                    or (h_ext - 1) in barriers2
+                                    or h_ext in targets1
+                                    or h_ext in targets2
+                                    or s1.slot_raw[(h_ext - 1) * 4 : h_ext * 4]
+                                    != s2.slot_raw[(h_ext - 1) * 4 : h_ext * 4]
+                                ):
+                                    break
+                                h_ext -= 1
+                                zres_ext = prove_sese_diamond_equiv_z3(
+                                    s1.slot_raw[h_ext * 4 : h_end * 4],
+                                    s2.slot_raw[h_ext * 4 : h_end * 4],
+                                    live_out_gprs=live_g,
+                                    live_out_vregs=live_v,
+                                    live_out_flags=live_f,
+                                    timeout_ms=timeout_ms,
+                                    return_smt2=True,
+                                    orig_dis=dis1[h_ext:h_end],
+                                    opt_dis=dis2[h_ext:h_end],
+                                )
+                                if zres_ext.get("proved_equiv"):
+                                    zres = zres_ext
+                                    break
+                        if zres.get("proved_equiv"):
+                            sese_diamonds_verified += 1
+                    else:
+                        zres = prove_region_equiv_z3(
+                            orig_slice,
+                            opt_slice,
+                            live_out_gprs=live_g,
+                            live_out_vregs=live_v,
+                            live_out_flags=live_f,
+                            timeout_ms=timeout_ms,
+                            return_smt2=True,
+                            orig_dis=dis1[h_start:h_end],
+                            opt_dis=dis2[h_start:h_end],
+                        )
+                        if not zres.get("proved_equiv"):
+                            # Sound backward context extension (up to 8 insns) within the same
+                            # barrier-free, branch-target-free straight-line basic block:
+                            # required for redundant reload / duplicate-load / round-trip mov elimination
+                            # where prefix instructions establishing the invariant are unchanged.
+                            h_ext = h_start
+                            for _step in range(8):
+                                if (
+                                    h_ext <= 0
+                                    or (h_ext - 1) in barriers1
+                                    or (h_ext - 1) in barriers2
+                                    or h_ext in targets1
+                                    or h_ext in targets2
+                                    or s1.slot_raw[(h_ext - 1) * 4 : h_ext * 4]
+                                    != s2.slot_raw[(h_ext - 1) * 4 : h_ext * 4]
+                                ):
+                                    break
+                                h_ext -= 1
+                                zres_ext = prove_region_equiv_z3(
+                                    s1.slot_raw[h_ext * 4 : h_end * 4],
+                                    s2.slot_raw[h_ext * 4 : h_end * 4],
+                                    live_out_gprs=live_g,
+                                    live_out_vregs=live_v,
+                                    live_out_flags=live_f,
+                                    timeout_ms=timeout_ms,
+                                    return_smt2=True,
+                                    orig_dis=dis1[h_ext:h_end],
+                                    opt_dis=dis2[h_ext:h_end],
+                                )
+                                if zres_ext.get("proved_equiv"):
+                                    zres = zres_ext
+                                    break
                     if not zres.get("proved_equiv"):
                         errors.append(f"region_hunk_{h_idx}_not_proved:{zres.get('status')}")
                         break
@@ -697,6 +803,7 @@ def _recheck_symbol_regions(
                     "slot_bytes": s1.slot_bytes,
                     "size_delta_bytes": -(active_insns_saved * 4),
                     "regions_verified": len(hunks),
+                    "sese_diamonds_verified": sese_diamonds_verified,
                     "tail_nop_clean": s2.tail_nop_clean,
                     "has_relocs": has_relocs,
                     "z3_proved": True,
