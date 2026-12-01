@@ -93,8 +93,13 @@ DPO_QA_QUESTIONS: dict[str, dict[str, Any]] = {
     ),
     "chosen_clearly_better": noul_question(
         "Given the prompt, formal metadata (`bytes_saved`, `chosen_ct`, `rejected_ct`, `z3_proved_both`), "
-        "and raw instruction words, is `chosen` a clean, clearly preferable training target over `rejected`?",
-        true_criteria="Chosen is well-formed hex u32_words and clearly improves brevity or constant-time safety.",
+        "and raw instruction words, is `chosen` a clean, clearly preferable training target over `rejected`? "
+        "Note: a constant-time hardening pair (`chosen_ct=true`, `rejected_ct=false`) is explicitly preferable "
+        "even when `bytes_saved` is negative, because branchless constant-time code is often longer than branchy code.",
+        true_criteria=(
+            "Chosen is well-formed hex u32_words and improves either brevity (`bytes_saved > 0`) "
+            "or constant-time safety (`chosen_ct=true` over `rejected_ct=false`, even if `bytes_saved <= 0`)."
+        ),
         false_criteria="Preference signal looks noisy, corrupted, or contradictory.",
     ),
     "data_quality": score_question(
@@ -141,22 +146,26 @@ def format_spec_qa_state(row: dict[str, Any]) -> tuple[str, bool]:
         f"symbol: {sym}\n"
         f"seen_prompt: {seen}\n"
         f"{para_lines}\n"
-        f"c_body:\n{c_body[:1600]}\n"
-        f"arm64_asm:\n{asm[:1600]}"
+        f"c_body:\n{c_body[:4000]}\n"
+        f"arm64_asm:\n{asm[:4000]}"
     )
     return state, bool(paras)
 
 
-def _format_prompt_preview(prompt: Any) -> str:
+def _format_prompt_preview(prompt: Any, *, max_chars: int = 8000) -> str:
     if isinstance(prompt, str):
-        return prompt[:1600]
-    if isinstance(prompt, list):
+        text = prompt
+    elif isinstance(prompt, list):
         parts = []
         for msg in prompt:
             if isinstance(msg, dict):
                 parts.append(f"[{msg.get('role', '')}] {msg.get('content', '')}")
-        return "\n".join(parts)[:1600]
-    return str(prompt)[:1600]
+        text = "\n".join(parts)
+    else:
+        text = str(prompt)
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + "\n... [preview truncated]"
 
 
 def format_dpo_qa_state(row: dict[str, Any]) -> str:
@@ -170,8 +179,8 @@ def format_dpo_qa_state(row: dict[str, Any]) -> str:
         f"chosen_bytes={int(row.get('chosen_bytes') or 0)} rejected_bytes={int(row.get('rejected_bytes') or 0)} "
         f"chosen_ct={str(bool(row.get('chosen_ct'))).lower()} rejected_ct={str(bool(row.get('rejected_ct'))).lower()}\n"
         f"prompt:\n{prompt_txt}\n"
-        f"chosen: {str(row.get('chosen') or '').strip()[:400]}\n"
-        f"rejected: {str(row.get('rejected') or '').strip()[:400]}"
+        f"chosen: {str(row.get('chosen') or '').strip()[:1000]}\n"
+        f"rejected: {str(row.get('rejected') or '').strip()[:1000]}"
     )
 
 

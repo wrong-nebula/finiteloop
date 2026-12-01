@@ -567,7 +567,10 @@ class HeuristicDecisionClient:
             return {"type": "score", "score": s, "probabilities": {}, "confidence": 0.72}
 
         if qid == "chosen_clearly_better" and qtype == "noul":
-            better = ("bytes_saved=" in low and "bytes_saved=0" not in low) or "ct_hardening" in low
+            m_saved = re.search(r"bytes_saved=(-?\d+)", low)
+            saved_pos = bool(m_saved and int(m_saved.group(1)) > 0)
+            ct_upgrade = ("chosen_ct=true rejected_ct=false" in low) or ("ct_hardening" in low)
+            better = saved_pos or ct_upgrade
             p = 0.90 if better else 0.45
             return {"type": "noul", "noul": p, "confidence": max(p, 1.0 - p)}
 

@@ -27,7 +27,7 @@ from mlx_compiler.decision_client import (
     parse_score,
     score_question,
 )
-from pipeline.qa_filter_decisions import qa_filter_rows
+from pipeline.qa_filter_decisions import format_dpo_qa_state, qa_filter_rows
 
 ROOT = Path(__file__).resolve().parent.parent
 SAMPLES_DIR = ROOT / "studio" / "public" / "samples"
@@ -251,7 +251,31 @@ def test_qa_filter_decisions_spec_and_dpo_modes() -> None:
     assert [r["id"] for r in dpo_rej] == ["tampered_no_z3"]
     assert "z3_proved_both_false" in dpo_rej[0]["decision_qa"]["reject_reasons"]
 
-    # 3) Refusal on spec QA fails CLOSED (row is rejected, never silently kept)
+    # 3) Long (>1600 char) lifted-C prompts must not be truncated mid-expression,
+    # and CT-hardening pairs (`chosen_ct=True, rejected_ct=False, bytes_saved < 0`) must pass.
+    long_tail = "RETURN_SENTINEL_END_OF_LIFTED_C"
+    ct_long_row = {
+        "id": "ct_long_1",
+        "symbol": "_ct_unrolled",
+        "task": "superopt",
+        "pair_kind": "model_over_clang_o2",
+        "z3_proved_both": True,
+        "bytes_saved": -44,
+        "chosen_bytes": 100,
+        "rejected_bytes": 56,
+        "chosen_ct": True,
+        "rejected_ct": False,
+        "prompt": [{"role": "user", "content": ("r[8] = r[0] ^ r[1];\n" * 150) + long_tail}],
+        "chosen": "d2800000 d65f03c0",
+        "rejected": "d2800000 d65f03c0",
+    }
+    dpo_state = format_dpo_qa_state(ct_long_row)
+    assert long_tail in dpo_state
+    assert "[preview truncated]" not in dpo_state
+    ct_kept, ct_rej, _ = qa_filter_rows([ct_long_row], client, mode="dpo")
+    assert len(ct_kept) == 1 and ct_rej == []
+
+    # 4) Refusal on spec QA fails CLOSED (row is rejected, never silently kept)
     refusal_stub = _StubDecisionClient(
         lambda state, qs: {
             "id": "ref",
