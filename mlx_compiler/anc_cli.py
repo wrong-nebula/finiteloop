@@ -682,8 +682,62 @@ def main() -> None:
         "verify-obj-equiv",
         help="Clean-room standalone subprocess re-checker for `(orig.o, opt.o)` equivalence + SMT-LIB2 export",
     )
+    p_cegis_neon = sub.add_parser(
+        "cegis-neon",
+        help="Counterexample-guided Z3 CEGIS synthesizer for 128-bit NEON and `mem64` ARM64 crypto kernels",
+    )
+    p_cegis_neon.add_argument("--abi", choices=["neon", "mem64"], default="mem64")
+    p_cegis_neon.add_argument("--baseline-words", required=True, help="Reference ARM64 u32_words (hex)")
+    p_cegis_neon.add_argument("--draft-words", required=True, help="Buggy ARM64 draft u32_words (hex)")
+    p_cegis_neon.add_argument("--in-rw", action="store_true", help="Treat x0 buffer as read-write (mem64)")
+    p_cegis_neon.add_argument("--x2-is-buf", action="store_true", help="Treat x2 as 3rd RO 64B buffer (mem64)")
+    p_cegis_neon.add_argument("--no-require-ct", action="store_true", help="Disable static CT enforcement (mem64)")
+    p_cegis_neon.add_argument("--strict-cert", action="store_true", help="Dual-solver Bitwuzla SMT-LIB2 replay")
+    p_cegis_neon.add_argument("--max-rounds", type=int, default=3)
+    p_cegis_neon.add_argument("--json", action="store_true")
 
     args = parser.parse_args()
+
+    if args.cmd == "cegis-neon":
+        from mlx_compiler.cegis_neon import (
+            cegis_synthesize_mem64,
+            cegis_synthesize_neon,
+            words_to_raw,
+        )
+
+        base_raw = words_to_raw(args.baseline_words)
+        draft_raw = words_to_raw(args.draft_words)
+        if args.abi == "neon":
+            res = cegis_synthesize_neon(
+                base_raw,
+                draft_raw,
+                max_rounds=args.max_rounds,
+                strict_cert=args.strict_cert,
+            )
+        else:
+            res = cegis_synthesize_mem64(
+                base_raw,
+                draft_raw,
+                in_rw=args.in_rw,
+                x2_is_buf=args.x2_is_buf,
+                require_ct=not args.no_require_ct,
+                max_rounds=args.max_rounds,
+                strict_cert=args.strict_cert,
+            )
+        payload = {"status": "ok" if res.proved else "failed", "verified": res.proved, **res.to_dict()}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"CEGIS [{res.abi}]: proved={res.proved} status={res.status} "
+                f"source={res.repair_source} rounds={res.rounds_used} "
+                f"z3_queries={res.z3_queries} ({res.elapsed_ms:.1f}ms)"
+            )
+            if res.patch is not None:
+                print(f"  patch: {res.patch.format_compact()}")
+            if res.repaired_words_hex:
+                print(f"  repaired: {res.repaired_words_hex}")
+        sys.exit(0 if res.proved else 2)
 
     if args.cmd == "capabilities":
         print(json.dumps(capabilities_payload(), indent=2))

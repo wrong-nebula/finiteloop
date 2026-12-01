@@ -130,8 +130,28 @@ Built directly from unmodified upstream C sources in `third_party_crypto/`, veri
 
 | Unmodified Library | Total Symbols | Patched & Clean-Room Proved | Per-Symbol Blocker Census | Native Crypto Suite vs Clang `-O2` |
 |---|---:|---:|---|---|
-| **`Monocypher` (`monocypher.c`)** | `77` | **`5/5`** (`_crypto_verify{16,32,64}`, **`_fe_cswap`** `384B → 92B`, **`_crypto_eddsa_trim_scalar`** `280B → 32B`; `-572B` total) | `57` relocs/calls, `1` >2KB, `14` eligible leaves no win, `5` proved | **100% bit-identical** (`verify` + AEAD + X25519 + EdDSA + BLAKE2b) |
+| **`Monocypher` (`monocypher.c`)** | `77` | **`7/7`** (`_crypto_verify{16,32,64}`, **`_fe_cswap`** `384B → 92B`, **`_crypto_eddsa_trim_scalar`** `280B → 32B`, **`_crypto_aead_init_djb`** `328B → 28B`, **`_crypto_aead_init_ietf`** `336B → 36B`; `-1172B` Mach-O / `-1176B` ELF64) | `57` relocs/calls, `1` >2KB, `12` eligible leaves no win, `7` proved | **100% bit-identical** (`verify` + AEAD + X25519 + EdDSA + BLAKE2b) |
 | **`TweetNaCl` (`tweetnacl.c`)** | `33` | **`2/2`** (`_crypto_verify_{16,32}_tweet`, `-54.5%`) | `30` relocs/calls, `1` eligible leaf no win, `2` proved | **100% bit-identical** (`verify` + secretbox) |
 | **`tiny-AES-c` (`aes.c`)** | `12` | `0/0` (byte-for-byte invariant) | `10` relocs/calls, `2` eligible leaves no win | **100% bit-identical** (FIPS-197 ECB + CBC) |
+
+### 4. Full Upstream Repo Builds & Official Test Suites under `CC=./anc-cc` (`eval/audit_upstream_builds.py`, `runs/upstream_full_builds_audit.json`)
+Built directly from unmodified upstream release archives/git repositories (`make` / `./configure && make` with `CC=./anc-cc`), executing each project's official upstream test suite and verifying every patched `.o` via clean-room `verifier/recheck_obj.py --require-ct --strict-cert` (`Z3 + Bitwuzla 0.11.0`):
+
+| Upstream Project | Ref | Build & Test Command | `.o` Compiled | Auto-Patched Symbols | Clean-Room Strict Cert | Official Test Suite |
+|---|---|---|---:|---:|---|---|
+| **`LoupVaillant/Monocypher`** | `4.0.2` | `make CC=./anc-cc CFLAGS='-O2 -Wall -Wextra -std=c99' static-library test` | `4` | **`7/7`** (`-1132B` in `lib/monocypher.o`) | **`7/7` `dual_solver_unsat_confirmed`** (`ct_static=True`) | **`All tests OK!`** |
+| **`jedisct1/libsodium`** | `1.0.20-RELEASE` | `./configure CC=./anc-cc CFLAGS=-O2 --disable-shared && make -j2 check` | `195` | **`3/3`** (`-140B` in `libsodium_la-verify.o`) | **`3/3` `dual_solver_unsat_confirmed`** (`ct_static=True`) | **`80/80 PASS` (`0 FAIL`)** |
+| **`bitcoin-core/secp256k1`** | `v0.5.1` | `./configure CC=./anc-cc CFLAGS=-O2 --disable-shared && make -j2 && make check` | `8` | `0` (all internal `fe_*`/`scalar_*` inlined; `0` false patches) | **`VERIFIED`** | **`2/2 PASS`** (`tests` + `noverify_tests`) |
+| **`kokke/tiny-AES-c`** | `master` | `make CC=./anc-cc LD=./anc-cc LDFLAGS=-O2 test.elf` (AES-128/192/256) | `2` | `0` (byte-for-byte invariant) | **`VERIFIED`** | **`3/3 PASS`** (NIST FIPS-197) |
+
+**Total:** **`209`** unmodified upstream `.o` objects compiled via `CC=./anc-cc`, **`10`** auto-patched symbols (`-1,272B`), **`10/10`** `Z3 + Bitwuzla` dual-solver `--require-ct --strict-cert` confirmed, **`4/4`** official upstream test suites green.
+
+---
+
+## Round 9 (`exp80`) NEON & `mem64` CEGIS Synthesizer (`mlx_compiler/cegis_neon.py`, `./anc cegis-neon`)
+Closed-loop counterexample-guided (`Z3 SAT` → surgical `PATCH` / semantic repair → `Z3 UNSAT` + static CT + optional `Bitwuzla --strict-cert`) synthesis engine for `arm64-neon128-leaf` (`2^512`) and `arm64-mem64-leaf` (`2^512`..`2^1536` 3-buffer kernels):
+- **Deterministic Stage 1 + Pluggable Neural Stage 2:** Repairs NEON `xar.2d` rotations, `Q`/`U`/size mismatches, `ext.16b` indices, ChaCha20 quarter-round `ror` immediates, 3-buffer 256-bit `adds`/`adcs` carry bugs, and Monocypher AEAD `stur` offsets (`8/8` CPU tests passing in `tests/test_cegis_neon.py`, including dual-solver `Bitwuzla` replay).
+- **Colab GPU Training Harness (`colab/train_round9_exp80_neon_cegis.py`):** Synthesizes Z3-grounded `(buggy_draft, Z3 SAT counterexample) -> PATCH` SFT + Z3-rewarded GRPO datasets directly from the `21` shipped NEON superopt wins and `6` `mem64` crypto seeds (`27` seed kernels).
+
 
 
