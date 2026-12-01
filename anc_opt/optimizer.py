@@ -35,6 +35,7 @@ from cryptogate.engine import audit_kernel, extract_obj_symbols
 from cryptogate.repair import (
     _get_mem64_bank,
     _get_mem64_rw_bank,
+    _get_mem64_rw3_bank,
     _get_scalar_bank,
     _get_scalar_superopt_bank,
     prove_scalar_branched_equiv_z3,
@@ -203,17 +204,24 @@ def _optimize_mem64_symbol(
     vecs: list[dict[str, Any]],
 ) -> dict[str, Any]:
     # 1. Fast M1 MAP_JIT baseline check (~0.4ms) BEFORE expensive Z3 symbolic execution!
-    #    Try strict RO `in_buf` (`in_rw=False`) first; if the baseline itself traps with
-    #    SIGSEGV/SIGBUS on the RO `in_buf` page (e.g. `fe_cswap`, `crypto_eddsa_trim_scalar`,
-    #    `secp256k1_scalar_cmov`, `fe_add`), re-probe with `in_rw=True`.
+    #    Probe strict RO `in_buf` (`in_rw=False, x2_is_buf=False`) first; if baseline traps
+    #    with SIGSEGV/SIGBUS, try 2-buffer RW (`in_rw=True`), then 3-buffer (`in_rw=True, x2_is_buf=True`)
+    #    for `fn(out, a, b)` kernels (e.g. Monocypher `crypto_aead_init_{djb,ietf}`, `u256_add`).
     in_rw = False
-    base_res = ext_pool.verify_mem64(sym.raw.hex(), vecs, bench_iters=1500, return_outputs=True, in_rw=False)
+    x2_is_buf = False
+    base_res = ext_pool.verify_mem64(sym.raw.hex(), vecs, bench_iters=1500, return_outputs=True, in_rw=False, x2_is_buf=False)
     if not base_res.ok or base_res.crashed or not base_res.outputs:
         if base_res.crashed and base_res.sig in (10, 11):
-            base_rw = ext_pool.verify_mem64(sym.raw.hex(), vecs, bench_iters=1500, return_outputs=True, in_rw=True)
+            base_rw = ext_pool.verify_mem64(sym.raw.hex(), vecs, bench_iters=1500, return_outputs=True, in_rw=True, x2_is_buf=False)
             if base_rw.ok and not base_rw.crashed and base_rw.outputs:
                 in_rw = True
                 base_res = base_rw
+            elif base_rw.crashed and base_rw.sig in (10, 11):
+                base_rw3 = ext_pool.verify_mem64(sym.raw.hex(), vecs, bench_iters=1500, return_outputs=True, in_rw=True, x2_is_buf=True)
+                if base_rw3.ok and not base_rw3.crashed and base_rw3.outputs:
+                    in_rw = True
+                    x2_is_buf = True
+                    base_res = base_rw3
         if not base_res.ok or base_res.crashed or not base_res.outputs:
             return {
                 "symbol": sym.name,
@@ -225,7 +233,7 @@ def _optimize_mem64_symbol(
             }
 
     # 2. Fast M1 MAP_JIT bank pre-filter (~0.4ms/candidate) before invoking Z3!
-    bank = _get_mem64_rw_bank() if in_rw else _get_mem64_bank()
+    bank = _get_mem64_rw3_bank() if x2_is_buf else (_get_mem64_rw_bank() if in_rw else _get_mem64_bank())
     jit_matches: list[tuple[str, bytes]] = []
     for cand_name, cand_raw in bank:
         if len(cand_raw) > sym.slot_bytes:
@@ -236,6 +244,7 @@ def _optimize_mem64_symbol(
             expected=base_res.outputs,
             bench_iters=1500,
             in_rw=in_rw,
+            x2_is_buf=x2_is_buf,
         )
         if c_res.ok and c_res.passed == c_res.total and not c_res.crashed:
             jit_matches.append((cand_name, cand_raw))
@@ -252,8 +261,8 @@ def _optimize_mem64_symbol(
         }
 
     dis = [insn for _, insn in disassemble_with_addrs(sym.raw)]
-    sec_x2 = _uses_x2_reg(dis)
-    before_l1 = analyze_mem64_z3(sym.raw, timeout_ms=timeout_ms, secret_x2=sec_x2, in_rw=in_rw)
+    sec_x2 = False if x2_is_buf else _uses_x2_reg(dis)
+    before_l1 = analyze_mem64_z3(sym.raw, timeout_ms=timeout_ms, secret_x2=sec_x2, in_rw=in_rw, x2_is_buf=x2_is_buf)
     orig_ct = bool(before_l1.get("ct_static") and before_l1.get("bounds_proved"))
 
     best_patch: dict[str, Any] | None = None
@@ -276,6 +285,7 @@ def _optimize_mem64_symbol(
             timeout_ms=timeout_ms,
             secret_x2=sec_x2,
             in_rw=in_rw,
+            x2_is_buf=x2_is_buf,
         )
         if not cert["certified"]:
             continue
@@ -287,6 +297,7 @@ def _optimize_mem64_symbol(
             "symbol": sym.name,
             "abi": "mem64",
             "in_rw": in_rw,
+            "x2_is_buf": x2_is_buf,
             "status": "patched",
             "patched": True,
             "reason": reason,

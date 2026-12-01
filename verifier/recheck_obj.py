@@ -451,7 +451,13 @@ def _classify_pair_abi(orig_raw: bytes, opt_raw: bytes) -> str:
     return "unsupported"
 
 
-def _check_static_ct(opt_raw: bytes, abi: str, timeout_ms: int, in_rw: bool = False) -> tuple[bool, str]:
+def _check_static_ct(
+    opt_raw: bytes,
+    abi: str,
+    timeout_ms: int,
+    in_rw: bool = False,
+    x2_is_buf: bool = False,
+) -> tuple[bool, str]:
     if abi in ("scalar", "branched_scalar"):
         return is_constant_time_arm64(opt_raw)
     if abi == "neon":
@@ -462,7 +468,13 @@ def _check_static_ct(opt_raw: bytes, abi: str, timeout_ms: int, in_rw: bool = Fa
     if abi == "mem64":
         dis = [insn.lower() for _, insn in disassemble_with_addrs(opt_raw)]
         sec_x2 = any(re.search(r"\b[xw]2\b", ln) for ln in dis)
-        an = analyze_mem64_z3(opt_raw, timeout_ms=timeout_ms, in_rw=in_rw, secret_x2=sec_x2)
+        an = analyze_mem64_z3(
+            opt_raw,
+            timeout_ms=timeout_ms,
+            in_rw=in_rw,
+            x2_is_buf=x2_is_buf,
+            secret_x2=(False if x2_is_buf else sec_x2),
+        )
         ok = bool(an.get("ct_static") and an.get("bounds_proved"))
         return ok, str(an.get("status") or ("ok" if ok else "mem64_ct_or_bounds_failed"))
     return False, "unsupported_abi"
@@ -578,21 +590,28 @@ def recheck_object_pair(
                     return_smt2=True,
                 )
             elif abi == "mem64":
-                # Soundly detect whether the ORIGINAL baseline writes `in_buf` (`x0`):
-                # only allow `in_rw=True` when `s1` itself writes `in_buf` (e.g. `fe_cswap`,
-                # `crypto_eddsa_trim_scalar`, `secp256k1_scalar_cmov`, `fe_add`).
+                # Soundly detect whether the ORIGINAL baseline writes `in_buf` (`x0`)
+                # and/or dereferences a 3rd RO buffer in `x2`: only enable `in_rw`/`x2_is_buf`
+                # when `s1` itself fails `bounds_proved` under stricter modes.
                 mem_in_rw = False
-                an_base_ro = analyze_mem64_z3(s1.active_raw, timeout_ms=timeout_ms, in_rw=False)
+                mem_x2_buf = False
+                an_base_ro = analyze_mem64_z3(s1.active_raw, timeout_ms=timeout_ms, in_rw=False, x2_is_buf=False)
                 if not an_base_ro.get("bounds_proved"):
-                    an_base_rw = analyze_mem64_z3(s1.active_raw, timeout_ms=timeout_ms, in_rw=True)
+                    an_base_rw = analyze_mem64_z3(s1.active_raw, timeout_ms=timeout_ms, in_rw=True, x2_is_buf=False)
                     if an_base_rw.get("bounds_proved"):
                         mem_in_rw = True
+                    else:
+                        an_base_rw3 = analyze_mem64_z3(s1.active_raw, timeout_ms=timeout_ms, in_rw=True, x2_is_buf=True)
+                        if an_base_rw3.get("bounds_proved"):
+                            mem_in_rw = True
+                            mem_x2_buf = True
                 z3_res = prove_mem64_equiv_z3(
                     s1.active_raw,
                     s2.active_raw,
                     timeout_ms=timeout_ms,
                     rlimit=DEFAULT_MEM64_Z3_RLIMIT,
                     in_rw=mem_in_rw,
+                    x2_is_buf=mem_x2_buf,
                     return_smt2=True,
                 )
             else:
@@ -606,6 +625,7 @@ def recheck_object_pair(
                 abi,
                 timeout_ms=timeout_ms,
                 in_rw=(mem_in_rw if abi == "mem64" else False),
+                x2_is_buf=(mem_x2_buf if abi == "mem64" else False),
             )
             if require_ct and not ct_ok:
                 sym_errors.append(f"ct_static_failed:{ct_why}")

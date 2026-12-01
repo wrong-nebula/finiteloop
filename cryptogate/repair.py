@@ -725,6 +725,93 @@ _MEM64_RW_CANDIDATES_ASM: list[tuple[str, str]] = [
         ret
         """,
     ),
+    (
+        "chacha20_quarter_round_68b",
+        """
+        ldp w8, w9, [x0]
+        ldp w10, w11, [x0, #8]
+        add w8, w8, w9
+        eor w11, w11, w8
+        ror w11, w11, #16
+        add w10, w10, w11
+        eor w9, w9, w10
+        ror w9, w9, #20
+        add w8, w8, w9
+        eor w11, w11, w8
+        ror w11, w11, #24
+        add w10, w10, w11
+        eor w9, w9, w10
+        ror w9, w9, #25
+        stp w8, w9, [x0]
+        stp w10, w11, [x0, #8]
+        ret
+        """,
+    ),
+]
+
+# 3-buffer (`x0` RW + `x1` RO + `x2` RO, `in_rw=True, x2_is_buf=True`) crypto primitives:
+# Monocypher AEAD context init (NEON 328B->28B / 336B->36B) & 256-bit multi-limb field math.
+_MEM64_RW3_CANDIDATES_ASM: list[tuple[str, str]] = [
+    (
+        "monocypher_aead_init_djb_neon",
+        """
+        ldp q0, q1, [x1]
+        ldr x8, [x2]
+        str xzr, [x0]
+        stur q0, [x0, #8]
+        stur q1, [x0, #24]
+        str x8, [x0, #40]
+        ret
+        """,
+    ),
+    (
+        "monocypher_aead_init_ietf_neon",
+        """
+        ldp q0, q1, [x1]
+        ldr w8, [x2]
+        ldur x9, [x2, #4]
+        lsl x8, x8, #32
+        str x8, [x0]
+        stur q0, [x0, #8]
+        stur q1, [x0, #24]
+        str x9, [x0, #40]
+        ret
+        """,
+    ),
+    (
+        "u256_add_3buf_adds_adcs",
+        """
+        ldp x8, x9, [x1]
+        ldp x10, x11, [x2]
+        adds x8, x8, x10
+        adcs x9, x9, x11
+        stp x8, x9, [x0]
+        ldp x8, x9, [x1, #16]
+        ldp x10, x11, [x2, #16]
+        adcs x8, x8, x10
+        adcs x9, x9, x11
+        stp x8, x9, [x0, #16]
+        cset x0, hs
+        ret
+        """,
+    ),
+    (
+        "u256_sub_3buf_subs_sbcs",
+        """
+        ldp x8, x9, [x1]
+        ldp x10, x11, [x2]
+        subs x8, x8, x10
+        sbcs x9, x9, x11
+        stp x8, x9, [x0]
+        ldp x8, x9, [x1, #16]
+        ldp x10, x11, [x2, #16]
+        sbcs x8, x8, x10
+        sbcs x9, x9, x11
+        stp x8, x9, [x0, #16]
+        cset x0, lo
+        ret
+        """,
+    ),
 ]
 
 # Scalar FEAT_DIT constant-time mask/select superopt patterns (Mbed-TLS / BoringSSL idioms)
@@ -763,6 +850,7 @@ _COMPILED_SCALAR_CACHE: list[tuple[str, bytes]] | None = None
 _COMPILED_SCALAR_SUPEROPT_CACHE: list[tuple[str, bytes]] | None = None
 _COMPILED_MEM64_CACHE: list[tuple[str, bytes]] | None = None
 _COMPILED_MEM64_RW_CACHE: list[tuple[str, bytes]] | None = None
+_COMPILED_MEM64_RW3_CACHE: list[tuple[str, bytes]] | None = None
 
 
 def _get_scalar_bank() -> list[tuple[str, bytes]]:
@@ -804,6 +892,15 @@ def _get_mem64_rw_bank() -> list[tuple[str, bytes]]:
             (nm, _assemble_arm64_snippet(body)) for nm, body in _MEM64_RW_CANDIDATES_ASM
         ]
     return _COMPILED_MEM64_RW_CACHE
+
+
+def _get_mem64_rw3_bank() -> list[tuple[str, bytes]]:
+    global _COMPILED_MEM64_RW3_CACHE
+    if _COMPILED_MEM64_RW3_CACHE is None:
+        _COMPILED_MEM64_RW3_CACHE = [
+            (nm, _assemble_arm64_snippet(body)) for nm, body in _MEM64_RW3_CANDIDATES_ASM
+        ]
+    return _COMPILED_MEM64_RW3_CACHE
 
 
 def repair_leaky_kernel(

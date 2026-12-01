@@ -420,7 +420,7 @@ def test_elf64_aarch64_anccc_and_cleanroom_recheck(tmp_path: Path) -> None:
         rep = json.loads(chk.stdout)
         assert rep["verified"] is True
         assert rep["object_format"] == "elf64"
-        assert rep["summary"]["verified_modified_symbols"] == 5
+        assert rep["summary"]["verified_modified_symbols"] == 7
 
         # Tamper 1 byte outside modified slots -> MUST reject fail-closed
         tampered = tmp_path / f"mc_{label}_tampered.o"
@@ -437,5 +437,81 @@ def test_elf64_aarch64_anccc_and_cleanroom_recheck(tmp_path: Path) -> None:
         bad_rep = json.loads(bad.stdout)
         assert bad_rep["verified"] is False
         assert any("untracked_bytes_modified" in e for e in bad_rep["structural_errors"])
+
+
+def test_hotpath_crypto_multilimb_and_chacha_strict_cert(tmp_path: Path) -> None:
+    """Verify CC=./anc-cc auto-patches 256-bit carry/borrow field math + ChaCha20 quarter-round under --strict-cert, and lifts ldpsw/smull/smaddl."""
+    from verifier.mem_lifter import analyze_mem64_z3
+    from verifier.smt_cert import detect_available_solvers
+    from anc_opt.macho_rewriter import parse_macho_obj
+
+    src = tmp_path / "hotpath.c"
+    src.write_text(
+        """
+#include <stdint.h>
+
+uint64_t u256_add_portable(uint64_t out[4], const uint64_t a[4], const uint64_t b[4]) {
+    uint64_t c = 0;
+    for (int i = 0; i < 4; i++) {
+        uint64_t ai = a[i], bi = b[i];
+        uint64_t s1 = ai + bi;
+        uint64_t c1 = (s1 < ai) ? 1ULL : 0ULL;
+        uint64_t s2 = s1 + c;
+        uint64_t c2 = (s2 < s1) ? 1ULL : 0ULL;
+        out[i] = s2;
+        c = c1 | c2;
+    }
+    return c;
+}
+
+uint64_t u256_sub_portable(uint64_t out[4], const uint64_t a[4], const uint64_t b[4]) {
+    uint64_t bw = 0;
+    for (int i = 0; i < 4; i++) {
+        uint64_t ai = a[i], bi = b[i];
+        uint64_t d1 = ai - bi;
+        uint64_t b1 = (ai < bi) ? 1ULL : 0ULL;
+        uint64_t d2 = d1 - bw;
+        uint64_t b2 = (d1 < bw) ? 1ULL : 0ULL;
+        out[i] = d2;
+        bw = b1 | b2;
+    }
+    return bw;
+}
+
+static inline uint32_t rotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+void chacha_qr_portable(uint32_t s[4]) {
+    volatile uint32_t a = s[0], b = s[1], c = s[2], d = s[3];
+    a += b; d ^= a; d = rotl32(d, 16);
+    c += d; b ^= c; b = rotl32(b, 12);
+    a += b; d ^= a; d = rotl32(d, 8);
+    c += d; b ^= c; b = rotl32(b, 7);
+    s[0] = a; s[1] = b; s[2] = c; s[3] = d;
+}
+"""
+    )
+    orig_o = tmp_path / "hot_orig.o"
+    opt_o = tmp_path / "hot_opt.o"
+    flags = ["-O2", "-arch", "arm64", "-c", str(src)]
+    subprocess.run(["/usr/bin/clang", *flags, "-o", str(orig_o)], check=True)
+    subprocess.run([str(ROOT / "anc-cc"), *flags, "-o", str(opt_o)], cwd=str(ROOT), check=True)
+
+    cmd = [sys.executable, str(ROOT / "verifier" / "recheck_obj.py"), str(orig_o), str(opt_o), "--require-ct", "--json"]
+    solvers = detect_available_solvers()
+    if solvers.get("bitwuzla") or solvers.get("cvc5"):
+        cmd.append("--strict-cert")
+    chk = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+    assert chk.returncode == 0, chk.stdout + chk.stderr
+    rep = json.loads(chk.stdout)
+    assert rep["verified"] is True
+    assert rep["summary"]["verified_modified_symbols"] == 3, rep
+
+    # Also verify Curve25519 `_fe_mul_small` (`ldpsw`, `smull`, `smaddl`) lifts and proves CT + bounds
+    mc_o = tmp_path / "mc.o"
+    mc_c = ROOT / "third_party_crypto/monocypher/monocypher.c"
+    subprocess.run(["/usr/bin/clang", "-O2", "-arch", "arm64", "-c", str(mc_c), f"-I{mc_c.parent}", "-o", str(mc_o)], check=True)
+    fe_mul_small = {s.name: s.raw for s in parse_macho_obj(mc_o)}["_fe_mul_small"]
+    an = analyze_mem64_z3(fe_mul_small, in_rw=True)
+    assert an["bounds_proved"] is True and an["ct_static"] is True, an
+
 
 

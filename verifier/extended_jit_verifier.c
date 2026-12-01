@@ -337,6 +337,18 @@ static uint64_t canonicalize_mem64_ret(uint64_t rv, const uint8_t *in_ptr, const
 }
 
 /* ---------------- 3. EVAL_MEM64 (Guard-paged 64B in_buf/out_buf + loops) ---------------- */
+static void fill_deterministic_aux(uint8_t *dst, uint64_t seed) {
+    uint64_t z = seed ^ 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < BUF_BYTES; i++) {
+        z += 0x9e3779b97f4a7c15ULL;
+        uint64_t t = z;
+        t = (t ^ (t >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        t = (t ^ (t >> 27)) * 0x94d049bb133111ebULL;
+        t = t ^ (t >> 31);
+        dst[i] = (uint8_t)(t & 0xffu);
+    }
+}
+
 static int run_isolated_mem64(
     const uint8_t *code,
     size_t code_len,
@@ -349,6 +361,7 @@ static int run_isolated_mem64(
     const uint8_t (*exp_ins)[BUF_BYTES],
     int has_expected,
     int in_rw,
+    int x2_is_buf,
     int num_vectors,
     int bench_iters,
     Mem64Result *res
@@ -373,11 +386,13 @@ static int run_isolated_mem64(
         size_t page_sz = 0;
         uint8_t *in_page = alloc_guarded_page(&page_sz);
         uint8_t *out_page = alloc_guarded_page(&page_sz);
-        if (!in_page || !out_page) _exit(121);
+        uint8_t *aux_page = x2_is_buf ? alloc_guarded_page(&page_sz) : NULL;
+        if (!in_page || !out_page || (x2_is_buf && !aux_page)) _exit(121);
 
         /* Place 64B buffers flush against the upper PROT_NONE guard page (16B aligned) */
         uint8_t *in_ptr = in_page + page_sz - BUF_BYTES;
         uint8_t *out_ptr = out_page + page_sz - BUF_BYTES;
+        uint8_t *aux_ptr = aux_page ? (aux_page + page_sz - BUF_BYTES) : NULL;
         fn_mem64_t fn = (fn_mem64_t)mem;
 
         Mem64Result child;
@@ -393,8 +408,15 @@ static int run_isolated_mem64(
                 if (mprotect(in_page, page_sz, PROT_READ) != 0) _exit(123);
             }
             memcpy(out_ptr, init_outs[i], BUF_BYTES);
+            uint64_t x2_arg = x2s[i];
+            if (x2_is_buf && aux_page && aux_ptr) {
+                if (mprotect(aux_page, page_sz, PROT_READ | PROT_WRITE) != 0) _exit(124);
+                fill_deterministic_aux(aux_ptr, x2s[i] ^ ((uint64_t)i * 0x10001ULL));
+                if (mprotect(aux_page, page_sz, PROT_READ) != 0) _exit(125);
+                x2_arg = (uint64_t)(uintptr_t)aux_ptr;
+            }
 
-            uint64_t raw_rv = fn((const uint8_t *)in_ptr, out_ptr, x2s[i], x3s[i]);
+            uint64_t raw_rv = fn((const uint8_t *)in_ptr, out_ptr, x2_arg, x3s[i]);
             uint64_t rv = canonicalize_mem64_ret(raw_rv, in_ptr, out_ptr);
             child.out_ret[i] = rv;
             memcpy(child.out_buf[i], out_ptr, BUF_BYTES);
@@ -411,13 +433,20 @@ static int run_isolated_mem64(
                 if (mprotect(in_page, page_sz, PROT_READ) != 0) _exit(123);
             }
             memcpy(out_ptr, init_outs[0], BUF_BYTES);
+            uint64_t x2_arg = x2s[0];
+            if (x2_is_buf && aux_page && aux_ptr) {
+                if (mprotect(aux_page, page_sz, PROT_READ | PROT_WRITE) != 0) _exit(124);
+                fill_deterministic_aux(aux_ptr, x2s[0]);
+                if (mprotect(aux_page, page_sz, PROT_READ) != 0) _exit(125);
+                x2_arg = (uint64_t)(uintptr_t)aux_ptr;
+            }
             volatile uint64_t sink = 0;
             for (int w = 0; w < 64; w++) {
-                sink ^= fn((const uint8_t *)in_ptr, out_ptr, x2s[0], x3s[0]);
+                sink ^= fn((const uint8_t *)in_ptr, out_ptr, x2_arg, x3s[0]);
             }
             uint64_t t0 = mach_absolute_time();
             for (int b = 0; b < bench_iters; b++) {
-                sink ^= fn((const uint8_t *)in_ptr, out_ptr, x2s[0], x3s[0]);
+                sink ^= fn((const uint8_t *)in_ptr, out_ptr, x2_arg, x3s[0]);
             }
             uint64_t t1 = mach_absolute_time();
             child.ns_per_call = mach_ticks_to_ns(t1 - t0) / (double)bench_iters;
@@ -459,6 +488,7 @@ static int run_isolated_dudect_mem64(
     uint64_t x2,
     uint64_t x3,
     int in_rw,
+    int x2_is_buf,
     DudectMemResult *res
 ) {
     memset(res, 0, sizeof(*res));
@@ -484,11 +514,18 @@ static int run_isolated_dudect_mem64(
         uint8_t *in_page_a = alloc_guarded_page(&page_sz);
         uint8_t *in_page_b = alloc_guarded_page(&page_sz);
         uint8_t *out_page = alloc_guarded_page(&page_sz);
-        if (!in_page_a || !in_page_b || !out_page) _exit(121);
+        uint8_t *aux_page = x2_is_buf ? alloc_guarded_page(&page_sz) : NULL;
+        if (!in_page_a || !in_page_b || !out_page || (x2_is_buf && !aux_page)) _exit(121);
 
         uint8_t *in_a = in_page_a + page_sz - BUF_BYTES;
         uint8_t *in_b = in_page_b + page_sz - BUF_BYTES;
         uint8_t *out_p = out_page + page_sz - BUF_BYTES;
+        if (x2_is_buf && aux_page) {
+            uint8_t *aux_p = aux_page + page_sz - BUF_BYTES;
+            fill_deterministic_aux(aux_p, x2 ^ 0x5A5A5A5AULL);
+            mprotect(aux_page, page_sz, PROT_READ);
+            x2 = (uint64_t)(uintptr_t)aux_p;
+        }
 
         /* Class A: identical halves (worst-case for memcmp / all-matching branches) */
         for (int i = 0; i < 32; i++) {
@@ -736,9 +773,11 @@ int main(void) {
             continue;
         }
 
-        if (strncmp(p, "EVAL_MEM64 ", 11) == 0 || strncmp(p, "EVAL_MEM64_RW ", 14) == 0) {
-            int in_rw = (strncmp(p, "EVAL_MEM64_RW ", 14) == 0);
-            char *tok = strtok(p + (in_rw ? 14 : 11), " \t\r\n");
+        if (strncmp(p, "EVAL_MEM64 ", 11) == 0 || strncmp(p, "EVAL_MEM64_RW ", 14) == 0 || strncmp(p, "EVAL_MEM64_RW3 ", 15) == 0) {
+            int x2_is_buf = (strncmp(p, "EVAL_MEM64_RW3 ", 15) == 0);
+            int in_rw = x2_is_buf || (strncmp(p, "EVAL_MEM64_RW ", 14) == 0);
+            int off = x2_is_buf ? 15 : (in_rw ? 14 : 11);
+            char *tok = strtok(p + off, " \t\r\n");
             if (!tok) continue;
             uint8_t code[MAX_CODE_BYTES];
             int clen = parse_hex(tok, code, sizeof(code));
@@ -793,7 +832,7 @@ int main(void) {
             run_isolated_mem64(
                 code, (size_t)clen, in_bufs, init_outs, x2s, x3s,
                 exp_rets, exp_outs, in_rw ? exp_ins : NULL,
-                has_expected, in_rw, nv, bench_iters, &r
+                has_expected, in_rw, x2_is_buf, nv, bench_iters, &r
             );
             printf("{\"ok\":%s,\"crashed\":%s,\"sig\":%d,\"passed\":%d,\"total\":%d,\"ns_per_call\":%.4f",
                    r.ok ? "true" : "false", r.crashed ? "true" : "false", r.sig, r.passed, r.total, r.ns_per_call);
@@ -816,9 +855,11 @@ int main(void) {
             continue;
         }
 
-        if (strncmp(p, "DUDECT_MEM64 ", 13) == 0 || strncmp(p, "DUDECT_MEM64_RW ", 16) == 0) {
-            int in_rw = (strncmp(p, "DUDECT_MEM64_RW ", 16) == 0);
-            char *tok = strtok(p + (in_rw ? 16 : 13), " \t\r\n");
+        if (strncmp(p, "DUDECT_MEM64 ", 13) == 0 || strncmp(p, "DUDECT_MEM64_RW ", 16) == 0 || strncmp(p, "DUDECT_MEM64_RW3 ", 17) == 0) {
+            int x2_is_buf = (strncmp(p, "DUDECT_MEM64_RW3 ", 17) == 0);
+            int in_rw = x2_is_buf || (strncmp(p, "DUDECT_MEM64_RW ", 16) == 0);
+            int off = x2_is_buf ? 17 : (in_rw ? 16 : 13);
+            char *tok = strtok(p + off, " \t\r\n");
             char *tr = strtok(NULL, " \t\r\n");
             char *tb = strtok(NULL, " \t\r\n");
             char *t2 = strtok(NULL, " \t\r\n");
@@ -833,7 +874,7 @@ int main(void) {
             DudectMemResult r;
             run_isolated_dudect_mem64(
                 code, (size_t)clen, atoi(tr), atoi(tb),
-                strtoull(t2, NULL, 16), strtoull(t3, NULL, 16), in_rw, &r
+                strtoull(t2, NULL, 16), strtoull(t3, NULL, 16), in_rw, x2_is_buf, &r
             );
             printf("{\"ok\":%s,\"crashed\":%s,\"sig\":%d,\"rounds\":%d,\"mean_a_ns\":%.4f,\"mean_b_ns\":%.4f,\"welch_t\":%.4f}\n",
                    r.ok ? "true" : "false", r.crashed ? "true" : "false", r.sig, r.rounds, r.mean_a_ns, r.mean_b_ns, r.welch_t);

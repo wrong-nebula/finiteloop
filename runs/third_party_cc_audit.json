@@ -7,8 +7,8 @@
       "anc_cc_rc": 0,
       "cleanroom_recheck_rc": 0,
       "cleanroom_verified": true,
-      "cleanroom_modified_symbols": 5,
-      "cleanroom_verified_symbols": 5,
+      "cleanroom_modified_symbols": 7,
+      "cleanroom_verified_symbols": 7,
       "patched_details": [
         {
           "symbol": "_crypto_verify16",
@@ -43,6 +43,22 @@
           "technique": "eddsa_trim_scalar_u64"
         },
         {
+          "symbol": "_crypto_aead_init_djb",
+          "abi": "mem64",
+          "status": "patched",
+          "orig_bytes": 328,
+          "opt_bytes": 28,
+          "technique": "monocypher_aead_init_djb_neon"
+        },
+        {
+          "symbol": "_crypto_aead_init_ietf",
+          "abi": "mem64",
+          "status": "patched",
+          "orig_bytes": 336,
+          "opt_bytes": 36,
+          "technique": "monocypher_aead_init_ietf_neon"
+        },
+        {
           "symbol": "_fe_cswap",
           "abi": "mem64",
           "status": "patched",
@@ -55,18 +71,18 @@
       "native_digest": "a928c02356a8d7e865a1e3fdc388e737311724982c0a5f97f23a63ef53c6f880",
       "census": {
         "total_symbols": 77,
-        "patched_symbols": 5,
+        "patched_symbols": 7,
         "abi_counts": {
           "mem64": 19
         },
         "blocker_census": {
           "has_relocs_calls_or_globals": 57,
-          "eligible_mem64_no_win_found": 14,
-          "optimized_and_proved": 5,
+          "eligible_mem64_no_win_found": 12,
+          "optimized_and_proved": 7,
           "too_large_gt_2048B": 1
         }
       },
-      "elapsed_s": 18.41
+      "elapsed_s": 33.52
     },
     {
       "library": "tiny-AES-c",
@@ -90,7 +106,7 @@
           "eligible_mem64_no_win_found": 2
         }
       },
-      "elapsed_s": 1.82
+      "elapsed_s": 2.13
     },
     {
       "library": "tweetnacl",
@@ -132,60 +148,60 @@
           "eligible_mem64_no_win_found": 1
         }
       },
-      "elapsed_s": 5.47
+      "elapsed_s": 8.94
     }
   ],
   "secp256k1_buffer_analysis": [
     {
       "symbol": "secp256k1_scalar_cmov",
       "aliased_single_buf": {
-        "base_ns": 6.869,
-        "cand_ns": 4.368,
-        "speedup": 1.573
+        "base_ns": 3.705,
+        "cand_ns": 4.361,
+        "speedup": 0.85
       },
       "disjoint_16buf_ring": {
-        "base_ns": 1.765,
-        "cand_ns": 1.071,
-        "speedup": 1.648
+        "base_ns": 5.523,
+        "cand_ns": 3.028,
+        "speedup": 1.824
       }
     },
     {
       "symbol": "secp256k1_fe_cmov",
       "aliased_single_buf": {
-        "base_ns": 4.049,
-        "cand_ns": 4.591,
-        "speedup": 0.882
+        "base_ns": 3.458,
+        "cand_ns": 3.682,
+        "speedup": 0.939
       },
       "disjoint_16buf_ring": {
-        "base_ns": 1.948,
-        "cand_ns": 1.254,
-        "speedup": 1.553
+        "base_ns": 2.014,
+        "cand_ns": 1.299,
+        "speedup": 1.55
       }
     },
     {
       "symbol": "secp256k1_fe_add",
       "aliased_single_buf": {
-        "base_ns": 2.717,
-        "cand_ns": 3.64,
-        "speedup": 0.746
+        "base_ns": 3.636,
+        "cand_ns": 4.364,
+        "speedup": 0.833
       },
       "disjoint_16buf_ring": {
-        "base_ns": 1.294,
-        "cand_ns": 0.972,
-        "speedup": 1.331
+        "base_ns": 1.512,
+        "cand_ns": 1.011,
+        "speedup": 1.495
       }
     },
     {
       "symbol": "secp256k1_scalar_eq",
       "aliased_single_buf": {
-        "base_ns": 0.971,
-        "cand_ns": 0.97,
-        "speedup": 1.001
+        "base_ns": 1.005,
+        "cand_ns": 1.005,
+        "speedup": 1.0
       },
       "disjoint_16buf_ring": {
-        "base_ns": 1.01,
-        "cand_ns": 0.97,
-        "speedup": 1.042
+        "base_ns": 1.05,
+        "cand_ns": 1.006,
+        "speedup": 1.043
       }
     },
     {
@@ -196,9 +212,9 @@
         "speedup": 1.0
       },
       "disjoint_16buf_ring": {
-        "base_ns": 1.009,
-        "cand_ns": 1.006,
-        "speedup": 1.003
+        "base_ns": 1.006,
+        "cand_ns": 1.005,
+        "speedup": 1.001
       }
     }
   ]

@@ -35,6 +35,7 @@ from verifier.extended_client import is_safe_bounded_mem_arm64
 IN_BASE = 0x10000000
 OUT_BASE = 0x20000000
 SP_BASE = 0x30000000
+AUX_BASE = 0x40000000
 SP_SIZE = 256
 SP_TOP = SP_BASE + SP_SIZE
 SP_REG = 32
@@ -263,6 +264,7 @@ class _SymState:
     out_bytes: list[Any]
     out_arr: Any | None  # Lazy Z3 Array fallback if symbolic offset write happens
     in_arr: Any | None = None  # Lazy Z3 Array fallback if in_rw=True symbolic offset write happens
+    aux_bytes: list[Any] = field(default_factory=list)  # Optional 3rd 64B RO buffer at AUX_BASE (x2)
     stack_bytes: list[Any] = field(default_factory=list)
     in_rw: bool = False
     path_conds: list[Any] = field(default_factory=list)
@@ -284,6 +286,7 @@ class _SymState:
             out_bytes=list(self.out_bytes),
             out_arr=self.out_arr,
             in_arr=self.in_arr,
+            aux_bytes=list(self.aux_bytes),
             stack_bytes=list(self.stack_bytes),
             in_rw=self.in_rw,
             path_conds=list(self.path_conds),
@@ -321,6 +324,8 @@ def _read_byte(st: _SymState, addr: Any) -> Any:
             if st.out_arr is not None:
                 return z3.simplify(z3.Select(st.out_arr, _bv(c, 64)))
             return st.out_bytes[c - OUT_BASE]
+        if st.aux_bytes and AUX_BASE <= c < AUX_BASE + BUF_SIZE:
+            return st.aux_bytes[c - AUX_BASE]
         if SP_BASE <= c < SP_TOP:
             return st.stack_bytes[c - SP_BASE]
         # OOB concrete read — still record failed bounds condition
@@ -331,7 +336,12 @@ def _read_byte(st: _SymState, addr: Any) -> Any:
         st.secret_mem_addr = True
     in_ok = z3.And(z3.UGE(addr, _bv(IN_BASE, 64)), z3.ULT(addr, _bv(IN_BASE + BUF_SIZE, 64)))
     out_ok = z3.And(z3.UGE(addr, _bv(OUT_BASE, 64)), z3.ULT(addr, _bv(OUT_BASE + BUF_SIZE, 64)))
-    st.bounds_conds.append(z3.Or(in_ok, out_ok))
+    if st.aux_bytes:
+        aux_ok = z3.And(z3.UGE(addr, _bv(AUX_BASE, 64)), z3.ULT(addr, _bv(AUX_BASE + BUF_SIZE, 64)))
+        st.bounds_conds.append(z3.Or(in_ok, out_ok, aux_ok))
+    else:
+        aux_ok = None
+        st.bounds_conds.append(z3.Or(in_ok, out_ok))
     # Build pure-bitvector If lookup (stays in fast QF_BV without Array theory overhead)
     in_off = z3.simplify(addr - _bv(IN_BASE, 64))
     in_val = _bv(0, 8)
@@ -342,9 +352,17 @@ def _read_byte(st: _SymState, addr: Any) -> Any:
         out_val = _bv(0, 8)
         for i in range(BUF_SIZE - 1, -1, -1):
             out_val = z3.If(out_off == _bv(i, 64), st.out_bytes[i], out_val)
-        return z3.If(in_ok, in_val, out_val)
-    out_arr = _ensure_out_arr(st)
-    return z3.If(in_ok, in_val, z3.Select(out_arr, addr))
+        res = z3.If(in_ok, in_val, out_val)
+    else:
+        out_arr = _ensure_out_arr(st)
+        res = z3.If(in_ok, in_val, z3.Select(out_arr, addr))
+    if st.aux_bytes and aux_ok is not None:
+        aux_off = z3.simplify(addr - _bv(AUX_BASE, 64))
+        aux_val = _bv(0, 8)
+        for i in range(BUF_SIZE - 1, -1, -1):
+            aux_val = z3.If(aux_off == _bv(i, 64), st.aux_bytes[i], aux_val)
+        res = z3.If(aux_ok, aux_val, res)
+    return res
 
 
 def _load_le(st: _SymState, addr: Any, nbytes: int) -> Any:
@@ -352,8 +370,9 @@ def _load_le(st: _SymState, addr: Any, nbytes: int) -> Any:
     if c is not None:
         in_ok = IN_BASE <= c and (c + nbytes) <= IN_BASE + BUF_SIZE
         out_ok = OUT_BASE <= c and (c + nbytes) <= OUT_BASE + BUF_SIZE
+        aux_ok = bool(st.aux_bytes) and AUX_BASE <= c and (c + nbytes) <= AUX_BASE + BUF_SIZE
         sp_ok = SP_BASE <= c and (c + nbytes) <= SP_TOP
-        if not (in_ok or out_ok or sp_ok):
+        if not (in_ok or out_ok or aux_ok or sp_ok):
             st.bounds_conds.append(z3.BoolVal(False))
             return _bv(0, nbytes * 8)
         bs = [_read_byte(st, _bv(c + i, 64)) for i in range(nbytes)]
@@ -362,7 +381,11 @@ def _load_le(st: _SymState, addr: Any, nbytes: int) -> Any:
         st.secret_mem_addr = True
     in_ok = z3.And(z3.UGE(addr, _bv(IN_BASE, 64)), z3.ULE(addr, _bv(IN_BASE + BUF_SIZE - nbytes, 64)))
     out_ok = z3.And(z3.UGE(addr, _bv(OUT_BASE, 64)), z3.ULE(addr, _bv(OUT_BASE + BUF_SIZE - nbytes, 64)))
-    st.bounds_conds.append(z3.Or(in_ok, out_ok))
+    if st.aux_bytes:
+        aux_ok_s = z3.And(z3.UGE(addr, _bv(AUX_BASE, 64)), z3.ULE(addr, _bv(AUX_BASE + BUF_SIZE - nbytes, 64)))
+        st.bounds_conds.append(z3.Or(in_ok, out_ok, aux_ok_s))
+    else:
+        st.bounds_conds.append(z3.Or(in_ok, out_ok))
     bs = [_read_byte(st, addr + _bv(i, 64)) for i in range(nbytes)]
     return bs[0] if nbytes == 1 else z3.Concat(*reversed(bs))
 
@@ -472,6 +495,7 @@ def _eval_mem64_paths(
     max_steps: int = 1024,
     max_paths: int = 128,
     in_rw: bool = False,
+    aux_bytes: list[Any] | None = None,
     init_x_override: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Symbolically execute bounded-memory + bounded-loop ARM64 machine code."""
@@ -506,6 +530,7 @@ def _eval_mem64_paths(
         out_bytes=list(out_init),
         out_arr=None,
         in_arr=None,
+        aux_bytes=list(aux_bytes) if aux_bytes else [],
         stack_bytes=init_stack,
         in_rw=in_rw,
     )
@@ -742,6 +767,17 @@ def _eval_mem64_paths(
                         _store_le(st, addr, z3.Extract(15, 0, get_x(st, rs, 64)), 2)
                     else:
                         _store_le(st, addr, get_x(st, rs, bits), bits // 8)
+                if wb_r is not None:
+                    set_x(st, wb_r, wb_v, 64)
+                st.pc += 1
+                continue
+
+            if raw_mnem == "ldpsw":
+                r0, _ = _parse_gpreg(ops[0])
+                r1, _ = _parse_gpreg(ops[1])
+                addr, wb_r, wb_v = _parse_mem_operand(st, ops, 2)
+                set_x(st, r0, z3.SignExt(32, _load_le(st, addr, 4)), 64)
+                set_x(st, r1, z3.SignExt(32, _load_le(st, addr + _bv(4, 64), 4)), 64)
                 if wb_r is not None:
                     set_x(st, wb_r, wb_v, 64)
                 st.pc += 1
@@ -1333,6 +1369,27 @@ def _eval_mem64_paths(
                 st.pc += 1
                 continue
 
+            if raw_mnem in ("umull", "smull", "umaddl", "smaddl", "umsubl", "smsubl", "umnegl", "smnegl"):
+                rd, _ = _parse_gpreg(ops[0])
+                rn, _ = _parse_gpreg(ops[1])
+                rm, _ = _parse_gpreg(ops[2])
+                a32 = get_x(st, rn, 32)
+                b32 = get_x(st, rm, 32)
+                is_signed = raw_mnem.startswith("s")
+                a64 = z3.SignExt(32, a32) if is_signed else z3.ZeroExt(32, a32)
+                b64 = z3.SignExt(32, b32) if is_signed else z3.ZeroExt(32, b32)
+                prod = a64 * b64
+                if raw_mnem in ("umull", "smull"):
+                    set_x(st, rd, prod, 64)
+                elif raw_mnem in ("umnegl", "smnegl"):
+                    set_x(st, rd, -prod, 64)
+                else:
+                    ra, _ = _parse_gpreg(ops[3])
+                    acc = get_x(st, ra, 64)
+                    set_x(st, rd, acc + prod if "add" in raw_mnem else acc - prod, 64)
+                st.pc += 1
+                continue
+
             if raw_mnem in ("mul", "madd", "msub"):
                 rd, bits = _parse_gpreg(ops[0])
                 rn, _ = _parse_gpreg(ops[1])
@@ -1503,6 +1560,7 @@ def prove_mem64_equiv_z3(
     max_steps: int = 1024,
     max_paths: int = 128,
     in_rw: bool = False,
+    x2_is_buf: bool = False,
     rlimit: int = DEFAULT_MEM64_Z3_RLIMIT,
     return_smt2: bool = False,
 ) -> dict[str, Any]:
@@ -1517,12 +1575,16 @@ def prove_mem64_equiv_z3(
 
     in_bytes = [z3.BitVec(f"in_{i}", 8) for i in range(BUF_SIZE)]
     out_init = [z3.BitVec(f"out_{i}", 8) for i in range(BUF_SIZE)]
-    x2_sym = _bv(x2_fixed, 64) if x2_fixed is not None else z3.BitVec("x2", 64)
+    aux_bytes = [z3.BitVec(f"aux_{i}", 8) for i in range(BUF_SIZE)] if x2_is_buf else None
+    if x2_is_buf:
+        x2_sym = _bv(AUX_BASE, 64)
+    else:
+        x2_sym = _bv(x2_fixed, 64) if x2_fixed is not None else z3.BitVec("x2", 64)
     x3_sym = _bv(x3_fixed, 64) if x3_fixed is not None else z3.BitVec("x3", 64)
 
     try:
-        res_b = _eval_mem64_paths(base_raw, in_bytes, out_init, x2_sym, x3_sym, uninit_tag="base", max_steps=max_steps, max_paths=max_paths, in_rw=in_rw)
-        res_c = _eval_mem64_paths(cand_raw, in_bytes, out_init, x2_sym, x3_sym, uninit_tag="cand", max_steps=max_steps, max_paths=max_paths, in_rw=in_rw)
+        res_b = _eval_mem64_paths(base_raw, in_bytes, out_init, x2_sym, x3_sym, uninit_tag="base", max_steps=max_steps, max_paths=max_paths, in_rw=in_rw, aux_bytes=aux_bytes)
+        res_c = _eval_mem64_paths(cand_raw, in_bytes, out_init, x2_sym, x3_sym, uninit_tag="cand", max_steps=max_steps, max_paths=max_paths, in_rw=in_rw, aux_bytes=aux_bytes)
     except Exception as exc:
         return {"available": True, "proved_equiv": False, "status": f"unsupported_mem64:{exc}"}
 
@@ -1732,6 +1794,7 @@ def analyze_mem64_z3(
     max_steps: int = 1024,
     max_paths: int = 128,
     in_rw: bool = False,
+    x2_is_buf: bool = False,
 ) -> dict[str, Any]:
     """Single-function CryptoGate Z3 audit: proves memory safety + detects secret-dependent branches, secret memory addresses, and variable-time opcodes."""
     if not Z3_AVAILABLE:
@@ -1752,13 +1815,17 @@ def analyze_mem64_z3(
 
     in_bytes = [z3.BitVec(f"in_{i}", 8) for i in range(BUF_SIZE)]
     out_init = [z3.BitVec(f"out_{i}", 8) for i in range(BUF_SIZE)]
-    x2_sym = _bv(x2_fixed, 64) if x2_fixed is not None else z3.BitVec("x2", 64)
+    aux_bytes = [z3.BitVec(f"aux_{i}", 8) for i in range(BUF_SIZE)] if x2_is_buf else None
+    if x2_is_buf:
+        x2_sym = _bv(AUX_BASE, 64)
+    else:
+        x2_sym = _bv(x2_fixed, 64) if x2_fixed is not None else z3.BitVec("x2", 64)
     x3_sym = _bv(x3_fixed, 64) if x3_fixed is not None else z3.BitVec("x3", 64)
 
     try:
         res = _eval_mem64_paths(
             raw, in_bytes, out_init, x2_sym, x3_sym,
-            uninit_tag="audit", max_steps=max_steps, max_paths=max_paths, in_rw=in_rw,
+            uninit_tag="audit", max_steps=max_steps, max_paths=max_paths, in_rw=in_rw, aux_bytes=aux_bytes,
         )
     except Exception as exc:
         return {

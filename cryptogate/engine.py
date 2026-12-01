@@ -161,6 +161,7 @@ def audit_kernel(
     x3_fixed: int | None = None,
     secret_x2: bool = False,
     in_rw: bool = False,
+    x2_is_buf: bool = False,
     timeout_ms: int = 8000,
     bench_iters: int = 2000,
 ) -> dict[str, Any]:
@@ -200,8 +201,9 @@ def audit_kernel(
                 timeout_ms=timeout_ms,
                 x2_fixed=x2_fixed,
                 x3_fixed=x3_fixed,
-                secret_x2=secret_x2,
+                secret_x2=(False if x2_is_buf else secret_x2),
                 in_rw=in_rw,
+                x2_is_buf=x2_is_buf,
             )
             layer1 = {
                 "abi_safe": True,
@@ -298,10 +300,10 @@ def audit_kernel(
             vecs = default_mem64_vectors(12, x2_val=x2_fixed, x3_val=x3_fixed)
             exp = None
             if ref_raw is not None:
-                rb = pool_m.verify_mem64(ref_raw.hex(), vecs, bench_iters=bench_iters, return_outputs=True, in_rw=in_rw)
+                rb = pool_m.verify_mem64(ref_raw.hex(), vecs, bench_iters=bench_iters, return_outputs=True, in_rw=in_rw, x2_is_buf=x2_is_buf)
                 exp = rb.outputs
                 layer2["ref_ns"] = round(rb.ns_per_call, 3)
-            rc = pool_m.verify_mem64(cand_raw.hex(), vecs, expected=exp, bench_iters=bench_iters, in_rw=in_rw)
+            rc = pool_m.verify_mem64(cand_raw.hex(), vecs, expected=exp, bench_iters=bench_iters, in_rw=in_rw, x2_is_buf=x2_is_buf)
             layer2["ran"] = True
             layer2["jit_ok"] = bool(rc.ok and not rc.crashed and (exp is None or rc.passed == rc.total))
             layer2["jit_passed"] = rc.passed
@@ -312,9 +314,9 @@ def audit_kernel(
             if layer2["ref_ns"] and rc.ns_per_call > 0:
                 layer2["speedup_x"] = round(layer2["ref_ns"] / rc.ns_per_call, 2)
             if run_dudect and layer2["jit_ok"]:
-                dd = pool_m.dudect_mem64(cand_raw.hex(), rounds=dudect_rounds, x2=x2_fixed or 0x5A, x3=x3_fixed or 0, in_rw=in_rw)
+                dd = pool_m.dudect_mem64(cand_raw.hex(), rounds=dudect_rounds, x2=x2_fixed or 0x5A, x3=x3_fixed or 0, in_rw=in_rw, x2_is_buf=x2_is_buf)
                 if layer1["ct_static"] and abs(float(dd.get("welch_t", 0.0))) > dudect_threshold:
-                    dd2 = pool_m.dudect_mem64(cand_raw.hex(), rounds=dudect_rounds, x2=x2_fixed or 0x5A, x3=x3_fixed or 0, in_rw=in_rw)
+                    dd2 = pool_m.dudect_mem64(cand_raw.hex(), rounds=dudect_rounds, x2=x2_fixed or 0x5A, x3=x3_fixed or 0, in_rw=in_rw, x2_is_buf=x2_is_buf)
                     if abs(float(dd2.get("welch_t", 999.0))) < abs(float(dd.get("welch_t", 999.0))):
                         dd = dd2
                 t_val = float(dd.get("welch_t", 0.0))
@@ -351,6 +353,7 @@ def audit_kernel(
                     x2_fixed=x2_fixed,
                     x3_fixed=x3_fixed,
                     in_rw=in_rw,
+                    x2_is_buf=x2_is_buf,
                 )
             layer3.update(zr)
 

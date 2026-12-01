@@ -321,8 +321,10 @@ class ExtendedVerifierPool:
         bench_iters: int = 0,
         return_outputs: bool = False,
         in_rw: bool = False,
+        x2_is_buf: bool = False,
     ) -> ExtendedResult:
-        cmd = "EVAL_MEM64_RW" if in_rw else "EVAL_MEM64"
+        eff_rw = in_rw or x2_is_buf
+        cmd = "EVAL_MEM64_RW3" if x2_is_buf else ("EVAL_MEM64_RW" if in_rw else "EVAL_MEM64")
         parts = [
             cmd, code_hex, str(bench_iters), "1" if return_outputs else "0",
             "1" if expected is not None else "0", str(len(vectors)),
@@ -331,7 +333,7 @@ class ExtendedVerifierPool:
             parts.extend([v["in_hex"], v["init_out_hex"], f"{int(v['x2']) & 0xFFFFFFFFFFFFFFFF:x}", f"{int(v['x3']) & 0xFFFFFFFFFFFFFFFF:x}"])
             if expected is not None:
                 parts.extend([f"{int(expected[i]['ret']) & 0xFFFFFFFFFFFFFFFF:x}", expected[i]["out_hex"]])
-                if in_rw:
+                if eff_rw:
                     parts.append(expected[i]["in_hex"])
         d = self._call(" ".join(parts))
         outs = None
@@ -362,8 +364,9 @@ class ExtendedVerifierPool:
         x2: int = 32,
         x3: int = 0,
         in_rw: bool = False,
+        x2_is_buf: bool = False,
     ) -> dict[str, Any]:
-        cmd = "DUDECT_MEM64_RW" if in_rw else "DUDECT_MEM64"
+        cmd = "DUDECT_MEM64_RW3" if x2_is_buf else ("DUDECT_MEM64_RW" if in_rw else "DUDECT_MEM64")
         d = self._call(f"{cmd} {code_hex} {rounds} {batch_iters} {x2:x} {x3:x}")
         t = float(d.get("welch_t", 0.0))
         return {
