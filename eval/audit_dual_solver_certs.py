@@ -9,7 +9,7 @@ Scopes covered (100% CPU-only):
   - All 99 macOS & Apple Clang superoptimization wins (`78` scalar `2^384` + `21` NEON `2^512`)
   - All 12 Wave-2 upstream cryptography wins (`libsodium`, `secp256k1`, `Mbed-TLS`)
   - End-to-end `eval/anc_opt_e2e_demo.py` (`7/7` patched Mach-O `.o` symbols) via `./anc verify-obj-equiv --require-ct --strict-cert`
-  - Unmodified `Monocypher` (`3/3`) and `TweetNaCl` (`2/2`) built with `CC=./anc-cc -O2` via `./anc verify-obj-equiv --strict-cert`
+  - Unmodified `Monocypher` (`5/5`: `verify{16,32,64}` + `_fe_cswap` + `_crypto_eddsa_trim_scalar`) and `TweetNaCl` (`2/2`) built with `CC=./anc-cc -O2` via `./anc verify-obj-equiv --require-ct --strict-cert`
 """
 
 from __future__ import annotations

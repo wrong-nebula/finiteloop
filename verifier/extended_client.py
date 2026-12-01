@@ -181,7 +181,7 @@ def default_mem64_vectors(
         vecs.append({
             "in_hex": in_b.hex(),
             "init_out_hex": out_b.hex(),
-            "x2": rng.choice([0, 4, 8, 16, 32, 64]) if x2_val is None else x2_val,
+            "x2": rng.choice([0, 1, 4, 8, 16, 32, 64]) if x2_val is None else x2_val,
             "x3": rng.getrandbits(32) if x3_val is None else x3_val,
         })
     return vecs[:n]
@@ -320,19 +320,30 @@ class ExtendedVerifierPool:
         expected: list[dict[str, Any]] | None = None,
         bench_iters: int = 0,
         return_outputs: bool = False,
+        in_rw: bool = False,
     ) -> ExtendedResult:
+        cmd = "EVAL_MEM64_RW" if in_rw else "EVAL_MEM64"
         parts = [
-            "EVAL_MEM64", code_hex, str(bench_iters), "1" if return_outputs else "0",
+            cmd, code_hex, str(bench_iters), "1" if return_outputs else "0",
             "1" if expected is not None else "0", str(len(vectors)),
         ]
         for i, v in enumerate(vectors):
             parts.extend([v["in_hex"], v["init_out_hex"], f"{int(v['x2']) & 0xFFFFFFFFFFFFFFFF:x}", f"{int(v['x3']) & 0xFFFFFFFFFFFFFFFF:x}"])
             if expected is not None:
                 parts.extend([f"{int(expected[i]['ret']) & 0xFFFFFFFFFFFFFFFF:x}", expected[i]["out_hex"]])
+                if in_rw:
+                    parts.append(expected[i]["in_hex"])
         d = self._call(" ".join(parts))
         outs = None
         if return_outputs and d.get("outputs"):
-            outs = [{"ret": int(o["ret"], 16), "out_hex": o["out_hex"]} for o in d["outputs"]]
+            outs = [
+                {
+                    "ret": int(o["ret"], 16),
+                    "out_hex": o["out_hex"],
+                    **({"in_hex": o["in_hex"]} if "in_hex" in o else {}),
+                }
+                for o in d["outputs"]
+            ]
         return ExtendedResult(
             ok=bool(d.get("ok")),
             crashed=bool(d.get("crashed")),
@@ -350,8 +361,10 @@ class ExtendedVerifierPool:
         batch_iters: int = 512,
         x2: int = 32,
         x3: int = 0,
+        in_rw: bool = False,
     ) -> dict[str, Any]:
-        d = self._call(f"DUDECT_MEM64 {code_hex} {rounds} {batch_iters} {x2:x} {x3:x}")
+        cmd = "DUDECT_MEM64_RW" if in_rw else "DUDECT_MEM64"
+        d = self._call(f"{cmd} {code_hex} {rounds} {batch_iters} {x2:x} {x3:x}")
         t = float(d.get("welch_t", 0.0))
         return {
             "ok": bool(d.get("ok")),

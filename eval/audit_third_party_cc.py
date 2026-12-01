@@ -85,9 +85,43 @@ int main(void) {
     mac[7] ^= 0x01;
     if (crypto_aead_unlock(dec, mac, key, nonce, ad, sizeof(ad), ct, sizeof(ct)) != -1) return 22;
 
-    // 3. BLAKE2b digest determinism check
+    // 3. EdDSA scalar trimming (exercises `_crypto_eddsa_trim_scalar` disjoint + in-place!)
+    uint8_t raw_sk[32], trim_a[32], trim_b[32];
+    for (int i = 0; i < 32; i++) raw_sk[i] = (uint8_t)(0xFF - i * 7);
+    crypto_eddsa_trim_scalar(trim_a, raw_sk);
+    memcpy(trim_b, raw_sk, 32);
+    crypto_eddsa_trim_scalar(trim_b, trim_b);
+    if (memcmp(trim_a, trim_b, 32) != 0) return 30;
+    if ((trim_a[0] & 7) != 0 || (trim_a[31] & 192) != 64) return 31;
+
+    // 4. X25519 key exchange (exercises `_fe_cswap` 510x inside Montgomery ladder!)
+    uint8_t sk1[32], pk1[32], sk2[32], pk2[32], sh1[32], sh2[32];
+    for (int i = 0; i < 32; i++) { sk1[i] = (uint8_t)(0x11 + i * 3); sk2[i] = (uint8_t)(0x77 + i * 5); }
+    crypto_x25519_public_key(pk1, sk1);
+    crypto_x25519_public_key(pk2, sk2);
+    crypto_x25519(sh1, sk1, pk2);
+    crypto_x25519(sh2, sk2, pk1);
+    if (memcmp(sh1, sh2, 32) != 0) return 40;
+
+    // 5. EdDSA sign + verify round-trip + tamper rejection
+    uint8_t ed_seed[32], ed_sk[64], ed_pk[32], sig[64];
+    for (int i = 0; i < 32; i++) ed_seed[i] = (uint8_t)(0xC0 + i);
+    crypto_eddsa_key_pair(ed_sk, ed_pk, ed_seed);
+    crypto_eddsa_sign(sig, ed_sk, ct, sizeof(ct));
+    if (crypto_eddsa_check(sig, ed_pk, ct, sizeof(ct)) != 0) return 50;
+    sig[17] ^= 0x01;
+    if (crypto_eddsa_check(sig, ed_pk, ct, sizeof(ct)) == 0) return 51;
+    sig[17] ^= 0x01;
+
+    // 6. BLAKE2b digest over AEAD + trimmed scalar + X25519 shared secret + EdDSA sig
     uint8_t h[64];
-    crypto_blake2b(h, sizeof(h), ct, sizeof(ct));
+    crypto_blake2b_ctx bctx;
+    crypto_blake2b_init(&bctx, sizeof(h));
+    crypto_blake2b_update(&bctx, ct, sizeof(ct));
+    crypto_blake2b_update(&bctx, trim_a, sizeof(trim_a));
+    crypto_blake2b_update(&bctx, sh1, sizeof(sh1));
+    crypto_blake2b_update(&bctx, sig, sizeof(sig));
+    crypto_blake2b_final(&bctx, h);
     for (int i = 0; i < 32; i++) printf("%02x", h[i]);
     printf("\n");
     return 0;
@@ -227,7 +261,7 @@ def audit_library(name: str, src_c: Path, inc_dir: Path, harness_c: str) -> dict
         manifest_path = Path(str(opt_o) + ".anc-proof.json")
         manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
 
-        # 3. Clean-room standalone `./anc verify-obj-equiv` in isolated subprocess
+        # 3. Clean-room standalone `./anc verify-obj-equiv --require-ct --strict-cert` in isolated subprocess
         p_chk = subprocess.run(
             [
                 sys.executable,
@@ -235,6 +269,8 @@ def audit_library(name: str, src_c: Path, inc_dir: Path, harness_c: str) -> dict
                 "verify-obj-equiv",
                 str(orig_o),
                 str(opt_o),
+                "--require-ct",
+                "--strict-cert",
                 "--json",
             ],
             cwd=str(ROOT),
@@ -274,7 +310,7 @@ def audit_library(name: str, src_c: Path, inc_dir: Path, harness_c: str) -> dict
                     "status": p.get("status"),
                     "orig_bytes": p.get("orig_bytes"),
                     "opt_bytes": p.get("new_bytes"),
-                    "technique": p.get("technique"),
+                    "technique": p.get("candidate_name") or p.get("technique"),
                 }
                 for p in manifest.get("symbols", [])
                 if str(p.get("status", "")).startswith(("patched", "repaired"))

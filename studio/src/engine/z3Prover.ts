@@ -41,6 +41,8 @@ export interface ProofResult {
   secretBranches: SecretBranchFinding[];
   baselineSpBalanced: boolean;
   candidateSpBalanced: boolean;
+  smt2Certificate?: string;
+  smt2Logic?: 'QF_BV';
 }
 
 import type { BitVec, Bool, Context, Model } from 'z3-solver';
@@ -1444,6 +1446,34 @@ export async function proveArm64Equivalence(params: {
     const res = await solver.check();
     const elapsedMs = performance.now() - t0;
 
+    let smt2Certificate: string | undefined;
+    try {
+      const rawSmt2 = solver.toSmtlib2();
+      const bodyLines = rawSmt2
+        .split('\n')
+        .filter((ln) => {
+          const t = ln.trim();
+          if (!t || t === ';') return false;
+          if (t.startsWith('(set-info :status')) return false;
+          if (t === '(check-sat)' || t === '(exit)') return false;
+          return true;
+        });
+      smt2Certificate = [
+        '; FiniteLoop Studio — Portable SMT-LIB2 v2.6 Proof Certificate',
+        `; ABI: ${abi} | in_rw=${inRw} | secret_x2=${secretX2}`,
+        `; Domain: ${domain}`,
+        `; Z3-Wasm result: ${res} (${elapsedMs.toFixed(1)} ms)`,
+        `; Independent replay: bitwuzla cert.smt2  (or: z3 cert.smt2 / cvc5 cert.smt2)`,
+        '(set-logic QF_BV)',
+        ...bodyLines,
+        '(check-sat)',
+        '(exit)',
+        '',
+      ].join('\n');
+    } catch {
+      smt2Certificate = undefined;
+    }
+
     if (!baseSpOk || !candSpOk) {
       return {
         status: 'COUNTEREXAMPLE',
@@ -1458,6 +1488,8 @@ export async function proveArm64Equivalence(params: {
         secretBranches: secretFindings,
         baselineSpBalanced: baseSpOk,
         candidateSpBalanced: candSpOk,
+        smt2Certificate,
+        smt2Logic: smt2Certificate ? 'QF_BV' : undefined,
       };
     }
 
@@ -1490,6 +1522,8 @@ export async function proveArm64Equivalence(params: {
         secretBranches: secretFindings,
         baselineSpBalanced: baseSpOk,
         candidateSpBalanced: candSpOk,
+        smt2Certificate,
+        smt2Logic: smt2Certificate ? 'QF_BV' : undefined,
       };
     }
 
@@ -1559,6 +1593,8 @@ export async function proveArm64Equivalence(params: {
         secretBranches: secretFindings,
         baselineSpBalanced: baseSpOk,
         candidateSpBalanced: candSpOk,
+        smt2Certificate,
+        smt2Logic: smt2Certificate ? 'QF_BV' : undefined,
       };
     }
 
@@ -1575,6 +1611,8 @@ export async function proveArm64Equivalence(params: {
       secretBranches: secretFindings,
       baselineSpBalanced: baseSpOk,
       candidateSpBalanced: candSpOk,
+      smt2Certificate,
+      smt2Logic: smt2Certificate ? 'QF_BV' : undefined,
     };
   } catch (err) {
     return {

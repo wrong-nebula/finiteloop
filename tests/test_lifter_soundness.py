@@ -294,3 +294,99 @@ def test_trust_boundary_manifest_and_hardened_anc_run_env_scrub(monkeypatch) -> 
     assert res["ok"] is True
     assert res["sandboxed"] is True
     assert res["result"]["leaked"] is None
+
+
+def test_anc_cc_curve_field_and_mbedtls_strict_cert(tmp_path: Path) -> None:
+    """Verify CC=./anc-cc auto-patches secp256k1 (`in_rw`) + Mbed-TLS FEAT_DIT idioms under --strict-cert."""
+    from verifier.smt_cert import detect_available_solvers
+
+    src = tmp_path / "curve_ct.c"
+    src.write_text(
+        """
+#include <stdint.h>
+
+typedef struct { uint64_t d[4]; } sc_t;
+typedef struct { uint64_t n[5]; } fe_t;
+
+void my_scalar_cmov(sc_t *r, const sc_t *a, int flag) {
+    volatile int vf = flag;
+    uint64_t mask0 = (uint64_t)(-(int64_t)vf);
+    uint64_t mask1 = ~mask0;
+    for (int i = 0; i < 4; i++) r->d[i] = (r->d[i] & mask1) | (a->d[i] & mask0);
+}
+
+void my_fe_cmov(fe_t *r, const fe_t *a, int flag) {
+    volatile int vf = flag;
+    uint64_t mask0 = (uint64_t)(-(int64_t)vf);
+    uint64_t mask1 = ~mask0;
+    for (int i = 0; i < 5; i++) r->n[i] = (r->n[i] & mask1) | (a->n[i] & mask0);
+}
+
+void my_fe_add(fe_t *r, const fe_t *a) {
+    for (int i = 0; i < 5; i++) r->n[i] += a->n[i];
+}
+
+int my_scalar_eq(const sc_t *a, const sc_t *b) {
+    return ((a->d[0] ^ b->d[0]) | (a->d[1] ^ b->d[1]) | (a->d[2] ^ b->d[2]) | (a->d[3] ^ b->d[3])) == 0;
+}
+
+uint32_t my_ct_uint_lt(uint32_t x, uint32_t y) {
+    uint32_t ret = ((x ^ y) | ((x - y) ^ y)) ^ x;
+    return (uint32_t)(-(int32_t)(ret >> 31));
+}
+"""
+    )
+    orig_o = tmp_path / "orig.o"
+    opt_o = tmp_path / "opt.o"
+    subprocess.run(["/usr/bin/clang", "-O2", "-arch", "arm64", "-c", str(src), "-o", str(orig_o)], check=True)
+    subprocess.run([str(ROOT / "anc-cc"), "-O2", "-arch", "arm64", "-c", str(src), "-o", str(opt_o)], cwd=str(ROOT), check=True)
+
+    cmd = [
+        sys.executable,
+        str(ROOT / "mlx_compiler" / "anc_cli.py"),
+        "verify-obj-equiv",
+        str(orig_o),
+        str(opt_o),
+        "--require-ct",
+        "--json",
+    ]
+    solvers = detect_available_solvers()
+    if solvers.get("bitwuzla") or solvers.get("cvc5"):
+        cmd.append("--strict-cert")
+    chk = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+    assert chk.returncode == 0, f"{chk.stdout}\n{chk.stderr}"
+    rep = json.loads(chk.stdout)
+    assert rep["verified"] is True
+    patched_syms = {m["symbol"] for m in rep["modified_symbols"] if m["verified"]}
+    assert "_my_scalar_cmov" in patched_syms
+    assert "_my_fe_cmov" in patched_syms
+    assert "_my_fe_add" in patched_syms
+    assert "_my_ct_uint_lt" in patched_syms
+
+
+def test_mem_lifter_bfxil_semantics() -> None:
+    """Verify `bfxil` in verifier/mem_lifter.py matches direct bitmasking (used in Monocypher EdDSA trim)."""
+    from cryptogate.repair import _assemble_arm64_snippet
+    from verifier.mem_lifter import prove_mem64_equiv_z3
+
+    bfxil_prog = _assemble_arm64_snippet(
+        """
+        ldr w8, [x1]
+        mov w9, #0x40
+        bfxil w9, w8, #0, #6
+        str w9, [x0]
+        ret
+        """
+    )
+    mask_prog = _assemble_arm64_snippet(
+        """
+        ldr w8, [x1]
+        and w8, w8, #0x3f
+        orr w8, w8, #0x40
+        str w8, [x0]
+        ret
+        """
+    )
+    res = prove_mem64_equiv_z3(bfxil_prog, mask_prog, in_rw=True)
+    assert res["proved_equiv"] is True, res
+

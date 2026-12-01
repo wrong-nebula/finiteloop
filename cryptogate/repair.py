@@ -582,6 +582,163 @@ _MEM64_CT_CANDIDATES_ASM: list[tuple[str, str]] = [
         ret
         """,
     ),
+    (
+        "secp256k1_scalar_eq_neon",
+        """
+        ldp q0, q1, [x0]
+        ldp q2, q3, [x1]
+        eor.16b v0, v0, v2
+        eor.16b v1, v1, v3
+        orr.16b v0, v0, v1
+        umaxv.4s s0, v0
+        fmov w8, s0
+        cmp w8, #0
+        cset w0, eq
+        ret
+        """,
+    ),
+    (
+        "secp256k1_scalar_is_zero_neon",
+        """
+        ldp q0, q1, [x0]
+        orr.16b v0, v0, v1
+        umaxv.4s s0, v0
+        fmov w8, s0
+        cmp w8, #0
+        cset w0, eq
+        ret
+        """,
+    ),
+]
+
+# Read-Write `x0` + `x1` (`in_rw=True`) curve/field & scalar kernels (all branchless CT,
+# formally proved via Z3 + Bitwuzla across all 2^512/2^640 buffer states + x2/x3).
+_MEM64_RW_CANDIDATES_ASM: list[tuple[str, str]] = [
+    (
+        "monocypher_fe_cswap_neon",
+        """
+        neg w8, w2
+        dup.4s v6, w8
+        ldp q0, q1, [x0]
+        ldr d2, [x0, #0x20]
+        ldp q3, q4, [x1]
+        ldr d5, [x1, #0x20]
+        eor.16b v7, v0, v3
+        eor.16b v16, v1, v4
+        eor.8b v17, v2, v5
+        and.16b v7, v7, v6
+        and.16b v16, v16, v6
+        and.8b v17, v17, v6
+        eor.16b v0, v0, v7
+        eor.16b v1, v1, v16
+        eor.8b v2, v2, v17
+        eor.16b v3, v3, v7
+        eor.16b v4, v4, v16
+        eor.8b v5, v5, v17
+        stp q0, q1, [x0]
+        str d2, [x0, #0x20]
+        stp q3, q4, [x1]
+        str d5, [x1, #0x20]
+        ret
+        """,
+    ),
+    (
+        "fe_ccopy_40b_neon",
+        """
+        neg w8, w2
+        dup.4s v4, w8
+        mov.16b v5, v4
+        mov.16b v6, v4
+        ldp q0, q1, [x0]
+        ldr d7, [x0, #0x20]
+        ldp q2, q3, [x1]
+        ldr d16, [x1, #0x20]
+        bsl.16b v4, v2, v0
+        bsl.16b v5, v3, v1
+        bsl.8b v6, v16, v7
+        stp q4, q5, [x0]
+        str d6, [x0, #0x20]
+        ret
+        """,
+    ),
+    (
+        "eddsa_trim_scalar_u64",
+        """
+        ldp x8, x9, [x1]
+        ldp x10, x11, [x1, #0x10]
+        and x8, x8, #0xfffffffffffffff8
+        and x11, x11, #0x3fffffffffffffff
+        orr x11, x11, #0x4000000000000000
+        stp x8, x9, [x0]
+        stp x10, x11, [x0, #0x10]
+        ret
+        """,
+    ),
+    (
+        "secp256k1_scalar_cmov_neon",
+        """
+        sxtw x8, w2
+        neg x8, x8
+        dup.2d v4, x8
+        mov.16b v5, v4
+        ldp q0, q1, [x0]
+        ldp q2, q3, [x1]
+        bsl.16b v4, v2, v0
+        bsl.16b v5, v3, v1
+        stp q4, q5, [x0]
+        ret
+        """,
+    ),
+    (
+        "secp256k1_fe_cmov_neon",
+        """
+        sxtw x8, w2
+        neg x8, x8
+        dup.2d v4, x8
+        mov.16b v5, v4
+        ldp q0, q1, [x0]
+        ldp q2, q3, [x1]
+        bsl.16b v4, v2, v0
+        bsl.16b v5, v3, v1
+        stp q4, q5, [x0]
+        ldr x9, [x0, #0x20]
+        ldr x10, [x1, #0x20]
+        eor x10, x10, x9
+        and x10, x10, x8
+        eor x9, x9, x10
+        str x9, [x0, #0x20]
+        ret
+        """,
+    ),
+    (
+        "secp256k1_fe_add_neon",
+        """
+        ldp q0, q1, [x0]
+        ldp q2, q3, [x1]
+        add.2d v0, v0, v2
+        add.2d v1, v1, v3
+        stp q0, q1, [x0]
+        ldr x8, [x0, #0x20]
+        ldr x9, [x1, #0x20]
+        add x8, x8, x9
+        str x8, [x0, #0x20]
+        ret
+        """,
+    ),
+]
+
+# Scalar FEAT_DIT constant-time mask/select superopt patterns (Mbed-TLS / BoringSSL idioms)
+_SCALAR_CT_SUPEROPT_ASM: list[tuple[str, str]] = [
+    ("ct_u32_lt_mask64_csetm", "cmp w0, w1\ncsetm x0, lo\nret"),
+    ("ct_u32_lt_mask32_csetm", "cmp w0, w1\ncsetm w0, lo\nret"),
+    ("ct_u64_lt_mask_csetm", "cmp x0, x1\ncsetm x0, lo\nret"),
+    ("ct_u32_eq_mask32_csetm", "cmp w0, w1\ncsetm w0, eq\nret"),
+    ("ct_u32_eq_mask64_csetm", "cmp w0, w1\ncsetm x0, eq\nret"),
+    ("ct_u64_eq_mask_csetm", "cmp x0, x1\ncsetm x0, eq\nret"),
+    ("ct_u32_if_bic_orr", "and w8, w1, w0\nbic w9, w2, w0\norr w0, w8, w9\nret"),
+    ("ct_u64_if_bic_orr", "and x8, x1, x0\nbic x9, x2, x0\norr x0, x8, x9\nret"),
+    ("ct_u32_bool_mask64_csetm", "cmp w0, #0\ncsetm x0, ne\nret"),
+    ("ct_u32_bool_mask32_csetm", "cmp w0, #0\ncsetm w0, ne\nret"),
 ]
 
 
@@ -603,7 +760,9 @@ def _assemble_arm64_snippet(asm_body: str) -> bytes:
 
 
 _COMPILED_SCALAR_CACHE: list[tuple[str, bytes]] | None = None
+_COMPILED_SCALAR_SUPEROPT_CACHE: list[tuple[str, bytes]] | None = None
 _COMPILED_MEM64_CACHE: list[tuple[str, bytes]] | None = None
+_COMPILED_MEM64_RW_CACHE: list[tuple[str, bytes]] | None = None
 
 
 def _get_scalar_bank() -> list[tuple[str, bytes]]:
@@ -617,6 +776,15 @@ def _get_scalar_bank() -> list[tuple[str, bytes]]:
     return _COMPILED_SCALAR_CACHE
 
 
+def _get_scalar_superopt_bank() -> list[tuple[str, bytes]]:
+    global _COMPILED_SCALAR_SUPEROPT_CACHE
+    if _COMPILED_SCALAR_SUPEROPT_CACHE is None:
+        _COMPILED_SCALAR_SUPEROPT_CACHE = [
+            (nm, _assemble_arm64_snippet(body)) for nm, body in _SCALAR_CT_SUPEROPT_ASM
+        ]
+    return _COMPILED_SCALAR_SUPEROPT_CACHE
+
+
 def _get_mem64_bank() -> list[tuple[str, bytes]]:
     global _COMPILED_MEM64_CACHE
     if _COMPILED_MEM64_CACHE is None:
@@ -627,6 +795,15 @@ def _get_mem64_bank() -> list[tuple[str, bytes]]:
         bank.extend((nm, _assemble_arm64_snippet(body)) for nm, body in _MEM64_CT_CANDIDATES_ASM)
         _COMPILED_MEM64_CACHE = bank
     return _COMPILED_MEM64_CACHE
+
+
+def _get_mem64_rw_bank() -> list[tuple[str, bytes]]:
+    global _COMPILED_MEM64_RW_CACHE
+    if _COMPILED_MEM64_RW_CACHE is None:
+        _COMPILED_MEM64_RW_CACHE = [
+            (nm, _assemble_arm64_snippet(body)) for nm, body in _MEM64_RW_CANDIDATES_ASM
+        ]
+    return _COMPILED_MEM64_RW_CACHE
 
 
 def repair_leaky_kernel(

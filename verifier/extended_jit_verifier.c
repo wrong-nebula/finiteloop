@@ -67,6 +67,7 @@ typedef struct {
     double ns_per_call;
     uint64_t out_ret[MAX_VECTORS];
     uint8_t out_buf[MAX_VECTORS][BUF_BYTES];
+    uint8_t out_in_buf[MAX_VECTORS][BUF_BYTES];
 } Mem64Result;
 
 typedef struct {
@@ -327,6 +328,14 @@ static int run_isolated_hfa4(
     return 0;
 }
 
+static uint64_t canonicalize_mem64_ret(uint64_t rv, const uint8_t *in_ptr, const uint8_t *out_ptr) {
+    uint64_t ib = (uint64_t)(uintptr_t)in_ptr;
+    uint64_t ob = (uint64_t)(uintptr_t)out_ptr;
+    if (rv >= ib && rv <= ib + BUF_BYTES) return 0x10000000ULL + (rv - ib);
+    if (rv >= ob && rv <= ob + BUF_BYTES) return 0x20000000ULL + (rv - ob);
+    return rv;
+}
+
 /* ---------------- 3. EVAL_MEM64 (Guard-paged 64B in_buf/out_buf + loops) ---------------- */
 static int run_isolated_mem64(
     const uint8_t *code,
@@ -337,7 +346,9 @@ static int run_isolated_mem64(
     const uint64_t *x3s,
     const uint64_t *exp_rets,
     const uint8_t (*exp_outs)[BUF_BYTES],
+    const uint8_t (*exp_ins)[BUF_BYTES],
     int has_expected,
+    int in_rw,
     int num_vectors,
     int bench_iters,
     Mem64Result *res
@@ -377,21 +388,28 @@ static int run_isolated_mem64(
         for (int i = 0; i < num_vectors; i++) {
             if (mprotect(in_page, page_sz, PROT_READ | PROT_WRITE) != 0) _exit(122);
             memcpy(in_ptr, in_bufs[i], BUF_BYTES);
-            /* Make in_buf strictly read-only so any accidental write traps immediately */
-            if (mprotect(in_page, page_sz, PROT_READ) != 0) _exit(123);
+            if (!in_rw) {
+                /* Make in_buf strictly read-only so any accidental write traps immediately */
+                if (mprotect(in_page, page_sz, PROT_READ) != 0) _exit(123);
+            }
             memcpy(out_ptr, init_outs[i], BUF_BYTES);
 
-            uint64_t rv = fn((const uint8_t *)in_ptr, out_ptr, x2s[i], x3s[i]);
+            uint64_t raw_rv = fn((const uint8_t *)in_ptr, out_ptr, x2s[i], x3s[i]);
+            uint64_t rv = canonicalize_mem64_ret(raw_rv, in_ptr, out_ptr);
             child.out_ret[i] = rv;
             memcpy(child.out_buf[i], out_ptr, BUF_BYTES);
-            if (!has_expected || (rv == exp_rets[i] && memcmp(out_ptr, exp_outs[i], BUF_BYTES) == 0)) {
+            memcpy(child.out_in_buf[i], in_ptr, BUF_BYTES);
+            int in_match = (!in_rw || exp_ins == NULL || memcmp(in_ptr, exp_ins[i], BUF_BYTES) == 0);
+            if (!has_expected || (rv == exp_rets[i] && memcmp(out_ptr, exp_outs[i], BUF_BYTES) == 0 && in_match)) {
                 child.passed++;
             }
         }
         if (bench_iters > 0 && num_vectors > 0) {
             if (mprotect(in_page, page_sz, PROT_READ | PROT_WRITE) != 0) _exit(122);
             memcpy(in_ptr, in_bufs[0], BUF_BYTES);
-            if (mprotect(in_page, page_sz, PROT_READ) != 0) _exit(123);
+            if (!in_rw) {
+                if (mprotect(in_page, page_sz, PROT_READ) != 0) _exit(123);
+            }
             memcpy(out_ptr, init_outs[0], BUF_BYTES);
             volatile uint64_t sink = 0;
             for (int w = 0; w < 64; w++) {
@@ -440,6 +458,7 @@ static int run_isolated_dudect_mem64(
     int batch_iters,
     uint64_t x2,
     uint64_t x3,
+    int in_rw,
     DudectMemResult *res
 ) {
     memset(res, 0, sizeof(*res));
@@ -485,8 +504,10 @@ static int run_isolated_dudect_mem64(
             in_b[i] = (uint8_t)((rng * 0x2545F4914F6CDD1DULL) >> 56);
         }
         in_b[0] = (uint8_t)(in_b[32] ^ 0xFF);
-        mprotect(in_page_a, page_sz, PROT_READ);
-        mprotect(in_page_b, page_sz, PROT_READ);
+        if (!in_rw) {
+            mprotect(in_page_a, page_sz, PROT_READ);
+            mprotect(in_page_b, page_sz, PROT_READ);
+        }
 
         fn_mem64_t fn = (fn_mem64_t)mem;
         double *ta = (double *)calloc((size_t)rounds, sizeof(double));
@@ -715,8 +736,9 @@ int main(void) {
             continue;
         }
 
-        if (strncmp(p, "EVAL_MEM64 ", 11) == 0) {
-            char *tok = strtok(p + 11, " \t\r\n");
+        if (strncmp(p, "EVAL_MEM64 ", 11) == 0 || strncmp(p, "EVAL_MEM64_RW ", 14) == 0) {
+            int in_rw = (strncmp(p, "EVAL_MEM64_RW ", 14) == 0);
+            char *tok = strtok(p + (in_rw ? 14 : 11), " \t\r\n");
             if (!tok) continue;
             uint8_t code[MAX_CODE_BYTES];
             int clen = parse_hex(tok, code, sizeof(code));
@@ -738,6 +760,7 @@ int main(void) {
             uint8_t init_outs[MAX_VECTORS][BUF_BYTES];
             uint64_t x2s[MAX_VECTORS], x3s[MAX_VECTORS], exp_rets[MAX_VECTORS];
             uint8_t exp_outs[MAX_VECTORS][BUF_BYTES];
+            uint8_t exp_ins[MAX_VECTORS][BUF_BYTES];
             int bad = 0;
             for (int i = 0; i < nv; i++) {
                 char *ti = strtok(NULL, " \t\r\n");
@@ -755,6 +778,10 @@ int main(void) {
                     if (!ter || !teo) { bad = 1; break; }
                     exp_rets[i] = strtoull(ter, NULL, 16);
                     if (parse_hex(teo, exp_outs[i], BUF_BYTES) != BUF_BYTES) { bad = 1; break; }
+                    if (in_rw) {
+                        char *tei = strtok(NULL, " \t\r\n");
+                        if (!tei || parse_hex(tei, exp_ins[i], BUF_BYTES) != BUF_BYTES) { bad = 1; break; }
+                    }
                 }
             }
             if (bad) {
@@ -763,7 +790,11 @@ int main(void) {
                 continue;
             }
             Mem64Result r;
-            run_isolated_mem64(code, (size_t)clen, in_bufs, init_outs, x2s, x3s, exp_rets, exp_outs, has_expected, nv, bench_iters, &r);
+            run_isolated_mem64(
+                code, (size_t)clen, in_bufs, init_outs, x2s, x3s,
+                exp_rets, exp_outs, in_rw ? exp_ins : NULL,
+                has_expected, in_rw, nv, bench_iters, &r
+            );
             printf("{\"ok\":%s,\"crashed\":%s,\"sig\":%d,\"passed\":%d,\"total\":%d,\"ns_per_call\":%.4f",
                    r.ok ? "true" : "false", r.crashed ? "true" : "false", r.sig, r.passed, r.total, r.ns_per_call);
             if (return_outputs && r.ok) {
@@ -772,6 +803,10 @@ int main(void) {
                     if (i) putchar(',');
                     printf("{\"ret\":\"%" PRIx64 "\",\"out_hex\":", r.out_ret[i]);
                     print_hex_bytes(r.out_buf[i], BUF_BYTES);
+                    if (in_rw) {
+                        printf(",\"in_hex\":");
+                        print_hex_bytes(r.out_in_buf[i], BUF_BYTES);
+                    }
                     putchar('}');
                 }
                 putchar(']');
@@ -781,8 +816,9 @@ int main(void) {
             continue;
         }
 
-        if (strncmp(p, "DUDECT_MEM64 ", 13) == 0) {
-            char *tok = strtok(p + 13, " \t\r\n");
+        if (strncmp(p, "DUDECT_MEM64 ", 13) == 0 || strncmp(p, "DUDECT_MEM64_RW ", 16) == 0) {
+            int in_rw = (strncmp(p, "DUDECT_MEM64_RW ", 16) == 0);
+            char *tok = strtok(p + (in_rw ? 16 : 13), " \t\r\n");
             char *tr = strtok(NULL, " \t\r\n");
             char *tb = strtok(NULL, " \t\r\n");
             char *t2 = strtok(NULL, " \t\r\n");
@@ -797,7 +833,7 @@ int main(void) {
             DudectMemResult r;
             run_isolated_dudect_mem64(
                 code, (size_t)clen, atoi(tr), atoi(tb),
-                strtoull(t2, NULL, 16), strtoull(t3, NULL, 16), &r
+                strtoull(t2, NULL, 16), strtoull(t3, NULL, 16), in_rw, &r
             );
             printf("{\"ok\":%s,\"crashed\":%s,\"sig\":%d,\"rounds\":%d,\"mean_a_ns\":%.4f,\"mean_b_ns\":%.4f,\"welch_t\":%.4f}\n",
                    r.ok ? "true" : "false", r.crashed ? "true" : "false", r.sig, r.rounds, r.mean_a_ns, r.mean_b_ns, r.welch_t);

@@ -103,10 +103,10 @@ Differential consistency fuzzing comparing our Python Z3 lifters (`verifier/arm6
 - **128-Bit NEON (`verifier/neon_lifter.py`):** `121` instruction templates × `32` vector states = **`3,872` checks — `0` crashes, `0` mismatches**.
 - **Bounded Memory (`verifier/mem_lifter.py`):** `13` kernel templates × `16` buffer states = **`208` checks — `0` crashes, `0` mismatches** (`ldursh` fails closed cleanly).
 - **Studio Browser Prover (`studio/src/engine/z3Prover.ts`):** `24/24` Node + Z3-Wasm regression checks passing (`eval/check_studio_soundness.mjs`), locking in all 9 fixed unallocated-encoding / bitmask / carry-flag decoder bugs.
-- **Independent Dual-Solver `--strict-cert` Audit (`Z3 + Bitwuzla 0.11.0`, `runs/dual_solver_cert_audit.json`):** **`123/123` (`100.0%`)** independently confirmed `UNSAT` by non-Z3 solver `bitwuzla 0.11.0`:
-  - `99/99` macOS & Apple Clang superopt wins (`78/78` scalar `QF_BV` + `21/21` NEON `QF_BV`/`QF_BVFP`, `3.62s` total)
-  - `12/12` Wave-2 upstream cryptography wins (`libsodium`, `secp256k1`, `Mbed-TLS`, `1.23s` total)
-  - `12/12` clean-room Mach-O `.o` symbols under `./anc verify-obj-equiv --strict-cert` (`7/7` E2E crypto demo with `--require-ct`, `3/3` unmodified `Monocypher`, `2/2` unmodified `TweetNaCl`)
+- **Independent Dual-Solver `--strict-cert` Audit (`Z3 + Bitwuzla 0.11.0`, `runs/dual_solver_cert_audit.json`):** **`125/125` (`100.0%`)** independently confirmed `UNSAT` by non-Z3 solver `bitwuzla 0.11.0` (plus **`9/9` (`100%`)** browser Studio `.smt2` exports):
+  - `99/99` macOS & Apple Clang superopt wins (`78/78` scalar `QF_BV` + `21/21` NEON `QF_BV`/`QF_BVFP`, `4.04s` total)
+  - `12/12` Wave-2 upstream cryptography wins (`libsodium`, `secp256k1`, `Mbed-TLS`, `1.33s` total)
+  - `14/14` clean-room Mach-O `.o` symbols under `./anc verify-obj-equiv --require-ct --strict-cert` (`7/7` E2E crypto demo, **`5/5`** unmodified `Monocypher`, `2/2` unmodified `TweetNaCl`)
   - *Bugs caught & eliminated by real Bitwuzla replay:* unary `(or x)` (forbidden by SMT-LIB2 v2.6) and Z3-proprietary `fp.to_ieee_bv` / `QF_FPBV` (replaced with pure standard `QF_BVFP` `((_ to_fp eb sb) r) = fp` witness axioms + dead-lane cone-of-influence pruning).
 - **Clean-Room Standalone Re-Checker (`./anc verify-obj-equiv`, `verifier/recheck_obj.py`):** Hard TCB split (zero `anc_opt`/`cryptogate`/`mlx_compiler`/`mlx` imports), checks byte-for-byte invariance outside modified slots, exports pure standard SMT-LIB2 v2.6 (`QF_BV`/`QF_ABV`/`QF_BVFP`), replays via external `bitwuzla` / `cvc5` / `z3 -smt2`, and embeds `assumptions_and_departures` (`SPEC_LIMITS.md`, `verifier/trust_boundary.py`).
 
@@ -126,11 +126,11 @@ To eliminate Apple M1 32B/64B fetch-block alignment artifacts (Mytkowicz et al.,
 | **`secp256k1_{scalar_eq,is_zero}`** | — | `1.001×` aliased / `0.999–1.042×` disjoint | **Latency tie (size win only)** |
 
 ### 3. Unmodified Third-Party Crypto Libraries Built via `CC=./anc-cc -O2` (`eval/audit_third_party_cc.py`, `runs/third_party_cc_audit.json`)
-Built directly from unmodified upstream C sources in `third_party_crypto/`, verified in an isolated clean-room subprocess via `./anc verify-obj-equiv`, and linked against native ARM64 cryptographic test suites (AEAD, BLAKE2b, FIPS-197 AES, NaCl secretbox) confirming 100% bit-identical digests vs vanilla Apple Clang `-O2`:
+Built directly from unmodified upstream C sources in `third_party_crypto/`, verified in an isolated clean-room subprocess via `./anc verify-obj-equiv --require-ct --strict-cert` (`Z3 + Bitwuzla 0.11.0`), and linked against native ARM64 cryptographic test suites (AEAD, X25519 key exchange, EdDSA sign/verify, BLAKE2b, FIPS-197 AES, NaCl secretbox) confirming 100% bit-identical digests vs vanilla Apple Clang `-O2`:
 
 | Unmodified Library | Total Symbols | Patched & Clean-Room Proved | Per-Symbol Blocker Census | Native Crypto Suite vs Clang `-O2` |
 |---|---:|---:|---|---|
-| **`Monocypher` (`monocypher.c`)** | `77` | **`3/3`** (`_crypto_verify{16,32,64}`) | `57` relocs/calls, `1` >2KB, `16` eligible leaves no win, `3` proved | **100% bit-identical** (`verify` + AEAD + BLAKE2b) |
+| **`Monocypher` (`monocypher.c`)** | `77` | **`5/5`** (`_crypto_verify{16,32,64}`, **`_fe_cswap`** `384B → 92B`, **`_crypto_eddsa_trim_scalar`** `280B → 32B`; `-572B` total) | `57` relocs/calls, `1` >2KB, `14` eligible leaves no win, `5` proved | **100% bit-identical** (`verify` + AEAD + X25519 + EdDSA + BLAKE2b) |
 | **`TweetNaCl` (`tweetnacl.c`)** | `33` | **`2/2`** (`_crypto_verify_{16,32}_tweet`, `-54.5%`) | `30` relocs/calls, `1` eligible leaf no win, `2` proved | **100% bit-identical** (`verify` + secretbox) |
 | **`tiny-AES-c` (`aes.c`)** | `12` | `0/0` (byte-for-byte invariant) | `10` relocs/calls, `2` eligible leaves no win | **100% bit-identical** (FIPS-197 ECB + CBC) |
 

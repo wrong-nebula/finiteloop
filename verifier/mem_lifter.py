@@ -1312,6 +1312,17 @@ def _eval_mem64_paths(
                 st.pc += 1
                 continue
 
+            if raw_mnem == "bfxil":
+                rd, bits = _parse_gpreg(ops[0])
+                rn, _ = _parse_gpreg(ops[1])
+                lsb, width = _parse_imm(ops[2]), _parse_imm(ops[3])
+                mask = (1 << width) - 1
+                seg = z3.Extract(lsb + width - 1, lsb, get_x(st, rn, bits))
+                src = z3.ZeroExt(bits - width, seg) if width < bits else seg
+                set_x(st, rd, (get_x(st, rd, bits) & _bv(~mask, bits)) | src, bits)
+                st.pc += 1
+                continue
+
             if raw_mnem in ("uxtb", "uxth", "sxtb", "sxth", "sxtw"):
                 rd, bits = _parse_gpreg(ops[0])
                 rn, _ = _parse_gpreg(ops[1])

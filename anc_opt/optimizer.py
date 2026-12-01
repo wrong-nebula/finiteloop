@@ -34,7 +34,9 @@ from anc_opt.macho_rewriter import MachOSymbol, parse_macho_obj, patch_macho_obj
 from cryptogate.engine import audit_kernel, extract_obj_symbols
 from cryptogate.repair import (
     _get_mem64_bank,
+    _get_mem64_rw_bank,
     _get_scalar_bank,
+    _get_scalar_superopt_bank,
     prove_scalar_branched_equiv_z3,
 )
 from verifier.arm64_lifter import prove_arm64_equiv_z3
@@ -198,23 +200,32 @@ def _optimize_mem64_symbol(
     dudect_rounds: int,
     timeout_ms: int,
     ext_pool: ExtendedVerifierPool,
-    vecs: list[tuple[bytes, int, int]],
+    vecs: list[dict[str, Any]],
 ) -> dict[str, Any]:
     # 1. Fast M1 MAP_JIT baseline check (~0.4ms) BEFORE expensive Z3 symbolic execution!
-    #    Eliminates multi-second Z3 timeouts on non-mem64 symbols (e.g. blake2b/chacha/fe_mul in Monocypher).
-    base_res = ext_pool.verify_mem64(sym.raw.hex(), vecs, bench_iters=1500, return_outputs=True)
+    #    Try strict RO `in_buf` (`in_rw=False`) first; if the baseline itself traps with
+    #    SIGSEGV/SIGBUS on the RO `in_buf` page (e.g. `fe_cswap`, `crypto_eddsa_trim_scalar`,
+    #    `secp256k1_scalar_cmov`, `fe_add`), re-probe with `in_rw=True`.
+    in_rw = False
+    base_res = ext_pool.verify_mem64(sym.raw.hex(), vecs, bench_iters=1500, return_outputs=True, in_rw=False)
     if not base_res.ok or base_res.crashed or not base_res.outputs:
-        return {
-            "symbol": sym.name,
-            "abi": "mem64",
-            "status": "skipped_baseline_jit_unsafe",
-            "patched": False,
-            "orig_bytes": len(sym.raw),
-            "orig_ct_static": None,
-        }
+        if base_res.crashed and base_res.sig in (10, 11):
+            base_rw = ext_pool.verify_mem64(sym.raw.hex(), vecs, bench_iters=1500, return_outputs=True, in_rw=True)
+            if base_rw.ok and not base_rw.crashed and base_rw.outputs:
+                in_rw = True
+                base_res = base_rw
+        if not base_res.ok or base_res.crashed or not base_res.outputs:
+            return {
+                "symbol": sym.name,
+                "abi": "mem64",
+                "status": "skipped_baseline_jit_unsafe",
+                "patched": False,
+                "orig_bytes": len(sym.raw),
+                "orig_ct_static": None,
+            }
 
     # 2. Fast M1 MAP_JIT bank pre-filter (~0.4ms/candidate) before invoking Z3!
-    bank = _get_mem64_bank()
+    bank = _get_mem64_rw_bank() if in_rw else _get_mem64_bank()
     jit_matches: list[tuple[str, bytes]] = []
     for cand_name, cand_raw in bank:
         if len(cand_raw) > sym.slot_bytes:
@@ -224,6 +235,7 @@ def _optimize_mem64_symbol(
             vecs,
             expected=base_res.outputs,
             bench_iters=1500,
+            in_rw=in_rw,
         )
         if c_res.ok and c_res.passed == c_res.total and not c_res.crashed:
             jit_matches.append((cand_name, cand_raw))
@@ -241,7 +253,7 @@ def _optimize_mem64_symbol(
 
     dis = [insn for _, insn in disassemble_with_addrs(sym.raw)]
     sec_x2 = _uses_x2_reg(dis)
-    before_l1 = analyze_mem64_z3(sym.raw, timeout_ms=timeout_ms, secret_x2=sec_x2)
+    before_l1 = analyze_mem64_z3(sym.raw, timeout_ms=timeout_ms, secret_x2=sec_x2, in_rw=in_rw)
     orig_ct = bool(before_l1.get("ct_static") and before_l1.get("bounds_proved"))
 
     best_patch: dict[str, Any] | None = None
@@ -263,6 +275,7 @@ def _optimize_mem64_symbol(
             dudect_rounds=dudect_rounds,
             timeout_ms=timeout_ms,
             secret_x2=sec_x2,
+            in_rw=in_rw,
         )
         if not cert["certified"]:
             continue
@@ -273,6 +286,7 @@ def _optimize_mem64_symbol(
         best_patch = {
             "symbol": sym.name,
             "abi": "mem64",
+            "in_rw": in_rw,
             "status": "patched",
             "patched": True,
             "reason": reason,
@@ -454,6 +468,25 @@ def _optimize_scalar_symbol(
 ) -> dict[str, Any]:
     ok_ct, _ = is_constant_time_arm64(sym.raw)
     cands = _try_scalar_peepholes(sym.raw)
+
+    # Fast M1 MAP_JIT pre-filter for FEAT_DIT constant-time scalar mask/select idioms
+    # (e.g. Mbed-TLS / BoringSSL `ct_uint_lt`, `ct_uint_eq`, `ct_uint_if`, `ct_bool`).
+    if len(sym.raw) > 12:
+        from cryptogate.engine import _default_scalar_vectors
+
+        s_vecs = _default_scalar_vectors()
+        sp = ARM64VerifierPool(num_workers=1)
+        try:
+            b_res = sp.verify_one(sym.raw.hex(), s_vecs, bench_iters=0, return_outputs=True)
+            if b_res.ok and not b_res.crashed and b_res.outputs is not None:
+                for cand_name, cand_raw in _get_scalar_superopt_bank():
+                    if len(cand_raw) >= len(sym.raw) or len(cand_raw) > sym.slot_bytes:
+                        continue
+                    c_res = sp.verify_one(cand_raw.hex(), s_vecs, expected=b_res.outputs, bench_iters=0)
+                    if c_res.ok and not c_res.crashed and c_res.passed == c_res.total:
+                        cands.append((cand_name, cand_raw))
+        finally:
+            sp.close()
 
     if neural and len(sym.raw) >= 12:
         cands.extend(_try_neural_scalar_superopt(sym.raw, n_samples=neural_n))

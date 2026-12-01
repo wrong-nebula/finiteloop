@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import presetsRaw from './data/presets.json';
+import { TRUST_BOUNDARY } from './data/trustBoundary';
 import { disassembleArm64, parseWordsHex } from './engine/arm64Decoder';
 import { auditArm64Static, type AuditedLine, type StaticAuditSummary } from './engine/ctAudit';
 import { parseMachOObject, type MachOSymbol, type ParsedMachO } from './engine/macho';
@@ -135,6 +136,7 @@ export default function App() {
   const [selectedPresetId, setSelectedPresetId] = useState<string>(PRESETS[1].id);
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
   const [showPatchDrawer, setShowPatchDrawer] = useState<boolean>(false);
+  const [showTrustDrawer, setShowTrustDrawer] = useState<boolean>(false);
   const [patchText, setPatchText] = useState<string>('');
   const [patchError, setPatchError] = useState<string | null>(null);
 
@@ -677,6 +679,21 @@ export default function App() {
                   inject 1-bit bug
                 </button>
               )}
+              {proof?.smt2Certificate && (
+                <button
+                  className="btn"
+                  title="Download portable SMT-LIB2 v2.6 proof certificate for independent replay in bitwuzla, cvc5, or native z3"
+                  onClick={() =>
+                    triggerDownload(
+                      proof.smt2Certificate!,
+                      `finiteloop-${selectedPresetId}-${proof.z3Result}.smt2`,
+                      'text/plain',
+                    )
+                  }
+                >
+                  export .smt2
+                </button>
+              )}
               {bridge && abi !== 'audit_only' && (
                 <button
                   className="btn"
@@ -794,7 +811,7 @@ export default function App() {
             </div>
           </section>
 
-          {/* Progressive disclosure toggle for raw hex, surgical PATCH diff, & ABI options */}
+          {/* Progressive disclosure toggle for raw hex, surgical PATCH diff, & trust boundary */}
           <div className="advanced-bar">
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
               <button className="btn btn-ghost" onClick={() => setShowAdvanced((v) => !v)}>
@@ -803,15 +820,121 @@ export default function App() {
               <button className="btn btn-ghost" onClick={handleTogglePatchDrawer}>
                 {showPatchDrawer ? '[-] hide surgical patch' : '[+] surgical patch diff'}
               </button>
+              <button className="btn btn-ghost" onClick={() => setShowTrustDrawer((v) => !v)}>
+                {showTrustDrawer ? '[-] hide trust boundary' : '[+] trust boundary'}
+              </button>
             </div>
             <span>
               {proof && proof.abi !== 'audit_only'
                 ? `paths ${proof.baselinePaths}/${proof.candidatePaths} · ${
                     proof.baselineSpBalanced && proof.candidateSpBalanced ? 'sp balanced' : 'sp unbalanced'
-                  }`
+                  }${proof.smt2Logic ? ` · ${proof.smt2Logic}` : ''}`
                 : 'static isa audit'}
             </span>
           </div>
+
+          {showTrustDrawer && (
+            <div className="trust-drawer" role="region" aria-label="Trust boundary and explicit departures">
+              <div className="patch-drawer-head">
+                <div>
+                  <span style={{ color: 'var(--ink-strong)', fontWeight: 500 }}>
+                    trust boundary &amp; explicit departures
+                  </span>{' '}
+                  <span style={{ color: 'var(--ink-muted)' }}>
+                    ({TRUST_BOUNDARY.schema} · {TRUST_BOUNDARY.referenceDoc})
+                  </span>
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  {proof?.smt2Certificate && (
+                    <button
+                      className="btn btn-primary"
+                      onClick={() =>
+                        triggerDownload(
+                          proof.smt2Certificate!,
+                          `finiteloop-${selectedPresetId}-${proof.z3Result}.smt2`,
+                          'text/plain',
+                        )
+                      }
+                    >
+                      download .smt2 cert
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-ghost"
+                    onClick={() =>
+                      triggerDownload(
+                        JSON.stringify(
+                          {
+                            ...TRUST_BOUNDARY,
+                            active_proof: proof
+                              ? {
+                                  preset: selectedPresetId,
+                                  abi: proof.abi,
+                                  in_rw: inRw,
+                                  secret_x2: secretX2,
+                                  domain: proof.domain,
+                                  z3_result: proof.z3Result,
+                                  smt2_logic: proof.smt2Logic ?? null,
+                                }
+                              : null,
+                          },
+                          null,
+                          2,
+                        ),
+                        `finiteloop-trust-boundary.json`,
+                        'application/json',
+                      )
+                    }
+                  >
+                    trust-boundary.json
+                  </button>
+                </div>
+              </div>
+
+              <div className="trust-summary-strip">
+                <span>
+                  <strong>dual-solver:</strong> {TRUST_BOUNDARY.dualSolverAudit}
+                </span>
+                <span>
+                  <strong>silicon fuzz:</strong> {TRUST_BOUNDARY.hardwareFuzzing}
+                </span>
+                {proof?.smt2Certificate && (
+                  <span>
+                    <strong>replay:</strong>{' '}
+                    <code>
+                      bitwuzla finiteloop-{selectedPresetId}-{proof.z3Result}.smt2
+                    </code>
+                  </span>
+                )}
+              </div>
+
+              <div className="trust-grid">
+                <div>
+                  <div className="trust-col-head">[proved inside tcb]</div>
+                  {TRUST_BOUNDARY.formallyProved.map((item) => {
+                    const isActive = item.id === abi || item.id === 'ct_static';
+                    return (
+                      <div key={item.id} className={`trust-item ${isActive ? 'active' : ''}`}>
+                        <div className="trust-item-title">
+                          {item.label} {isActive ? '· active' : ''}
+                        </div>
+                        <div className="trust-item-desc">{item.detail}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div>
+                  <div className="trust-col-head">[explicit departures · out of scope]</div>
+                  {TRUST_BOUNDARY.explicitDepartures.map((dep) => (
+                    <div key={dep.title} className="trust-item">
+                      <div className="trust-item-title">{dep.title}</div>
+                      <div className="trust-item-desc">{dep.detail}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
 
           {showPatchDrawer && (
             <div className="patch-drawer">
@@ -1179,8 +1302,8 @@ export default function App() {
       )}
 
       <footer className="footer">
-        <span>finiteloop // apple silicon arm64 studio</span>
-        <span>100% local · z3-wasm smt · UPSTREAM_CRYPTO_AUDIT.md</span>
+        <span>finiteloop · arm64 formal verifier</span>
+        <span>100% local · z3-wasm · bitwuzla-replayable .smt2 · SPEC_LIMITS.md</span>
       </footer>
     </div>
   );

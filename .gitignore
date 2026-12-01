@@ -43,9 +43,12 @@ studio/public/models/**/*.onnx_data
 *.tgz
 *.zip
 mlx_adapters/
-data/
+/data/
 runs/
 !runs/upstream_crypto_audit_v2.json
+!runs/third_party_cc_audit.json
+!runs/dual_solver_cert_audit.json
 !runs/round6_t4/m1_z3_verified_round6_report.json
 !runs/round7_colab/m1_z3_verified_round7_report.json
 !runs/round8_exp70/exp70_report.json
+!runs/round8_5_exp71/exp71_report.json

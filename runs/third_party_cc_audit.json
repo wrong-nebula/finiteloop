@@ -1,0 +1,205 @@
+{
+  "schema": "anc-third-party-cc-audit-v1",
+  "libraries": [
+    {
+      "library": "monocypher",
+      "source": "third_party_crypto/monocypher/monocypher.c",
+      "anc_cc_rc": 0,
+      "cleanroom_recheck_rc": 0,
+      "cleanroom_verified": true,
+      "cleanroom_modified_symbols": 5,
+      "cleanroom_verified_symbols": 5,
+      "patched_details": [
+        {
+          "symbol": "_crypto_verify16",
+          "abi": "mem64",
+          "status": "patched",
+          "orig_bytes": 40,
+          "opt_bytes": 32,
+          "technique": "ct_verify16_umaxv4s_neon"
+        },
+        {
+          "symbol": "_crypto_verify32",
+          "abi": "mem64",
+          "status": "patched",
+          "orig_bytes": 52,
+          "opt_bytes": 40,
+          "technique": "ct_verify32_umaxv4s_neon"
+        },
+        {
+          "symbol": "_crypto_verify64",
+          "abi": "mem64",
+          "status": "patched",
+          "orig_bytes": 76,
+          "opt_bytes": 64,
+          "technique": "ct_verify64_umaxv4s_neon"
+        },
+        {
+          "symbol": "_crypto_eddsa_trim_scalar",
+          "abi": "mem64",
+          "status": "patched",
+          "orig_bytes": 280,
+          "opt_bytes": 32,
+          "technique": "eddsa_trim_scalar_u64"
+        },
+        {
+          "symbol": "_fe_cswap",
+          "abi": "mem64",
+          "status": "patched",
+          "orig_bytes": 384,
+          "opt_bytes": 92,
+          "technique": "monocypher_fe_cswap_neon"
+        }
+      ],
+      "native_test_outputs_match": true,
+      "native_digest": "a928c02356a8d7e865a1e3fdc388e737311724982c0a5f97f23a63ef53c6f880",
+      "census": {
+        "total_symbols": 77,
+        "patched_symbols": 5,
+        "abi_counts": {
+          "mem64": 19
+        },
+        "blocker_census": {
+          "has_relocs_calls_or_globals": 57,
+          "eligible_mem64_no_win_found": 14,
+          "optimized_and_proved": 5,
+          "too_large_gt_2048B": 1
+        }
+      },
+      "elapsed_s": 18.41
+    },
+    {
+      "library": "tiny-AES-c",
+      "source": "third_party_crypto/tiny-AES-c/aes.c",
+      "anc_cc_rc": 0,
+      "cleanroom_recheck_rc": 0,
+      "cleanroom_verified": true,
+      "cleanroom_modified_symbols": 0,
+      "cleanroom_verified_symbols": 0,
+      "patched_details": [],
+      "native_test_outputs_match": true,
+      "native_digest": "0fa02a8340a0687ca4413328a063ed248ae61fb0dfdb689e3ef022124fd852c8",
+      "census": {
+        "total_symbols": 12,
+        "patched_symbols": 0,
+        "abi_counts": {
+          "mem64": 2
+        },
+        "blocker_census": {
+          "has_relocs_calls_or_globals": 10,
+          "eligible_mem64_no_win_found": 2
+        }
+      },
+      "elapsed_s": 1.82
+    },
+    {
+      "library": "tweetnacl",
+      "source": "third_party_crypto/tweetnacl/tweetnacl.c",
+      "anc_cc_rc": 0,
+      "cleanroom_recheck_rc": 0,
+      "cleanroom_verified": true,
+      "cleanroom_modified_symbols": 2,
+      "cleanroom_verified_symbols": 2,
+      "patched_details": [
+        {
+          "symbol": "_crypto_verify_16_tweet",
+          "abi": "mem64",
+          "status": "patched",
+          "orig_bytes": 60,
+          "opt_bytes": 32,
+          "technique": "ct_verify16_umaxv4s_neon"
+        },
+        {
+          "symbol": "_crypto_verify_32_tweet",
+          "abi": "mem64",
+          "status": "patched",
+          "orig_bytes": 88,
+          "opt_bytes": 40,
+          "technique": "ct_verify32_umaxv4s_neon"
+        }
+      ],
+      "native_test_outputs_match": true,
+      "native_digest": "0820500db06180d12add2d726e3d60541df63f55d0d654172af09c41be0caf6d",
+      "census": {
+        "total_symbols": 33,
+        "patched_symbols": 2,
+        "abi_counts": {
+          "mem64": 3
+        },
+        "blocker_census": {
+          "has_relocs_calls_or_globals": 30,
+          "optimized_and_proved": 2,
+          "eligible_mem64_no_win_found": 1
+        }
+      },
+      "elapsed_s": 5.47
+    }
+  ],
+  "secp256k1_buffer_analysis": [
+    {
+      "symbol": "secp256k1_scalar_cmov",
+      "aliased_single_buf": {
+        "base_ns": 6.869,
+        "cand_ns": 4.368,
+        "speedup": 1.573
+      },
+      "disjoint_16buf_ring": {
+        "base_ns": 1.765,
+        "cand_ns": 1.071,
+        "speedup": 1.648
+      }
+    },
+    {
+      "symbol": "secp256k1_fe_cmov",
+      "aliased_single_buf": {
+        "base_ns": 4.049,
+        "cand_ns": 4.591,
+        "speedup": 0.882
+      },
+      "disjoint_16buf_ring": {
+        "base_ns": 1.948,
+        "cand_ns": 1.254,
+        "speedup": 1.553
+      }
+    },
+    {
+      "symbol": "secp256k1_fe_add",
+      "aliased_single_buf": {
+        "base_ns": 2.717,
+        "cand_ns": 3.64,
+        "speedup": 0.746
+      },
+      "disjoint_16buf_ring": {
+        "base_ns": 1.294,
+        "cand_ns": 0.972,
+        "speedup": 1.331
+      }
+    },
+    {
+      "symbol": "secp256k1_scalar_eq",
+      "aliased_single_buf": {
+        "base_ns": 0.971,
+        "cand_ns": 0.97,
+        "speedup": 1.001
+      },
+      "disjoint_16buf_ring": {
+        "base_ns": 1.01,
+        "cand_ns": 0.97,
+        "speedup": 1.042
+      }
+    },
+    {
+      "symbol": "secp256k1_scalar_is_zero",
+      "aliased_single_buf": {
+        "base_ns": 1.006,
+        "cand_ns": 1.006,
+        "speedup": 1.0
+      },
+      "disjoint_16buf_ring": {
+        "base_ns": 1.009,
+        "cand_ns": 1.006,
+        "speedup": 1.003
+      }
+    }
+  ]
+}
