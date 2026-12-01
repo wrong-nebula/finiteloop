@@ -46,6 +46,7 @@ const PRESETS = presetsRaw as Preset[];
 
 const SAMPLE_OBJECTS = [
   { id: 'monocypher', label: 'monocypher_O2.o', url: './samples/monocypher_O2.o' },
+  { id: 'monocypher_elf', label: 'monocypher_linux_arm64_O2.o', url: './samples/monocypher_linux_arm64_O2.o' },
   { id: 'secp256k1', label: 'secp256k1_O2.o', url: './samples/secp256k1_O2.o' },
   { id: 'tweetnacl', label: 'tweetnacl_O2.o', url: './samples/tweetnacl_O2.o' },
   { id: 'tinyaes', label: 'tinyaes_O2.o', url: './samples/tinyaes_O2.o' },
@@ -153,6 +154,7 @@ export default function App() {
   const [abi, setAbi] = useState<ProofAbi>(activePreset.abi);
   const [inRw, setInRw] = useState<boolean>(activePreset.inRw);
   const [secretX2, setSecretX2] = useState<boolean>(activePreset.secretX2);
+  const [x2IsBuf, setX2IsBuf] = useState<boolean>(false);
   const [isMutated, setIsMutated] = useState(false);
 
   const [z3Status, setZ3Status] = useState<'loading' | 'ready' | 'solving' | 'error'>('loading');
@@ -180,7 +182,7 @@ export default function App() {
   const candidateParsed = useMemo(() => safeParseAndAudit(candidateHex), [candidateHex]);
 
   const runProof = useCallback(
-    async (opts: { bHex: string; cHex: string; abi: ProofAbi; inRw: boolean; secretX2: boolean }) => {
+    async (opts: { bHex: string; cHex: string; abi: ProofAbi; inRw: boolean; secretX2: boolean; x2IsBuf?: boolean }) => {
       const myId = ++runIdRef.current;
       const bp = safeParseAndAudit(opts.bHex);
       const cp = safeParseAndAudit(opts.cHex);
@@ -209,6 +211,7 @@ export default function App() {
         abi: opts.abi,
         inRw: opts.inRw,
         secretX2: opts.secretX2,
+        x2IsBuf: opts.x2IsBuf ?? false,
       });
       if (myId !== runIdRef.current) return;
       setProof(res);
@@ -605,7 +608,7 @@ export default function App() {
             role="tab"
             aria-selected={activeTab === 'macho'}
           >
-            [2] mach-o .o
+            [2] object .o
           </button>
         </nav>
 
@@ -666,7 +669,7 @@ export default function App() {
               <button
                 className="btn btn-primary"
                 disabled={z3Status === 'solving' || z3Status === 'loading'}
-                onClick={() => void runProof({ bHex: baselineHex, cHex: candidateHex, abi, inRw, secretX2 })}
+                onClick={() => void runProof({ bHex: baselineHex, cHex: candidateHex, abi, inRw, secretX2, x2IsBuf })}
               >
                 re-prove
               </button>
@@ -1000,6 +1003,10 @@ export default function App() {
                     <input type="checkbox" checked={secretX2} onChange={(e) => setSecretX2(e.target.checked)} />
                     secret_x2
                   </label>
+                  <label className="check-mono">
+                    <input type="checkbox" checked={x2IsBuf} onChange={(e) => setX2IsBuf(e.target.checked)} />
+                    x2_is_buf
+                  </label>
                 </>
               )}
               <button className="btn btn-ghost" onClick={handleReset}>
@@ -1047,10 +1054,10 @@ export default function App() {
           >
             <div>
               <div style={{ fontWeight: 500, color: 'var(--ink-strong)' }}>
-                Drop an ARM64 Mach-O .o file (parsed locally in browser)
+                Drop an ARM64 Mach-O or Linux ELF64 .o file (parsed locally in browser)
               </div>
               <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                Inspects __TEXT,__text symbols for secret branches, S-box loads, udiv, and stack spills.
+                Inspects executable symbols for secret branches, S-box loads, udiv, and stack spills — then auto-patches &amp; proves replacements via Z3-Wasm.
               </div>
             </div>
 
@@ -1219,7 +1226,9 @@ export default function App() {
               <div className="macho-grid">
                 <div className="sym-col">
                   <div className="pane-head">
-                    <span className="pane-label">{parsedObj.filename}</span>
+                    <span className="pane-label">
+                      {parsedObj.filename} [{parsedObj.format}]
+                    </span>
                     <span className="pane-stats">
                       {parsedObj.symbols.length} syms · {(parsedObj.textSize / 1024).toFixed(1)}KB
                     </span>
@@ -1269,6 +1278,24 @@ export default function App() {
                           </span>
                         </div>
                         <div className="action-row">
+                          {(() => {
+                            const pRec = patchResult?.patched.find((p) => p.symbol === selectedMachOSym.name);
+                            if (!pRec?.smt2Certificate) return null;
+                            return (
+                              <button
+                                className="btn btn-ghost"
+                                onClick={() =>
+                                  triggerDownload(
+                                    pRec.smt2Certificate!,
+                                    `${selectedMachOSym.name}.unsat.smt2`,
+                                    'text/plain',
+                                  )
+                                }
+                              >
+                                .smt2 cert
+                              </button>
+                            );
+                          })()}
                           <button className="btn" onClick={() => sendSymbolToProver(selectedMachOSym, 'baseline')}>
                             -&gt; baseline
                           </button>

@@ -94,6 +94,7 @@ export async function initZ3Wasm(): Promise<Z3Module> {
 
 const IN_BASE = 0x10000n;
 const OUT_BASE = 0x20000n;
+const AUX_BASE = 0x40000n;
 const SP_BASE = 0x80000n;
 const SP_SIZE = 256;
 const SP_TOP = SP_BASE + BigInt(SP_SIZE);
@@ -114,6 +115,7 @@ interface SymState {
   flags: Flags;
   inMem: BV[]; // 64 bytes
   outMem: BV[]; // 64 bytes
+  auxMem: BV[]; // 64 bytes (3rd RO buffer when x2IsBuf=true)
   stackMem: BV[]; // 256 bytes
   concreteStack: (number | null)[];
   inWritten: Set<number>;
@@ -161,6 +163,7 @@ function cloneState(s: SymState, nextPc: number, pathCond: Z3Bool): SymState {
     flags: { ...s.flags },
     inMem: s.inMem.slice(),
     outMem: s.outMem.slice(),
+    auxMem: s.auxMem.slice(),
     stackMem: s.stackMem.slice(),
     concreteStack: s.concreteStack.slice(),
     inWritten: new Set(s.inWritten),
@@ -175,14 +178,16 @@ class Arm64Z3Lifter {
   ctx: Z3Ctx;
   abi: ProofAbi;
   inRw: boolean;
+  x2IsBuf: boolean;
   zero64: BV;
   zero32: BV;
   zero128: BV;
 
-  constructor(ctx: Z3Ctx, abi: ProofAbi, inRw: boolean) {
+  constructor(ctx: Z3Ctx, abi: ProofAbi, inRw: boolean, x2IsBuf = false) {
     this.ctx = ctx;
     this.abi = abi;
     this.inRw = inRw;
+    this.x2IsBuf = x2IsBuf;
     this.zero64 = ctx.BitVec.val(0n, 64);
     this.zero32 = ctx.BitVec.val(0n, 32);
     this.zero128 = ctx.BitVec.val(0n, 128);
@@ -300,6 +305,8 @@ class Arm64Z3Lifter {
         bytes.push(s.inMem[Number(a - IN_BASE)]);
       } else if (a >= OUT_BASE && a < OUT_BASE + BigInt(BUF_SIZE)) {
         bytes.push(s.outMem[Number(a - OUT_BASE)]);
+      } else if (this.x2IsBuf && a >= AUX_BASE && a < AUX_BASE + BigInt(BUF_SIZE)) {
+        bytes.push(s.auxMem[Number(a - AUX_BASE)]);
       } else if (a >= SP_BASE && a < SP_TOP) {
         bytes.push(s.stackMem[Number(a - SP_BASE)]);
       } else {
@@ -1002,6 +1009,65 @@ class Arm64Z3Lifter {
       return;
     }
 
+    // 14c. Load/Store unscaled immediate (`ldur`, `stur`) & pre/post-indexed (`ldr/str` imm9)
+    if (((u & 0x3b200000) >>> 0) === 0x38000000) {
+      const mode = (u >>> 10) & 3;
+      if (mode === 0 || mode === 1 || mode === 3) {
+        const size = (u >>> 30) & 3;
+        const isSimd = ((u >>> 26) & 1) === 1;
+        const opc = (u >>> 22) & 3;
+        const imm9 = signExtNum((u >>> 12) & 0x1ff, 9);
+        const rn = (u >>> 5) & 0x1f;
+        const rt = u & 0x1f;
+        const base = this.readConcreteGp(s, rn, true);
+        if (base === null) throw new Error(`Symbolic base pointer in ldur/stur at 0x${s.pc.toString(16)}`);
+        const addr = mode === 1 ? base : base + BigInt(imm9);
+        if (isSimd) {
+          const isLoad = (opc & 1) === 1;
+          const is128 = (opc & 2) !== 0 && size === 0;
+          const nBytes = is128 ? 16 : 1 << size;
+          if (isLoad) {
+            const v = this.loadBytes(s, addr, nBytes);
+            s.simd[rt] = nBytes === 16 ? v : v.zeroExt(128 - nBytes * 8);
+          } else {
+            const v = nBytes === 16 ? s.simd[rt] : s.simd[rt].extract(nBytes * 8 - 1, 0);
+            this.storeBytes(s, addr, v, nBytes);
+          }
+        } else {
+          const nBytes = 1 << size;
+          const isLoad = opc !== 0;
+          if (isLoad) {
+            const raw = this.loadBytes(s, addr, nBytes);
+            const is64 = size === 3 || opc === 2;
+            const targetBits = is64 ? 64 : 32;
+            const signed = opc >= 2;
+            const ext = nBytes * 8 < targetBits
+              ? (signed ? raw.signExt(targetBits - nBytes * 8) : raw.zeroExt(targetBits - nBytes * 8))
+              : raw;
+            let cLoad = this.loadConcreteStack(s, addr, nBytes);
+            if (cLoad !== null && signed && nBytes * 8 < targetBits) {
+              const signBit = 1n << BigInt(nBytes * 8 - 1);
+              if ((cLoad & signBit) !== 0n) {
+                const mask = (1n << BigInt(targetBits)) - 1n;
+                cLoad = (cLoad | (~((1n << BigInt(nBytes * 8)) - 1n))) & mask;
+              }
+            }
+            this.writeGp(s, rt, ext, is64, false, cLoad);
+          } else {
+            const val = this.readGp(s, rt, size === 3);
+            const slice = nBytes * 8 < val.size() ? val.extract(nBytes * 8 - 1, 0) : val;
+            const cStore = this.readConcreteGp(s, rt, false);
+            this.storeBytes(s, addr, slice, nBytes, cStore);
+          }
+        }
+        if (mode === 1 || mode === 3) {
+          const newBase = base + BigInt(imm9);
+          this.writeGp(s, rn, this.bvVal(newBase, 64), true, true, newBase);
+        }
+        return;
+      }
+    }
+
     // 15. `fmov` GP <-> SIMD scalar
     if (((u & 0x7f3efc00) >>> 0) === 0x1e260000) {
       const sf = (u >>> 31) & 1;
@@ -1230,7 +1296,9 @@ function makeInitialState(
     simdIn: BV[];
     inMem: BV[];
     outMem: BV[];
+    auxMem: BV[];
   },
+  x2IsBuf = false,
 ): SymState {
   const zero64 = ctx.BitVec.val(0n, 64);
   const zero128 = ctx.BitVec.val(0n, 128);
@@ -1248,13 +1316,18 @@ function makeInitialState(
     gp[31] = ctx.BitVec.val(SP_TOP, 64);
     concreteGp[31] = SP_TOP;
   } else {
-    // mem64: x0 = IN_BASE, x1 = OUT_BASE, x2/x3 symbolic, sp = SP_TOP
+    // mem64: x0 = IN_BASE, x1 = OUT_BASE, x2 = AUX_BASE (if x2IsBuf) or symbolic, x3 symbolic, sp = SP_TOP
     gp[0] = ctx.BitVec.val(IN_BASE, 64);
     concreteGp[0] = IN_BASE;
     gp[1] = ctx.BitVec.val(OUT_BASE, 64);
     concreteGp[1] = OUT_BASE;
-    gp[2] = syms.gpIn[2];
-    concreteGp[2] = null;
+    if (x2IsBuf) {
+      gp[2] = ctx.BitVec.val(AUX_BASE, 64);
+      concreteGp[2] = AUX_BASE;
+    } else {
+      gp[2] = syms.gpIn[2];
+      concreteGp[2] = null;
+    }
     gp[3] = syms.gpIn[3];
     concreteGp[3] = null;
     gp[31] = ctx.BitVec.val(SP_TOP, 64);
@@ -1280,6 +1353,7 @@ function makeInitialState(
     },
     inMem: syms.inMem.slice(),
     outMem: syms.outMem.slice(),
+    auxMem: syms.auxMem.slice(),
     stackMem: Array.from({ length: SP_SIZE }, () => zeroByte),
     concreteStack: Array.from({ length: SP_SIZE }, () => 0),
     inWritten: new Set(),
@@ -1322,9 +1396,11 @@ export async function proveArm64Equivalence(params: {
   abi: ProofAbi;
   inRw: boolean;
   secretX2: boolean;
+  x2IsBuf?: boolean;
 }): Promise<ProofResult> {
   const t0 = performance.now();
   const { baselineWords, candidateWords, abi, inRw, secretX2 } = params;
+  const x2IsBuf = Boolean(params.x2IsBuf);
 
   if (abi === 'audit_only') {
     return {
@@ -1354,11 +1430,18 @@ export async function proveArm64Equivalence(params: {
     const simdIn = Array.from({ length: 4 }, (_, i) => ctx.BitVec.const(`v${i}`, 128));
     const inMem = Array.from({ length: BUF_SIZE }, (_, i) => ctx.BitVec.const(`in_${i}`, 8));
     const outMem = Array.from({ length: BUF_SIZE }, (_, i) => ctx.BitVec.const(`out_${i}`, 8));
+    const auxMem = Array.from({ length: BUF_SIZE }, (_, i) => ctx.BitVec.const(`aux_${i}`, 8));
 
-    const lifter = new Arm64Z3Lifter(ctx, abi, inRw);
+    const lifter = new Arm64Z3Lifter(ctx, abi, inRw, x2IsBuf);
 
-    const baseLift = await lifter.liftProgram(baselineWords, makeInitialState(ctx, abi, { gpIn, simdIn, inMem, outMem }));
-    const candLift = await lifter.liftProgram(candidateWords, makeInitialState(ctx, abi, { gpIn, simdIn, inMem, outMem }));
+    const baseLift = await lifter.liftProgram(
+      baselineWords,
+      makeInitialState(ctx, abi, { gpIn, simdIn, inMem, outMem, auxMem }, x2IsBuf),
+    );
+    const candLift = await lifter.liftProgram(
+      candidateWords,
+      makeInitialState(ctx, abi, { gpIn, simdIn, inMem, outMem, auxMem }, x2IsBuf),
+    );
 
     const baseSpOk = baseLift.paths.every((p) => p.spBalanced);
     const candSpOk = candLift.paths.every((p) => p.spBalanced);
@@ -1422,7 +1505,9 @@ export async function proveArm64Equivalence(params: {
         p.outWritten.forEach((i) => touchedOut.add(i));
         p.inWritten.forEach((i) => touchedIn.add(i));
       }
-      if (inRw) {
+      if (x2IsBuf) {
+        domain = `2^1536 (${touchedIn.size}B x0 + 64B x1 + 64B x2)`;
+      } else if (inRw) {
         domain = `2^640 (${touchedIn.size}B in_buf + ${touchedOut.size}B out_buf + x2)`;
       } else if (secretX2) {
         domain = `2^576 (64B in_buf + secret x2 → ${touchedOut.size}B out_buf)`;

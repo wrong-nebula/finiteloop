@@ -476,6 +476,47 @@ export function decodeArm64Word(word: number, offset: number): DecodedInsn {
     }
   }
 
+  // Load/Store unscaled immediate (`ldur`, `stur`) & pre/post-indexed (`ldr`, `str` imm9)
+  if ((u & 0x3b200000) === 0x38000000) {
+    const mode = (u >>> 10) & 3;
+    if (mode === 0 || mode === 1 || mode === 3) {
+      const size = (u >>> 30) & 3;
+      const isSimd = ((u >>> 26) & 1) === 1;
+      const opc = (u >>> 22) & 3;
+      const imm9 = signExt((u >>> 12) & 0x1ff, 9);
+      const rn = (u >>> 5) & 0x1f;
+      const rt = u & 0x1f;
+      const base = gpReg(rn, true, true);
+      const addrStr =
+        mode === 1
+          ? `[${base}], #${hexImm(imm9)}`
+          : mode === 3
+            ? `[${base}, #${hexImm(imm9)}]!`
+            : `[${base}${imm9 ? `, #${hexImm(imm9)}` : ''}]`;
+      if (isSimd) {
+        const isLoad = (opc & 1) === 1;
+        const is128 = (opc & 2) !== 0 && size === 0;
+        const pfx = is128 ? 'q' : ['b', 'h', 's', 'd'][size];
+        const mnem = mode === 0 ? (isLoad ? 'ldur' : 'stur') : (isLoad ? 'ldr' : 'str');
+        return mk(mnem, `${pfx}${rt}, ${addrStr}`);
+      } else {
+        const isLoad = opc !== 0;
+        const is64 = size === 3 || opc === 2;
+        const mnem =
+          mode === 0
+            ? (size === 0 ? (isLoad ? (opc >= 2 ? 'ldursb' : 'ldurb') : 'sturb') :
+               size === 1 ? (isLoad ? (opc >= 2 ? 'ldursh' : 'ldurh') : 'sturh') :
+               size === 2 ? (isLoad ? (opc >= 2 ? 'ldursw' : 'ldur') : 'stur') :
+               (isLoad ? 'ldur' : 'stur'))
+            : (size === 0 ? (isLoad ? (opc >= 2 ? 'ldrsb' : 'ldrb') : 'strb') :
+               size === 1 ? (isLoad ? (opc >= 2 ? 'ldrsh' : 'ldrh') : 'strh') :
+               size === 2 ? (isLoad ? (opc >= 2 ? 'ldrsw' : 'ldr') : 'str') :
+               (isLoad ? 'ldr' : 'str'));
+        return mk(mnem, `${gpReg(rt, is64)}, ${addrStr}`);
+      }
+    }
+  }
+
   // `fmov` between GP and SIMD scalar (`fmov w/x, s/d` and `fmov s/d, w/x`)
   if (((u & 0x7f3efc00) >>> 0) === 0x1e260000) {
     const sf = (u >>> 31) & 1;

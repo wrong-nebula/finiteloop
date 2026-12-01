@@ -20,6 +20,7 @@ interface PatchTemplate {
   abi: ProofAbi;
   inRw: boolean;
   secretX2: boolean;
+  x2IsBuf: boolean;
   wordsHex: string;
   words: number[];
   bytes: number;
@@ -41,10 +42,11 @@ function mkTemplate(
   secretX2: boolean,
   wordsHex: string,
   nameHint?: RegExp,
+  x2IsBuf = false,
 ): PatchTemplate | null {
   const words = parseWordsHex(wordsHex);
   if (words.length === 0) return null;
-  return { id, label, abi, inRw, secretX2, wordsHex, words, bytes: words.length * 4, nameHint };
+  return { id, label, abi, inRw, secretX2, x2IsBuf, wordsHex, words, bytes: words.length * 4, nameHint };
 }
 
 const PATCH_TEMPLATES: PatchTemplate[] = [
@@ -128,6 +130,73 @@ const PATCH_TEMPLATES: PatchTemplate[] = [
     'ad400400 4ea11c00 6eb0a800 1e260008 7100011f 1a9f17e0 d65f03c0',
     /scalar_is_zero/i,
   ),
+  mkTemplate(
+    'eddsa_trim_scalar_u64',
+    'Branchless 64-bit ldp/stp EdDSA scalar clamp (32B)',
+    'mem64',
+    true,
+    false,
+    'a9402428 a9412c2a 927df108 9240f56b b242016b a9002408 a9012c0a d65f03c0',
+    /eddsa_trim_scalar|trim_scalar/i,
+  ),
+  mkTemplate(
+    'monocypher_aead_init_djb_neon',
+    'NEON ldp/stur AEAD-DJB ctx init (28B)',
+    'mem64',
+    true,
+    false,
+    'ad400420 f9400048 f900001f 3c808000 3c818001 f9001408 d65f03c0',
+    /aead_init_djb/i,
+    true,
+  ),
+  mkTemplate(
+    'monocypher_aead_init_ietf_neon',
+    'NEON ldp/stur AEAD-IETF ctx init (36B)',
+    'mem64',
+    true,
+    false,
+    'ad400420 b9400048 f8404049 d3607d08 f9000008 3c808000 3c818001 f9001409 d65f03c0',
+    /aead_init_ietf/i,
+    true,
+  ),
+  mkTemplate(
+    'chacha20_quarter_round_68b',
+    'Compact ARM64 ror ChaCha20 quarter-round (68B)',
+    'mem64',
+    true,
+    false,
+    '29402408 29412c0a 0b090108 4a08016b 138b416b 0b0b014a 4a0a0129 13895129 0b090108 4a08016b 138b616b 0b0b014a 4a0a0129 13896529 29002408 29012c0a d65f03c0',
+    /chacha.*qr|quarter_round/i,
+  ),
+  mkTemplate(
+    'u256_add_3buf_adds_adcs',
+    'Branchless 256-bit adds/adcs carry chain (48B)',
+    'mem64',
+    true,
+    false,
+    'a9402428 a9402c4a ab0a0108 ba0b0129 a9002408 a9412428 a9412c4a ba0a0108 ba0b0129 a9012408 9a9f37e0 d65f03c0',
+    /u256_add|fe_add|add256/i,
+    true,
+  ),
+  mkTemplate(
+    'u256_sub_3buf_subs_sbcs',
+    'Branchless 256-bit subs/sbcs borrow chain (48B)',
+    'mem64',
+    true,
+    false,
+    'a9402428 a9402c4a eb0a0108 fa0b0129 a9002408 a9412428 a9412c4a fa0a0108 fa0b0129 a9012408 9a9f27e0 d65f03c0',
+    /u256_sub|fe_sub|sub256/i,
+    true,
+  ),
+  mkTemplate(
+    'secp256k1_fe_add_neon',
+    'NEON add.2d secp256k1 fe_add (40B)',
+    'mem64',
+    true,
+    false,
+    'ad400400 ad400c22 4ee28400 4ee38421 ad000400 f9401008 f9401029 8b090108 f9001008 d65f03c0',
+    /fe_add/i,
+  ),
 ].filter((t): t is PatchTemplate => t !== null);
 
 export interface PatchedSymbolRecord {
@@ -143,6 +212,7 @@ export interface PatchedSymbolRecord {
   domain: string;
   newWords: number[];
   newWordsHex: string;
+  smt2Certificate?: string;
 }
 
 export interface MachOAutoPatchResult {
@@ -217,6 +287,7 @@ export async function autoPatchMachOWithZ3(
         abi: tpl.abi,
         inRw: tpl.inRw,
         secretX2: tpl.secretX2,
+        x2IsBuf: tpl.x2IsBuf,
       });
 
       if (
@@ -238,6 +309,7 @@ export async function autoPatchMachOWithZ3(
           domain: res.domain,
           newWords: tpl.words,
           newWordsHex: tpl.wordsHex,
+          smt2Certificate: res.smt2Certificate,
         });
         break; // Take first Z3-proved win for this symbol
       }
@@ -272,6 +344,7 @@ export async function autoPatchMachOWithZ3(
       note: 'Formally proved bit-exact and branch-CT in browser Z3-Wasm. Run local `./anc cryptogate audit` or `./anc-opt --dudect` on Apple Silicon for native MAP_JIT + dudect timing certification.',
     },
     verifier: 'z3-wasm-4.16.0',
+    object_format: parsed.format,
     generated_at: new Date().toISOString(),
     input_file: parsed.filename,
     output_file: outputFilename,

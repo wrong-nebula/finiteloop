@@ -1,11 +1,15 @@
 /**
- * Pure TypeScript 64-bit ARM64 Mach-O relocatable object (`.o`) parser.
- * Mirrors `anc_opt/macho_rewriter.py` 100% client-side in the browser.
+ * Pure TypeScript 64-bit ARM64 Mach-O & Linux AArch64 ELF64 relocatable object (`.o`) parser.
+ * Mirrors `anc_opt/macho_rewriter.py` and `anc_opt/elf_rewriter.py` 100% client-side in the browser.
  */
+
+export type ObjectFormat = 'macho' | 'elf64';
 
 export interface MachOSymbol {
   name: string;
   offset: number;
+  fileOffset: number;
+  sectionName?: string;
   size: number;
   allocatedSize: number;
   words: number[];
@@ -15,6 +19,7 @@ export interface MachOSymbol {
 }
 
 export interface ParsedMachO {
+  format: ObjectFormat;
   filename: string;
   fileSize: number;
   textFileOff: number;
@@ -30,9 +35,18 @@ export interface MachOPatchSpec {
 }
 
 const MH_MAGIC_64 = 0xfeedfacf;
+const ELF_MAGIC_LE = 0x464c457f; // \x7fELF
 const CPU_TYPE_ARM64 = 0x0100000c;
 const LC_SEGMENT_64 = 0x19;
 const LC_SYMTAB = 0x02;
+const ET_REL = 1;
+const EM_AARCH64 = 183;
+const SHT_PROGBITS = 1;
+const SHT_SYMTAB = 2;
+const SHT_RELA = 4;
+const SHT_REL = 9;
+const SHF_EXECINSTR = 0x4n;
+const ARM64_MAPPING_SYM_RE = /^\$[xdta](?:\.|$)/;
 
 function readCString(bytes: Uint8Array, offset: number, maxLen?: number): string {
   const end = maxLen !== undefined ? Math.min(bytes.length, offset + maxLen) : bytes.length;
@@ -49,8 +63,11 @@ export function parseMachOObject(buffer: ArrayBuffer, filename = 'dropped.o'): P
   }
 
   const magic = view.getUint32(0, true);
+  if (magic === ELF_MAGIC_LE) {
+    return parseElf64Object(buffer, filename);
+  }
   if (magic !== MH_MAGIC_64) {
-    throw new Error(`Not a 64-bit little-endian Mach-O file (magic=0x${magic.toString(16)}).`);
+    throw new Error(`Not a 64-bit ARM64 Mach-O or ELF64 object file (magic=0x${magic.toString(16)}).`);
   }
 
   const cputype = view.getUint32(4, true);
@@ -170,6 +187,8 @@ export function parseMachOObject(buffer: ArrayBuffer, filename = 'dropped.o'): P
     return {
       name: s.name,
       offset: s.offset,
+      fileOffset: textFileOff + s.offset,
+      sectionName: '__TEXT,__text',
       size,
       allocatedSize,
       words,
@@ -180,6 +199,7 @@ export function parseMachOObject(buffer: ArrayBuffer, filename = 'dropped.o'): P
   });
 
   return {
+    format: 'macho',
     filename,
     fileSize: bytes.length,
     textFileOff,
@@ -190,10 +210,206 @@ export function parseMachOObject(buffer: ArrayBuffer, filename = 'dropped.o'): P
   };
 }
 
+function parseElf64Object(buffer: ArrayBuffer, filename = 'dropped.o'): ParsedMachO {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  if (bytes.length < 64) {
+    throw new Error('File is too small to be a 64-bit ELF object.');
+  }
+  const eiClass = bytes[4];
+  const eiData = bytes[5];
+  if (eiClass !== 2 || eiData !== 1) {
+    throw new Error(`Expected 64-bit little-endian ELF64 (class=${eiClass}, data=${eiData}).`);
+  }
+  const eType = view.getUint16(16, true);
+  const eMachine = view.getUint16(18, true);
+  if (eType !== ET_REL) {
+    throw new Error(`Expected relocatable ELF64 .o (ET_REL=1), got e_type=${eType}.`);
+  }
+  if (eMachine !== EM_AARCH64) {
+    throw new Error(`Expected AArch64 ELF64 (EM_AARCH64=183), got e_machine=${eMachine}.`);
+  }
+
+  const eShoff = Number(view.getBigUint64(40, true));
+  const eShentsize = view.getUint16(58, true);
+  const eShnum = view.getUint16(60, true);
+  const eShstrndx = view.getUint16(62, true);
+  if (eShoff === 0 || eShnum === 0 || eShentsize < 64 || eShoff + eShentsize * eShnum > bytes.length) {
+    throw new Error('ELF64 object has invalid or missing section header table.');
+  }
+
+  interface ElfSec {
+    idx: number;
+    shName: number;
+    name: string;
+    shType: number;
+    shFlags: bigint;
+    shOffset: number;
+    shSize: number;
+    shLink: number;
+    shInfo: number;
+    shEntsize: number;
+  }
+
+  const sections: ElfSec[] = [];
+  for (let i = 0; i < eShnum; i++) {
+    const off = eShoff + i * eShentsize;
+    sections.push({
+      idx: i,
+      shName: view.getUint32(off, true),
+      name: '',
+      shType: view.getUint32(off + 4, true),
+      shFlags: view.getBigUint64(off + 8, true),
+      shOffset: Number(view.getBigUint64(off + 24, true)),
+      shSize: Number(view.getBigUint64(off + 32, true)),
+      shLink: view.getUint32(off + 40, true),
+      shInfo: view.getUint32(off + 44, true),
+      shEntsize: Number(view.getBigUint64(off + 56, true)),
+    });
+  }
+
+  if (eShstrndx < sections.length) {
+    const shstr = sections[eShstrndx];
+    for (const sec of sections) {
+      if (sec.shName < shstr.shSize) {
+        sec.name = readCString(bytes, shstr.shOffset + sec.shName, shstr.shSize - sec.shName);
+      }
+    }
+  }
+
+  const execSecs = new Map<number, ElfSec>();
+  let totalExecSize = 0;
+  let firstTextOff = -1;
+  for (const sec of sections) {
+    if (sec.shType === SHT_PROGBITS && (sec.shFlags & SHF_EXECINSTR) !== 0n && sec.shSize > 0) {
+      execSecs.set(sec.idx, sec);
+      totalExecSize += sec.shSize;
+      if (firstTextOff < 0 || sec.name === '.text') {
+        firstTextOff = sec.shOffset;
+      }
+    }
+  }
+  if (execSecs.size === 0) {
+    throw new Error('ELF64 object contains no executable .text sections.');
+  }
+
+  const relocsBySec = new Map<number, number[]>();
+  let relocTotal = 0;
+  for (const sec of sections) {
+    if ((sec.shType === SHT_RELA || sec.shType === SHT_REL) && execSecs.has(sec.shInfo)) {
+      const entSize = sec.shEntsize || (sec.shType === SHT_RELA ? 24 : 16);
+      const count = Math.floor(sec.shSize / entSize);
+      const list = relocsBySec.get(sec.shInfo) ?? [];
+      for (let i = 0; i < count; i++) {
+        const ro = sec.shOffset + i * entSize;
+        if (ro + 8 <= bytes.length) {
+          list.push(Number(view.getBigUint64(ro, true)));
+        }
+      }
+      relocsBySec.set(sec.shInfo, list);
+      relocTotal += count;
+    }
+  }
+
+  const symtab = sections.find((s) => s.shType === SHT_SYMTAB);
+  if (!symtab || symtab.shLink >= sections.length) {
+    throw new Error('ELF64 object contains no SHT_SYMTAB symbol table.');
+  }
+  const strtab = sections[symtab.shLink];
+  const symEntSize = symtab.shEntsize || 24;
+  const nsyms = Math.floor(symtab.shSize / symEntSize);
+
+  const symsBySec = new Map<number, { name: string; offset: number; stSize: number; bind: number }[]>();
+  for (let i = 0; i < nsyms; i++) {
+    const so = symtab.shOffset + i * symEntSize;
+    if (so + 24 > bytes.length) break;
+    const stName = view.getUint32(so, true);
+    const stInfo = bytes[so + 4];
+    const stShndx = view.getUint16(so + 6, true);
+    const stValue = Number(view.getBigUint64(so + 8, true));
+    const stSize = Number(view.getBigUint64(so + 16, true));
+    const stType = stInfo & 0xf;
+    const stBind = (stInfo >>> 4) & 0xf;
+
+    const sec = execSecs.get(stShndx);
+    if (!sec) continue;
+    // Accept STT_FUNC (2) and STT_NOTYPE (0) defined code labels
+    if (stType !== 2 && stType !== 0) continue;
+    if (stValue < 0 || stValue >= sec.shSize || stValue % 4 !== 0) continue;
+
+    const name = stName < strtab.shSize ? readCString(bytes, strtab.shOffset + stName, strtab.shSize - stName) : '';
+    if (!name || ARM64_MAPPING_SYM_RE.test(name) || name.startsWith('.L')) continue;
+
+    const arr = symsBySec.get(stShndx) ?? [];
+    arr.push({ name, offset: stValue, stSize, bind: stBind });
+    symsBySec.set(stShndx, arr);
+  }
+
+  const symbols: MachOSymbol[] = [];
+  for (const [secIdx, rawSyms] of symsBySec.entries()) {
+    const sec = execSecs.get(secIdx)!;
+    const secRelocs = relocsBySec.get(secIdx) ?? [];
+    rawSyms.sort((a, b) => a.offset - b.offset || b.bind - a.bind || b.stSize - a.stSize);
+    const deduped: typeof rawSyms = [];
+    for (const s of rawSyms) {
+      if (deduped.length > 0 && deduped[deduped.length - 1].offset === s.offset) continue;
+      deduped.push(s);
+    }
+
+    for (let idx = 0; idx < deduped.length; idx++) {
+      const s = deduped[idx];
+      const nextOff = idx + 1 < deduped.length ? deduped[idx + 1].offset : sec.shSize;
+      const maxSpan = Math.max(0, nextOff - s.offset);
+      const rawAlloc = s.stSize > 0 ? Math.min(s.stSize, maxSpan) : maxSpan;
+      const allocatedSize = rawAlloc - (rawAlloc % 4);
+      if (allocatedSize === 0) continue;
+
+      const fileOffset = sec.shOffset + s.offset;
+      const words: number[] = [];
+      for (let off = 0; off + 4 <= allocatedSize; off += 4) {
+        words.push(view.getUint32(fileOffset + off, true));
+      }
+      while (words.length > 1 && (words[words.length - 1] === 0xd503201f || words[words.length - 1] === 0)) {
+        words.pop();
+      }
+      const size = words.length * 4;
+      const relocCount = secRelocs.filter((r) => r >= s.offset && r < s.offset + allocatedSize).length;
+      const wordsHex = words.map((w) => w.toString(16).padStart(8, '0')).join(' ');
+      symbols.push({
+        name: s.name,
+        offset: s.offset,
+        fileOffset,
+        sectionName: sec.name || '.text',
+        size,
+        allocatedSize,
+        words,
+        wordsHex,
+        relocCount,
+        isLeafCandidate: relocCount === 0 && size > 0 && size <= 1024,
+      });
+    }
+  }
+
+  symbols.sort((a, b) => a.fileOffset - b.fileOffset);
+
+  return {
+    format: 'elf64',
+    filename,
+    fileSize: bytes.length,
+    textFileOff: firstTextOff >= 0 ? firstTextOff : 0,
+    textSize: totalExecSize,
+    relocTotal,
+    rawBytes: new Uint8Array(bytes),
+    symbols,
+  };
+}
+
+export const parseObjectFile = parseMachOObject;
+
 /**
- * Atomically patch one or more reloc-free symbols in-place inside an ARM64 Mach-O `.o`
+ * Atomically patch one or more reloc-free symbols in-place inside an ARM64 Mach-O or ELF64 `.o`
  * buffer, tail-padding remaining bytes in each symbol's slot with ARM64 `nop` (`0xd503201f`).
- * Preserves all Mach-O headers, symbol table offsets, and external relocations verbatim.
+ * Preserves all headers, symbol table offsets, and external relocations verbatim.
  */
 export function patchMachOObject(parsed: ParsedMachO, patches: MachOPatchSpec[]): Uint8Array {
   const out = new Uint8Array(parsed.rawBytes);
@@ -215,7 +431,7 @@ export function patchMachOObject(parsed: ParsedMachO, patches: MachOPatchSpec[])
       );
     }
 
-    const baseOff = parsed.textFileOff + sym.offset;
+    const baseOff = sym.fileOffset;
     for (let i = 0; i < p.newWords.length; i++) {
       view.setUint32(baseOff + i * 4, p.newWords[i] >>> 0, true);
     }
@@ -226,3 +442,5 @@ export function patchMachOObject(parsed: ParsedMachO, patches: MachOPatchSpec[])
 
   return out;
 }
+
+export const patchObjectFile = patchMachOObject;
