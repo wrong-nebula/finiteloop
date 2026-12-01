@@ -351,6 +351,7 @@ def _exec_region(
     init_st: _RegionState,
     *,
     dis: list[tuple[int, str]] | None = None,
+    obs: list[dict[str, Any]] | None = None,
 ) -> _RegionState:
     if dis is None:
         dis = disassemble_with_addrs(raw)
@@ -366,7 +367,7 @@ def _exec_region(
         mem=init_st.mem,
     )
 
-    for _, insn in dis:
+    for pc_addr, insn in dis:
         parts = insn.split(None, 1)
         raw_mnem = parts[0].lower()
         ops = _split_top_args(parts[1]) if len(parts) > 1 else []
@@ -380,6 +381,8 @@ def _exec_region(
         # ---- MEMORY STORES ----
         if raw_mnem in ("str", "stur", "strb", "sturb", "strh", "sturh"):
             addr, wb_r, wb_v = _parse_region_mem_operand(st, ops, 1)
+            if obs is not None:
+                obs.append({"kind": "mem_addr", "pc": pc_addr, "insn": insn, "expr": addr})
             tok0 = ops[0].strip().lower()
             if tok0.startswith(("q", "d", "s", "h", "b")) and tok0[1:].isdigit():
                 vr, kind, _ = _parse_vreg(tok0)
@@ -404,6 +407,8 @@ def _exec_region(
 
         if raw_mnem == "stp":
             addr, wb_r, wb_v = _parse_region_mem_operand(st, ops, 2)
+            if obs is not None:
+                obs.append({"kind": "mem_addr", "pc": pc_addr, "insn": insn, "expr": addr})
             t0, t1 = ops[0].strip().lower(), ops[1].strip().lower()
             if t0.startswith(("q", "d", "s")) and t0[1:].isdigit():
                 v0, k0, _ = _parse_vreg(t0)
@@ -427,6 +432,8 @@ def _exec_region(
         # ---- MEMORY LOADS ----
         if raw_mnem in ("ldr", "ldur", "ldrb", "ldurb", "ldrsb", "ldursb", "ldrh", "ldurh", "ldrsh", "ldursh", "ldrsw", "ldursw"):
             addr, wb_r, wb_v = _parse_region_mem_operand(st, ops, 1)
+            if obs is not None:
+                obs.append({"kind": "mem_addr", "pc": pc_addr, "insn": insn, "expr": addr})
             tok0 = ops[0].strip().lower()
             if tok0.startswith(("q", "d", "s", "h", "b")) and tok0[1:].isdigit():
                 vr, kind, _ = _parse_vreg(tok0)
@@ -456,6 +463,8 @@ def _exec_region(
 
         if raw_mnem in ("ldp", "ldpsw"):
             addr, wb_r, wb_v = _parse_region_mem_operand(st, ops, 2)
+            if obs is not None:
+                obs.append({"kind": "mem_addr", "pc": pc_addr, "insn": insn, "expr": addr})
             t0, t1 = ops[0].strip().lower(), ops[1].strip().lower()
             if t0.startswith(("q", "d", "s")) and t0[1:].isdigit():
                 v0, k0, _ = _parse_vreg(t0)
@@ -848,6 +857,8 @@ def _exec_region(
                 m_lane = re.match(r"^\{\s*([^}]+)\s*\}\s*\[(\d+)\]$", vlist_tok)
                 m_full = re.match(r"^\{\s*([^}]+)\s*\}$", vlist_tok)
                 addr, wb_r, wb_v = _parse_region_mem_operand(st, ops, 1)
+                if obs is not None:
+                    obs.append({"kind": "mem_addr", "pc": pc_addr, "insn": insn, "expr": addr})
                 if m_lane and mnem in ("ld1", "st1") and arr in ("b", "h", "s", "d"):
                     vr, _, _ = _parse_vreg(m_lane.group(1).strip())
                     lane_i = int(m_lane.group(2))
@@ -1229,6 +1240,8 @@ def _exec_region(
             rn, _ = _parse_gpreg(ops[1])
             rm, _ = _parse_gpreg(ops[2])
             a, b = _get_x(st, rn, bits), _get_x(st, rm, bits)
+            if obs is not None:
+                obs.append({"kind": "div_op", "pc": pc_addr, "insn": insn, "num": a, "den": b})
             if raw_mnem == "udiv":
                 res = z3.If(b == _bv(0, bits), _bv(0, bits), z3.UDiv(a, b))
             else:
