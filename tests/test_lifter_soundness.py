@@ -390,3 +390,52 @@ def test_mem_lifter_bfxil_semantics() -> None:
     res = prove_mem64_equiv_z3(bfxil_prog, mask_prog, in_rw=True)
     assert res["proved_equiv"] is True, res
 
+
+def test_elf64_aarch64_anccc_and_cleanroom_recheck(tmp_path: Path) -> None:
+    """Verify ELF64 AArch64 `.o` (including `-ffunction-sections`) patching, strict-cert recheck, and tamper rejection."""
+    from verifier.smt_cert import detect_available_solvers
+
+    mc_c = ROOT / "third_party_crypto/monocypher/monocypher.c"
+    for label, extra in [("default", []), ("func_sections", ["-ffunction-sections"])]:
+        orig_o = tmp_path / f"mc_{label}_orig.o"
+        opt_o = tmp_path / f"mc_{label}_opt.o"
+        flags = ["--target=aarch64-unknown-linux-gnu", "-O2", "-c", str(mc_c), f"-I{mc_c.parent}", *extra]
+        subprocess.run(["/usr/bin/clang", *flags, "-o", str(orig_o)], check=True)
+        subprocess.run([str(ROOT / "anc-cc"), *flags, "-o", str(opt_o)], cwd=str(ROOT), check=True)
+        assert opt_o.read_bytes()[:4] == b"\x7fELF"
+
+        cmd = [
+            sys.executable,
+            str(ROOT / "verifier" / "recheck_obj.py"),
+            str(orig_o),
+            str(opt_o),
+            "--require-ct",
+            "--json",
+        ]
+        solvers = detect_available_solvers()
+        if solvers.get("bitwuzla") or solvers.get("cvc5"):
+            cmd.append("--strict-cert")
+        chk = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+        assert chk.returncode == 0, f"{label}: {chk.stdout}\n{chk.stderr}"
+        rep = json.loads(chk.stdout)
+        assert rep["verified"] is True
+        assert rep["object_format"] == "elf64"
+        assert rep["summary"]["verified_modified_symbols"] == 5
+
+        # Tamper 1 byte outside modified slots -> MUST reject fail-closed
+        tampered = tmp_path / f"mc_{label}_tampered.o"
+        b = bytearray(opt_o.read_bytes())
+        b[7] ^= 0x01  # EI_OSABI byte in ELF header
+        tampered.write_bytes(bytes(b))
+        bad = subprocess.run(
+            [sys.executable, str(ROOT / "verifier" / "recheck_obj.py"), str(orig_o), str(tampered), "--json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        assert bad.returncode != 0
+        bad_rep = json.loads(bad.stdout)
+        assert bad_rep["verified"] is False
+        assert any("untracked_bytes_modified" in e for e in bad_rep["structural_errors"])
+
+

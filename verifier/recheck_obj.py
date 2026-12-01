@@ -56,6 +56,18 @@ CPU_TYPE_ARM64 = 0x0100000C
 LC_SEGMENT_64 = 0x19
 LC_SYMTAB = 0x02
 LC_FUNCTION_STARTS = 0x26
+ELF_MAGIC = b"\x7fELF"
+ELFCLASS64 = 2
+ELFDATA2LSB = 1
+ET_REL = 1
+EM_AARCH64 = 183
+SHT_PROGBITS = 1
+SHT_SYMTAB = 2
+SHT_RELA = 4
+SHT_REL = 9
+SHF_EXECINSTR = 0x4
+STT_NOTYPE = 0
+STT_FUNC = 2
 ARM64_NOP = struct.pack("<I", 0xD503201F)
 ARM64_RET = struct.pack("<I", 0xD65F03C0)
 
@@ -235,6 +247,185 @@ def parse_macho_cleanroom(obj_path: Path) -> tuple[bytes, list[CleanSymbol]]:
     return data, symbols
 
 
+def parse_elf_cleanroom(obj_path: Path) -> tuple[bytes, list[CleanSymbol]]:
+    """Minimal self-contained 64-bit AArch64 ELF relocatable `.o` parser (zero `anc_opt` dependency)."""
+    data = obj_path.read_bytes()
+    if len(data) < 64 or data[:4] != ELF_MAGIC:
+        raise ValueError(f"Not an ELF64 file: {obj_path}")
+    if data[4] != ELFCLASS64 or data[5] != ELFDATA2LSB:
+        raise ValueError(f"Only 64-bit little-endian ELF supported: {obj_path}")
+
+    (
+        e_type,
+        e_machine,
+        _e_version,
+        _e_entry,
+        _e_phoff,
+        e_shoff,
+        _e_flags,
+        _e_ehsize,
+        _e_phentsize,
+        _e_phnum,
+        e_shentsize,
+        e_shnum,
+        _e_shstrndx,
+    ) = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
+    if e_type != ET_REL:
+        raise ValueError(f"Expected ET_REL ELF object (got {e_type}): {obj_path}")
+    if e_machine != EM_AARCH64:
+        raise ValueError(f"Expected EM_AARCH64 ELF object (got {e_machine}): {obj_path}")
+    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64 or e_shoff + e_shnum * e_shentsize > len(data):
+        raise ValueError(f"Invalid ELF section header table in {obj_path}")
+
+    sections: list[dict[str, int]] = []
+    for idx in range(e_shnum):
+        off = e_shoff + idx * e_shentsize
+        (
+            _sh_name,
+            sh_type,
+            sh_flags,
+            sh_addr,
+            sh_offset,
+            sh_size,
+            sh_link,
+            sh_info,
+            _sh_align,
+            sh_entsize,
+        ) = struct.unpack_from("<IIQQQQIIQQ", data, off)
+        sections.append(
+            {
+                "idx": idx,
+                "type": sh_type,
+                "flags": sh_flags,
+                "addr": sh_addr,
+                "offset": sh_offset,
+                "size": sh_size,
+                "link": sh_link,
+                "info": sh_info,
+                "entsize": sh_entsize,
+            }
+        )
+
+    exec_shndxs = {
+        s["idx"]: s
+        for s in sections
+        if s["type"] == SHT_PROGBITS and (s["flags"] & SHF_EXECINSTR) and s["size"] > 0
+    }
+    if not exec_shndxs:
+        return data, []
+
+    relocs_by_sect: dict[int, list[int]] = {idx: [] for idx in exec_shndxs}
+    for s in sections:
+        if s["type"] not in (SHT_RELA, SHT_REL):
+            continue
+        target = s["info"]
+        if target not in relocs_by_sect:
+            continue
+        entsize = s["entsize"] or (24 if s["type"] == SHT_RELA else 16)
+        if entsize < 16 or s["offset"] + s["size"] > len(data):
+            raise ValueError(f"Truncated ELF relocation table in {obj_path}")
+        for i in range(s["size"] // entsize):
+            r_offset = struct.unpack_from("<Q", data, s["offset"] + i * entsize)[0]
+            relocs_by_sect[target].append(r_offset)
+    for lst in relocs_by_sect.values():
+        lst.sort()
+
+    symtab = next((s for s in sections if s["type"] == SHT_SYMTAB), None)
+    if symtab is None or symtab["link"] >= len(sections):
+        return data, []
+    strtab = sections[symtab["link"]]
+    str_start = strtab["offset"]
+    str_end = str_start + strtab["size"]
+    if str_end > len(data):
+        raise ValueError(f"Truncated ELF string table in {obj_path}")
+    entsize = symtab["entsize"] or 24
+    if entsize < 24 or symtab["offset"] + symtab["size"] > len(data):
+        raise ValueError(f"Truncated ELF symbol table in {obj_path}")
+    nsyms = symtab["size"] // entsize
+
+    by_sect: dict[int, dict[int, tuple[str, int, bool]]] = {idx: {} for idx in exec_shndxs}
+    all_starts: dict[int, set[int]] = {idx: set() for idx in exec_shndxs}
+    for i in range(nsyms):
+        st_name, st_info, _st_other, st_shndx, st_value, st_size = struct.unpack_from(
+            "<IBBHQQ", data, symtab["offset"] + i * entsize
+        )
+        if st_shndx not in exec_shndxs:
+            continue
+        st_type = st_info & 0x0F
+        st_bind = st_info >> 4
+        if st_type not in (STT_FUNC, STT_NOTYPE):
+            continue
+        if st_name == 0 or str_start + st_name >= str_end:
+            continue
+        s0 = str_start + st_name
+        s1 = data.find(b"\x00", s0, str_end)
+        if s1 == -1:
+            s1 = str_end
+        name = data[s0:s1].decode("utf-8", errors="replace")
+        if not name or name in ("$x", "$d", "$t", "$a") or name.startswith(("$x.", "$d.", "$t.", "$a.", ".L")):
+            continue
+        if st_type == STT_NOTYPE and st_size == 0:
+            continue
+        sec = exec_shndxs[st_shndx]
+        if st_value >= sec["size"]:
+            continue
+        all_starts[st_shndx].add(st_value)
+        is_global = st_bind != 0
+        prev = by_sect[st_shndx].get(st_value)
+        if prev is None or (is_global and not prev[2]) or (st_size > prev[1] and is_global == prev[2]):
+            by_sect[st_shndx][st_value] = (name, st_size, is_global)
+
+    symbols: list[CleanSymbol] = []
+    for shndx in sorted(exec_shndxs.keys()):
+        sec = exec_shndxs[shndx]
+        sec_off, sec_size, sec_addr = sec["offset"], sec["size"], sec["addr"]
+        if sec_off + sec_size > len(data):
+            raise ValueError(f"Executable ELF section out of bounds in {obj_path}")
+        starts = sorted(all_starts[shndx])
+        next_map = {
+            starts[i]: (starts[i + 1] if i + 1 < len(starts) else sec_size)
+            for i in range(len(starts))
+        }
+        sec_relocs = relocs_by_sect[shndx]
+        for st_value in sorted(by_sect[shndx].keys()):
+            name, st_size, _is_global = by_sect[shndx][st_value]
+            max_slot = next_map.get(st_value, sec_size) - st_value
+            slot_bytes = st_size if (0 < st_size <= max_slot) else max_slot
+            if slot_bytes < 4 or (slot_bytes % 4) != 0:
+                continue
+            file_off = sec_off + st_value
+            if file_off + slot_bytes > len(data):
+                continue
+            slot_raw = data[file_off : file_off + slot_bytes]
+            active_raw, tail_clean = _trim_active_code_and_check_nops(slot_raw)
+            sym_relocs = tuple(sorted(r for r in sec_relocs if st_value <= r < st_value + slot_bytes))
+            symbols.append(
+                CleanSymbol(
+                    name=name,
+                    vmaddr=sec_addr + st_value,
+                    text_off=st_value,
+                    file_off=file_off,
+                    slot_bytes=slot_bytes,
+                    slot_raw=slot_raw,
+                    active_raw=active_raw,
+                    tail_nop_clean=tail_clean,
+                    has_relocs=bool(sym_relocs),
+                    reloc_offsets=sym_relocs,
+                )
+            )
+    return data, symbols
+
+
+def parse_obj_cleanroom(obj_path: Path) -> tuple[str, bytes, list[CleanSymbol]]:
+    """Auto-detect Mach-O (`0xfeedfacf`) or ELF64 (`\\x7fELF`) AArch64 relocatable `.o`."""
+    head = obj_path.read_bytes()[:4]
+    if head == ELF_MAGIC:
+        data, syms = parse_elf_cleanroom(obj_path)
+        return "elf64", data, syms
+    data, syms = parse_macho_cleanroom(obj_path)
+    return "macho64", data, syms
+
+
 def _classify_pair_abi(orig_raw: bytes, opt_raw: bytes) -> str:
     ok_s1, _ = is_pure_register_leaf_arm64(orig_raw)
     ok_s2, _ = is_pure_register_leaf_arm64(opt_raw)
@@ -292,10 +483,12 @@ def recheck_object_pair(
     orig_path = Path(orig_obj)
     opt_path = Path(opt_obj)
 
-    orig_bytes, orig_syms = parse_macho_cleanroom(orig_path)
-    opt_bytes, opt_syms = parse_macho_cleanroom(opt_path)
+    orig_fmt, orig_bytes, orig_syms = parse_obj_cleanroom(orig_path)
+    opt_fmt, opt_bytes, opt_syms = parse_obj_cleanroom(opt_path)
 
     structural_errors: list[str] = []
+    if orig_fmt != opt_fmt:
+        structural_errors.append(f"object_format_mismatch:{orig_fmt}!={opt_fmt}")
     if len(orig_bytes) != len(opt_bytes):
         structural_errors.append(f"file_size_mismatch:{len(orig_bytes)}!={len(opt_bytes)}")
 
@@ -461,6 +654,7 @@ def recheck_object_pair(
     verified = (len(structural_errors) == 0) and all_symbols_ok
     report_core = {
         "schema": "anc-cleanroom-recheck-v1",
+        "object_format": orig_fmt,
         "verified": verified,
         "verdict": "VERIFIED_EQUIV" if verified else "REJECTED",
         "orig_obj": str(orig_path),

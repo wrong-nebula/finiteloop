@@ -1,0 +1,76 @@
+name: "FiniteLoop CryptoGate (ARM64 Formal CT & Equivalence Gate)"
+description: "Formally verify ARM64 Mach-O or ELF64 `.o` object equivalence and constant-time safety via Z3 + optional Bitwuzla dual-solver replay."
+inputs:
+  orig_obj:
+    description: "Path to baseline ARM64 `.o` object file (Mach-O or ELF64)."
+    required: true
+  opt_obj:
+    description: "Path to candidate/optimized ARM64 `.o` object file (Mach-O or ELF64)."
+    required: true
+  require_ct:
+    description: "Fail closed if any modified symbol violates static constant-time safety."
+    required: false
+    default: "true"
+  strict_cert:
+    description: "Require independent non-Z3 SMT-LIB2 replay via Bitwuzla or cvc5."
+    required: false
+    default: "false"
+  emit_smt2_dir:
+    description: "Optional directory to write portable `.smt2` proof certificates."
+    required: false
+    default: ""
+  timeout_ms:
+    description: "Per-symbol Z3 timeout in milliseconds."
+    required: false
+    default: "12000"
+outputs:
+  verdict:
+    description: "VERIFIED_EQUIV or REJECTED"
+    value: ${{ steps.cryptogate.outputs.verdict }}
+  report_json:
+    description: "Path to full JSON verification report."
+    value: ${{ steps.cryptogate.outputs.report_json }}
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Install verifier dependencies
+      shell: bash
+      run: |
+        python3 -m pip install --quiet --upgrade pip
+        python3 -m pip install --quiet z3-solver capstone
+    - name: Run FiniteLoop clean-room verify-obj-equiv
+      id: cryptogate
+      shell: bash
+      run: |
+        set -euo pipefail
+        ARGS=(
+          "${{ github.action_path }}/../../../verifier/recheck_obj.py"
+          "${{ inputs.orig_obj }}"
+          "${{ inputs.opt_obj }}"
+          "--timeout-ms" "${{ inputs.timeout_ms }}"
+          "--json"
+        )
+        if [ "${{ inputs.require_ct }}" = "true" ]; then
+          ARGS+=("--require-ct")
+        fi
+        if [ "${{ inputs.strict_cert }}" = "true" ]; then
+          ARGS+=("--strict-cert")
+        fi
+        if [ -n "${{ inputs.emit_smt2_dir }}" ]; then
+          mkdir -p "${{ inputs.emit_smt2_dir }}"
+          ARGS+=("--emit-smt2" "${{ inputs.emit_smt2_dir }}")
+        fi
+        REPORT_PATH="${RUNNER_TEMP:-/tmp}/finiteloop_cryptogate_report.json"
+        set +e
+        python3 "${ARGS[@]}" > "$REPORT_PATH"
+        RC=$?
+        set -e
+        VERDICT=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('verdict','ERROR'))" "$REPORT_PATH")
+        echo "verdict=$VERDICT" >> "$GITHUB_OUTPUT"
+        echo "report_json=$REPORT_PATH" >> "$GITHUB_OUTPUT"
+        cat "$REPORT_PATH"
+        exit "$RC"

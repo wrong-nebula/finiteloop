@@ -84,8 +84,16 @@ def compile_c_to_arm64_bytes(
 
 
 def extract_obj_symbols(obj_path: Path | str, max_func_bytes: int = 4096) -> dict[str, bytes]:
-    """Extract `{symbol_name: raw_arm64_bytes}` from any ARM64 Mach-O `.o` object file."""
+    """Extract `{symbol_name: raw_arm64_bytes}` from any ARM64 Mach-O or ELF64 `.o` object file."""
     data = Path(obj_path).read_bytes()
+    if data[:4] == b"\x7fELF":
+        from anc_opt.elf_rewriter import parse_elf_obj
+
+        return {
+            s.name: trim_arm64_trailing_nops(s.raw)
+            for s in parse_elf_obj(obj_path)
+            if len(s.raw) <= max_func_bytes
+        }
     funcs = parse_macho_functions(data, 0, len(data), max_func_bytes=max_func_bytes)
     return {name: trim_arm64_trailing_nops(sl.raw) for name, sl in funcs.items()}
 

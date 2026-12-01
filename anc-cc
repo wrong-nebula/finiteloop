@@ -16,6 +16,7 @@ Environment flags:
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -44,7 +45,7 @@ def _find_compile_obj_output(argv: list[str]) -> Path | None:
             out_path = a[2:]
             i += 1
             continue
-        if a in ("-I", "-isystem", "-include", "-D", "-U", "-arch", "-target", "-x", "-MF", "-MT", "-MQ"):
+        if a in ("-I", "-isystem", "-include", "-D", "-U", "-arch", "-target", "--target", "-x", "-MF", "-MT", "-MQ"):
             i += 2
             continue
         if not a.startswith("-") and Path(a).suffix.lower() in (".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".s", ".S"):
@@ -59,9 +60,18 @@ def _find_compile_obj_output(argv: list[str]) -> Path | None:
     return None
 
 
+def _resolve_real_cc() -> str:
+    env_cc = os.environ.get("ANC_REAL_CC")
+    if env_cc:
+        return env_cc
+    if Path("/usr/bin/clang").exists():
+        return "/usr/bin/clang"
+    return shutil.which("clang") or shutil.which("cc") or "clang"
+
+
 def main() -> int:
     argv = sys.argv[1:]
-    rc = subprocess.call(["/usr/bin/clang", *argv])
+    rc = subprocess.call([_resolve_real_cc(), *argv])
     if rc != 0 or os.environ.get("ANC_CC_DISABLE") == "1":
         return rc
 

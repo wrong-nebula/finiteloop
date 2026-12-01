@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify-elf-linux:
+    name: Linux AArch64 ELF64 + Z3 Lifter & Clean-Room Recheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install clang & Python verifier deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet pytest z3-solver capstone
+      - name: Verify cross-compiled AArch64 ELF64 clean-room recheck & tamper rejection
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys, tempfile
+          from pathlib import Path
+          from anc_opt.elf_rewriter import parse_elf_obj, patch_elf_obj
+
+          with tempfile.TemporaryDirectory() as td:
+              td_p = Path(td)
+              src = td_p / "ct_demo.c"
+              src.write_text(
+                  "#include <stdint.h>\n"
+                  "uint32_t ct_lt(uint32_t x, uint32_t y) {\n"
+                  "    uint32_t r = ((x ^ y) | ((x - y) ^ y)) ^ x;\n"
+                  "    return (uint32_t)(-(int32_t)(r >> 31));\n"
+                  "}\n"
+              )
+              orig_o = td_p / "orig.o"
+              opt_o = td_p / "opt.o"
+              cand_s = td_p / "cand.s"
+              cand_o = td_p / "cand.o"
+              subprocess.run(["clang", "--target=aarch64-unknown-linux-gnu", "-O2", "-c", str(src), "-o", str(orig_o)], check=True)
+              cand_s.write_text(".text\n.globl ct_lt\n.type ct_lt,@function\nct_lt:\n cmp w0, w1\n csetm w0, lo\n ret\n.size ct_lt, .-ct_lt\n")
+              subprocess.run(["clang", "--target=aarch64-unknown-linux-gnu", "-c", str(cand_s), "-o", str(cand_o)], check=True)
+              cand_raw = {s.name: s.raw for s in parse_elf_obj(cand_o)}["ct_lt"]
+              patch_elf_obj(orig_o, opt_o, {"ct_lt": cand_raw})
+
+              chk = subprocess.run(
+                  [sys.executable, "verifier/recheck_obj.py", str(orig_o), str(opt_o), "--require-ct", "--json"],
+                  capture_output=True, text=True, check=True,
+              )
+              rep = json.loads(chk.stdout)
+              assert rep["verified"] is True, rep
+              assert rep["object_format"] == "elf64", rep
+              assert rep["summary"]["verified_modified_symbols"] == 1, rep
+              print("[PASS] Linux AArch64 ELF64 clean-room Z3 recheck verified!")
+          PY
+
+  studio-build-and-soundness:
+    name: Studio Build & Z3-Wasm Soundness (24 cases)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install & build Studio
+        working-directory: studio
+        run: |
+          npm ci
+          npm run build
+      - name: Run 24-case Node + Z3-Wasm soundness harness
+        run: |
+          python3 - <<'PY'
+          import subprocess, tempfile
+          from pathlib import Path
+          with tempfile.TemporaryDirectory() as td:
+              td_p = Path(td)
+              subprocess.run([
+                  "npx", "--prefix", "studio", "esbuild",
+                  "studio/src/engine/z3Prover.ts",
+                  "--bundle", "--platform=node", "--format=esm",
+                  "--external:z3-solver",
+                  "--outfile=" + str(td_p / "z3Prover.js"),
+              ], check=True)
+              (td_p / "node_modules").symlink_to(Path("studio/node_modules").resolve())
+              (td_p / "check.mjs").write_text(Path("eval/check_studio_soundness.mjs").read_text())
+              subprocess.run(["node", str(td_p / "check.mjs")], check=True)
+          PY

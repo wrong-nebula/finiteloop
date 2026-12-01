@@ -69,8 +69,12 @@ def _trim_trailing_nops(raw: bytes) -> bytes:
 
 
 def parse_macho_obj(obj_path: Path | str) -> list[MachOSymbol]:
-    """Parse all named `__TEXT,__text` functions from an ARM64 Mach-O `.o` object file."""
+    """Parse all named executable ARM64 functions from a Mach-O or ELF64 `.o` object file."""
     data = Path(obj_path).read_bytes()
+    if data[:4] == b"\x7fELF":
+        from anc_opt.elf_rewriter import parse_elf_obj
+
+        return parse_elf_obj(obj_path)
     if len(data) < 32:
         raise ValueError(f"File too small to be a Mach-O object: {obj_path}")
 
@@ -257,3 +261,9 @@ def patch_macho_obj(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(bytes(buf))
     return applied
+
+
+# Format-agnostic aliases (auto-dispatch Mach-O `0xfeedfacf` and ELF64 `\x7fELF`)
+ObjSymbol = MachOSymbol
+parse_obj = parse_macho_obj
+patch_obj = patch_macho_obj
