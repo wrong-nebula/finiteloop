@@ -41,7 +41,7 @@ jobs:
               opt_o = td_p / "opt.o"
               cand_s = td_p / "cand.s"
               cand_o = td_p / "cand.o"
-              subprocess.run(["clang", "--target=aarch64-unknown-linux-gnu", "-O2", "-c", str(src), "-o", str(orig_o)], check=True)
+              subprocess.run(["clang", "--target=aarch64-unknown-linux-gnu", "-ffreestanding", "-O2", "-c", str(src), "-o", str(orig_o)], check=True)
               cand_s.write_text(".text\n.globl ct_lt\n.type ct_lt,@function\nct_lt:\n cmp w0, w1\n csetm w0, lo\n ret\n.size ct_lt, .-ct_lt\n")
               subprocess.run(["clang", "--target=aarch64-unknown-linux-gnu", "-c", str(cand_s), "-o", str(cand_o)], check=True)
               cand_raw = {s.name: s.raw for s in parse_elf_obj(cand_o)}["ct_lt"]
