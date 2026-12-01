@@ -211,6 +211,15 @@ async def run_pipeline(args: argparse.Namespace) -> None:
     except OSError:
         pass
     pool = ARM64VerifierPool(num_workers=2)
+    qa_client = None
+    if getattr(args, "qa_backend", "none") != "none":
+        from mlx_compiler.decision_client import make_decision_client
+
+        qa_client = make_decision_client(
+            args.qa_backend,
+            model=args.qa_model,
+            max_usd=args.qa_max_usd,
+        )
     sem = asyncio.Semaphore(args.concurrency)
     spent_usd = 0.0
     verified_ok = 0
@@ -275,6 +284,26 @@ async def run_pipeline(args: argparse.Namespace) -> None:
                 enriched["spec_provider"] = args.provider
                 enriched["spec_model"] = args.model
 
+                if qa_client is not None:
+                    from pipeline.qa_filter_decisions import (
+                        SPEC_QA_QUESTIONS,
+                        evaluate_spec_row,
+                        format_spec_qa_state,
+                    )
+
+                    qa_state, has_paras = format_spec_qa_state(enriched)
+                    qa_resp = await asyncio.to_thread(qa_client.decide, qa_state, SPEC_QA_QUESTIONS)
+                    qa_ok, _, qa_meta = evaluate_spec_row(enriched, qa_resp, has_paraphrases=has_paras)
+                    if not qa_ok:
+                        async with lock:
+                            failed_gate += 1
+                        return
+                    enriched["decision_qa"] = {
+                        "backend": qa_client.backend,
+                        "model": qa_client.model,
+                        **qa_meta,
+                    }
+
                 async with lock:
                     verified_ok += 1
                     with out_jsonl.open("a") as f:
@@ -307,6 +336,14 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=6)
     parser.add_argument("--limit", type=int, default=0, help="0 = all")
     parser.add_argument("--max-usd", type=float, default=15.0)
+    parser.add_argument(
+        "--qa-backend",
+        choices=["none", "heuristic", "openrouter", "auto"],
+        default="none",
+        help="Optional System One decision QA gate (e.g. liquid/d1.3-ultra) after M1 JIT pass.",
+    )
+    parser.add_argument("--qa-model", default="liquid/d1.3-ultra")
+    parser.add_argument("--qa-max-usd", type=float, default=1.0)
     args = parser.parse_args()
     asyncio.run(run_pipeline(args))
 
