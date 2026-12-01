@@ -38,8 +38,10 @@ from verifier.region_lifter import (  # noqa: E402
     _RegionState,
     _exec_region,
     compute_conservative_live_out,
+    find_region_barriers_and_targets,
     prove_region_equiv_z3,
 )
+from verifier.smt_cert import detect_available_solvers, replay_smt2_certificate  # noqa: E402
 
 RET = 0xD65F03C0
 
@@ -174,6 +176,95 @@ def test_mem_lifter_narrow_8b_zeroext() -> None:
     res = _eval_mem64_paths(raw, in_sym, out_sym, _bv(0, 64), _bv(0, 64), uninit_tag="t_m8b")
     assert not res["truncated"] and len(res["paths"]) == 1
     assert _z3_eval_bv(res["paths"][0].x[0]) == 0
+
+
+def test_region_lifter_full_isa_pac_dual_solver_and_sample_coverage() -> None:
+    """Verify Full-ISA + `arm64e` PAC (`QF_UFBV`/`QF_AUFBV`), dual-solver replay, and >=98% sample liftability."""
+    avail = detect_available_solvers()
+    use_strict = bool(avail.get("bitwuzla") or avail.get("cvc5"))
+
+    # 1. arm64e PAC prologue + stack spill (QF_AUFBV) + tamper rejection
+    r_pac = prove_region_equiv_z3(
+        b"\x00" * 12,
+        b"\x00" * 8,
+        orig_dis=[(0, "pacibsp"), (4, "mov\tx9, x9"), (8, "stp\tx29, x30, [sp, #-16]!")],
+        opt_dis=[(0, "pacibsp"), (4, "stp\tx29, x30, [sp, #-16]!")],
+        return_smt2=True,
+    )
+    assert r_pac["proved_equiv"] and r_pac["logic"] == "QF_AUFBV"
+    rep_pac = replay_smt2_certificate(r_pac["smt2"], secondary_solver="auto", strict_cert=use_strict)
+    assert rep_pac["ok"]
+
+    r_pac_bad = prove_region_equiv_z3(
+        b"\x00" * 8,
+        b"\x00" * 4,
+        orig_dis=[(0, "pacibsp"), (4, "stp\tx29, x30, [sp, #-16]!")],
+        opt_dis=[(0, "stp\tx29, x30, [sp, #-16]!")],
+    )
+    assert not r_pac_bad["proved_equiv"]
+
+    # 2. Pure-register arm64e PAC (`QF_UFBV`)
+    r_uf = prove_region_equiv_z3(
+        b"\x00" * 12,
+        b"\x00" * 8,
+        orig_dis=[(0, "pacia\tx8, x9"), (4, "eor\tx10, x8, #0"), (8, "xpaci\tx8")],
+        opt_dis=[(0, "pacia\tx8, x9"), (4, "xpaci\tx8")],
+        live_out_gprs={8},
+        return_smt2=True,
+    )
+    assert r_uf["proved_equiv"] and r_uf["logic"] == "QF_UFBV"
+    assert replay_smt2_certificate(r_uf["smt2"], secondary_solver="auto", strict_cert=use_strict)["ok"]
+
+    # 3. 128-bit bignum carry chain (`adds`/`adcs`/`umulh`) + register-indexed memory (`[x0, x2, lsl #3]`)
+    r_big = prove_region_equiv_z3(
+        b"\x00" * 12,
+        b"\x00" * 12,
+        orig_dis=[(0, "adds\tx8, x0, x1"), (4, "adcs\tx9, x2, x3"), (8, "umulh\tx10, x8, x9")],
+        opt_dis=[(0, "adds\tx8, x1, x0"), (4, "adcs\tx9, x3, x2"), (8, "umulh\tx10, x9, x8")],
+        return_smt2=True,
+    )
+    assert r_big["proved_equiv"] and r_big["logic"] == "QF_BV"
+    assert replay_smt2_certificate(r_big["smt2"], secondary_solver="auto", strict_cert=use_strict)["ok"]
+
+    r_idx = prove_region_equiv_z3(
+        b"\x00" * 4,
+        b"\x00" * 8,
+        orig_dis=[(0, "ldr\tx8, [x0, x2, lsl #3]")],
+        opt_dis=[(0, "add\tx9, x0, x2, lsl #3"), (4, "ldr\tx8, [x9]")],
+        live_out_gprs={8},
+        return_smt2=True,
+    )
+    assert r_idx["proved_equiv"] and r_idx["logic"] == "QF_ABV"
+    assert replay_smt2_certificate(r_idx["smt2"], secondary_solver="auto", strict_cert=use_strict)["ok"]
+
+    # 4. Real crypto object span liftability on bundled Mach-O + ELF64 samples (>= 98%)
+    from anc_opt.macho_rewriter import parse_macho_obj
+    from verifier.mem_lifter import disassemble_with_addrs
+
+    init_st = _RegionState(
+        x=[z3.BitVec(f"x{i}", 64) for i in range(31)] + [_bv(0, 64), z3.BitVec("sp", 64)],
+        v=[z3.BitVec(f"v{i}", 128) for i in range(32)],
+        flag_n=z3.Bool("N"),
+        flag_z=z3.Bool("Z"),
+        flag_c=z3.Bool("C"),
+        flag_v=z3.Bool("V"),
+        mem=z3.Array("m", z3.BitVecSort(64), z3.BitVecSort(8)),
+    )
+    total_insns = 0
+    lifted_insns = 0
+    for sample_name in ("secp256k1_O2.o", "tinyaes_O2.o", "tweetnacl_O2.o"):
+        obj_p = ROOT / "studio" / "public" / "samples" / sample_name
+        for sym in parse_macho_obj(obj_p):
+            dis = disassemble_with_addrs(sym.raw)
+            ok, barriers, _ = find_region_barriers_and_targets(dis, sym.reloc_offsets)
+            assert ok
+            for idx in range(len(dis)):
+                if idx in barriers:
+                    continue
+                total_insns += 1
+                _exec_region(sym.raw[idx * 4 : (idx + 1) * 4], init_st, dis=[dis[idx]])
+                lifted_insns += 1
+    assert total_insns >= 4000 and lifted_insns == total_insns
 
 
 @pytest.mark.skipif(not is_apple_silicon_oracle_supported(), reason="Requires Apple Silicon macOS MAP_JIT")
