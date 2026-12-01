@@ -15,6 +15,7 @@ symbolic `x2`/`x3`, symbolic uninitialized `x4..x30` & `v0..v31`, and symbolic i
 
 from __future__ import annotations
 
+import os
 import re
 import struct
 import subprocess
@@ -57,12 +58,17 @@ def disassemble_with_addrs(raw: bytes) -> list[tuple[int, str]]:
             o_p = Path(td) / "fn.o"
             words = [struct.unpack_from("<I", raw, i)[0] for i in range(0, len(raw), 4)]
             s_p.write_text(".text\n.p2align 2\n_fn:\n" + "\n".join(f"  .long 0x{w:08x}" for w in words) + "\n")
+            clang_env = dict(os.environ)
+            if Path("/Library/Developer/CommandLineTools").exists():
+                clang_env.setdefault("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
+            clang_env.setdefault("TMPDIR", "/tmp")
             subprocess.check_call(
                 ["/usr/bin/clang", "-arch", "arm64", "-c", str(s_p), "-o", str(o_p)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=clang_env,
             )
-            out = subprocess.check_output(["/usr/bin/objdump", "-d", "--no-show-raw-insn", str(o_p)], text=True)
+            out = subprocess.check_output(["/usr/bin/objdump", "-d", "--no-show-raw-insn", str(o_p)], text=True, env=clang_env)
             res: list[tuple[int, str]] = []
             for ln in out.splitlines():
                 m = re.match(r"^\s*([0-9a-fA-F]+):\s+(.*)$", ln)
@@ -242,9 +248,9 @@ def _pmull_64x64(a: Any, b: Any) -> Any:
 
 
 def _expr_uses_secret(expr: Any, secret_x2: bool = False) -> bool:
-    """True if a Z3 expression references any secret `in_0..in_63` byte variable (or `x2` if `secret_x2=True`)."""
+    """True if a Z3 expression references any secret `in_0..in_63` / `mem0` byte variable (or `x2` if `secret_x2=True`)."""
     s = str(expr)
-    if re.search(r"\bin_\d+\b", s):
+    if re.search(r"\bin_\d+\b", s) or re.search(r"\bmem0\b", s):
         return True
     if secret_x2 and re.search(r"\bx2\b", s):
         return True
@@ -267,6 +273,9 @@ class _SymState:
     aux_bytes: list[Any] = field(default_factory=list)  # Optional 3rd 64B RO buffer at AUX_BASE (x2)
     stack_bytes: list[Any] = field(default_factory=list)
     in_rw: bool = False
+    flat_mem: Any | None = None  # Symbolic-base unified flat memory Array(BV64, BV8) when alias-aware
+    flat_read_bases: list[Any] = field(default_factory=list)
+    flat_write_bases: list[Any] = field(default_factory=list)
     path_conds: list[Any] = field(default_factory=list)
     bounds_conds: list[Any] = field(default_factory=list)
     secret_branch: bool = False
@@ -290,6 +299,9 @@ class _SymState:
             aux_bytes=list(self.aux_bytes),
             stack_bytes=list(self.stack_bytes),
             in_rw=self.in_rw,
+            flat_mem=self.flat_mem,
+            flat_read_bases=list(self.flat_read_bases),
+            flat_write_bases=list(self.flat_write_bases),
             path_conds=list(self.path_conds),
             bounds_conds=list(self.bounds_conds),
             secret_branch=self.secret_branch,
@@ -315,8 +327,25 @@ def _ensure_out_arr(st: _SymState) -> Any:
     return st.out_arr
 
 
+def _flat_in_bounds(addr: Any, nbytes: int, bases: list[Any]) -> Any:
+    """Return Z3 Bool asserting `[addr, addr+nbytes)` lies within `[b, b+BUF_SIZE)` for some `b` in `bases`."""
+    if not bases or nbytes > BUF_SIZE:
+        return z3.BoolVal(False)
+    lim = _bv(BUF_SIZE - nbytes, 64)
+    clauses = [z3.ULE(addr - b, lim) for b in bases]
+    return clauses[0] if len(clauses) == 1 else z3.Or(*clauses)
+
+
 def _read_byte(st: _SymState, addr: Any) -> Any:
     st.touched_mem = True
+    if st.flat_mem is not None:
+        c = _try_const_int(addr)
+        if c is not None and SP_BASE <= c < SP_TOP:
+            return st.stack_bytes[c - SP_BASE]
+        if _expr_uses_secret(addr):
+            st.secret_mem_addr = True
+        st.bounds_conds.append(_flat_in_bounds(addr, 1, st.flat_read_bases))
+        return z3.Select(st.flat_mem, addr)
     c = _try_const_int(addr)
     if c is not None:
         if IN_BASE <= c < IN_BASE + BUF_SIZE:
@@ -369,6 +398,17 @@ def _read_byte(st: _SymState, addr: Any) -> Any:
 
 
 def _load_le(st: _SymState, addr: Any, nbytes: int) -> Any:
+    if st.flat_mem is not None:
+        st.touched_mem = True
+        c = _try_const_int(addr)
+        if c is not None and SP_BASE <= c and (c + nbytes) <= SP_TOP:
+            bs = [st.stack_bytes[c - SP_BASE + i] for i in range(nbytes)]
+            return bs[0] if nbytes == 1 else z3.Concat(*reversed(bs))
+        if _expr_uses_secret(addr):
+            st.secret_mem_addr = True
+        st.bounds_conds.append(_flat_in_bounds(addr, nbytes, st.flat_read_bases))
+        bs = [z3.Select(st.flat_mem, addr + _bv(i, 64)) for i in range(nbytes)]
+        return bs[0] if nbytes == 1 else z3.Concat(*reversed(bs))
     c = _try_const_int(addr)
     if c is not None:
         in_ok = IN_BASE <= c and (c + nbytes) <= IN_BASE + BUF_SIZE
@@ -395,6 +435,21 @@ def _load_le(st: _SymState, addr: Any, nbytes: int) -> Any:
 
 def _store_le(st: _SymState, addr: Any, val: Any, nbytes: int) -> None:
     st.touched_mem = True
+    if st.flat_mem is not None:
+        c = _try_const_int(addr)
+        if c is not None and SP_BASE <= c and (c + nbytes) <= SP_TOP:
+            for i in range(nbytes):
+                st.stack_bytes[c - SP_BASE + i] = z3.Extract(i * 8 + 7, i * 8, val)
+            return
+        if _expr_uses_secret(addr):
+            st.secret_mem_addr = True
+        st.bounds_conds.append(_flat_in_bounds(addr, nbytes, st.flat_write_bases))
+        arr = st.flat_mem
+        for i in range(nbytes):
+            b = z3.Extract(i * 8 + 7, i * 8, val)
+            arr = z3.Store(arr, addr + _bv(i, 64), b)
+        st.flat_mem = arr
+        return
     c = _try_const_int(addr)
     if c is not None:
         if OUT_BASE <= c and (c + nbytes) <= OUT_BASE + BUF_SIZE:
@@ -505,6 +560,10 @@ def _eval_mem64_paths(
     init_flags_override: tuple[Any, Any, Any, Any] | None = None,
     init_stack_override: list[Any] | None = None,
     allow_fallthrough: bool = False,
+    flat_mem_init: Any | None = None,
+    flat_read_bases: list[Any] | None = None,
+    flat_write_bases: list[Any] | None = None,
+    base_preconds: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Symbolically execute bounded-memory + bounded-loop ARM64 machine code."""
     dis = disassemble_with_addrs(raw)
@@ -559,6 +618,9 @@ def _eval_mem64_paths(
         aux_bytes=list(aux_bytes) if aux_bytes else [],
         stack_bytes=init_stack,
         in_rw=in_rw,
+        flat_mem=flat_mem_init,
+        flat_read_bases=list(flat_read_bases) if flat_read_bases else [],
+        flat_write_bases=list(flat_write_bases) if flat_write_bases else [],
     )
 
     def get_x(st: _SymState, reg: int, bits: int) -> Any:
@@ -653,9 +715,13 @@ def _eval_mem64_paths(
             raise ValueError(f"Branch target 0x{t_addr:x} outside function")
         return addr_to_idx[t_addr]
 
+    _preconds = list(base_preconds) if base_preconds else []
+
     def is_sat(conds: list[Any]) -> bool:
         s = z3.Solver()
         s.set("timeout", 250)
+        if _preconds:
+            s.add(*_preconds)
         s.add(*conds)
         return s.check() != z3.unsat
 
@@ -1625,6 +1691,420 @@ def _eval_mem64_paths(
 
 DEFAULT_MEM64_Z3_RLIMIT = 100_000_000
 
+VALID_ALIAS_MODES = ("disjoint", "partitions", "same_or_disjoint", "any")
+
+
+def build_alias_preconds(
+    deltas: list[Any],
+    *,
+    alias_mode: str = "same_or_disjoint",
+    buf_size: int = BUF_SIZE,
+) -> list[Any]:
+    """Build relative-offset aliasing preconditions for 16-bit signed `deltas` (`base_i = IN_BASE + delta_i`).
+
+    Using translation-invariant relative offsets (`delta_01`, `delta_02`) keeps `QF_ABV`
+    Read-Over-Write solving in milliseconds on BOTH Z3 and Bitwuzla while covering:
+      - `same_or_disjoint`: all Bell-number exact-aliasing equivalence classes (`eq_01`, `eq_02`,
+        `eq_12`, `eq_012`) plus all disjoint relative pointer orderings (`b_i < b_j` and `b_i > b_j`).
+      - `any`: exact aliasing, every byte-shifted partial overlap (`-63..+63`), and all disjoint orderings.
+    """
+    if alias_mode not in ("same_or_disjoint", "any"):
+        raise ValueError(f"Symbolic base preconditions only apply to same_or_disjoint/any, got {alias_mode!r}")
+    pre: list[Any] = []
+    if alias_mode == "same_or_disjoint":
+        if len(deltas) == 1:
+            d1 = deltas[0]
+            pre.append(z3.Or(d1 == _bv(0, 16), d1 == _bv(buf_size, 16), d1 == _bv(-buf_size, 16)))
+        else:
+            allowed = [-2 * buf_size, -buf_size, 0, buf_size, 2 * buf_size]
+            for d in deltas:
+                pre.append(z3.Or(*[d == _bv(v, 16) for v in allowed]))
+    else:
+        span = buf_size * max(1, len(deltas))
+        for d in deltas:
+            pre.append(d >= _bv(-span, 16))
+            pre.append(d <= _bv(span, 16))
+    return pre
+
+
+def _classify_alias_witness(base_vals: list[int], buf_size: int = BUF_SIZE) -> str:
+    """Summarize concrete pointer-aliasing relationship found in a Z3 `sat` model."""
+    rels: list[str] = []
+    for i in range(len(base_vals)):
+        for j in range(i + 1, len(base_vals)):
+            bi, bj = base_vals[i], base_vals[j]
+            if bi == bj:
+                rels.append(f"eq_{i}{j}")
+            elif abs(bi - bj) < buf_size:
+                rels.append(f"partial_overlap_{i}{j}(delta={bj - bi:+d})")
+    return ",".join(rels) if rels else "disjoint"
+
+
+def _prove_mem64_partitions_z3(
+    base_raw: bytes,
+    cand_raw: bytes,
+    *,
+    timeout_ms: int,
+    x2_fixed: int | None,
+    x3_fixed: int | None,
+    max_steps: int,
+    max_paths: int,
+    in_rw: bool,
+    x2_is_buf: bool,
+    rlimit: int,
+    return_smt2: bool,
+) -> dict[str, Any]:
+    """Prove equivalence across all legal Bell-number exact-aliasing partitions (`disjoint`, `x0==x1`, ...)."""
+    if x2_is_buf:
+        partitions: list[tuple[str, tuple[int, int, int]]] = [
+            ("disjoint", (IN_BASE, OUT_BASE, AUX_BASE)),
+            ("eq_01", (OUT_BASE, OUT_BASE, AUX_BASE)),
+            ("eq_02", (IN_BASE, OUT_BASE, IN_BASE)),
+            ("eq_12", (IN_BASE, OUT_BASE, OUT_BASE)),
+            ("eq_012", (OUT_BASE, OUT_BASE, OUT_BASE)),
+        ]
+    else:
+        partitions = [
+            ("disjoint", (IN_BASE, OUT_BASE, -1)),
+            ("eq_01", (OUT_BASE, OUT_BASE, -1)),
+        ]
+
+    def _smt_and(items: list[Any]) -> Any:
+        if not items:
+            return z3.BoolVal(True)
+        return items[0] if len(items) == 1 else z3.And(*items)
+
+    def _smt_or(items: list[Any]) -> Any:
+        if not items:
+            return z3.BoolVal(False)
+        return items[0] if len(items) == 1 else z3.Or(*items)
+
+    checked: list[str] = []
+    smt2_map: dict[str, str] = {}
+    base_ct_all = True
+    cand_ct_all = True
+    cand_secret_branch = False
+    cand_secret_mem_addr = False
+
+    for pname, (b0, b1, b2) in partitions:
+        in_bytes = [z3.BitVec(f"in_{i}", 8) for i in range(BUF_SIZE)]
+        out_init = [z3.BitVec(f"out_{i}", 8) for i in range(BUF_SIZE)]
+        aux_bytes = [z3.BitVec(f"aux_{i}", 8) for i in range(BUF_SIZE)] if x2_is_buf else None
+        x2_sym = _bv(b2, 64) if x2_is_buf else (_bv(x2_fixed, 64) if x2_fixed is not None else z3.BitVec("x2", 64))
+        x3_sym = _bv(x3_fixed, 64) if x3_fixed is not None else z3.BitVec("x3", 64)
+        init_x = [_bv(b0, 64), _bv(b1, 64), x2_sym, x3_sym]
+        # Only mark in_rw if base_0 == IN_BASE and in_rw was requested
+        eff_in_rw = bool(in_rw)
+
+        try:
+            res_b = _eval_mem64_paths(
+                base_raw, in_bytes, out_init, x2_sym, x3_sym,
+                uninit_tag="base", max_steps=max_steps, max_paths=max_paths,
+                in_rw=eff_in_rw, aux_bytes=aux_bytes, init_x_override=init_x,
+            )
+            res_c = _eval_mem64_paths(
+                cand_raw, in_bytes, out_init, x2_sym, x3_sym,
+                uninit_tag="cand", max_steps=max_steps, max_paths=max_paths,
+                in_rw=eff_in_rw, aux_bytes=aux_bytes, init_x_override=init_x,
+            )
+        except Exception as exc:
+            return {
+                "available": True,
+                "proved_equiv": False,
+                "alias_mode": "partitions",
+                "failing_partition": pname,
+                "status": f"unsupported_mem64:{exc}",
+            }
+
+        if res_b["truncated"] or res_c["truncated"] or not res_b["paths"] or not res_c["paths"]:
+            return {
+                "available": True,
+                "proved_equiv": False,
+                "alias_mode": "partitions",
+                "failing_partition": pname,
+                "status": "bounded_unroll_truncated",
+            }
+
+        # Bounds check
+        s_bnd = z3.Solver()
+        s_bnd.set("timeout", int(timeout_ms))
+        if rlimit and rlimit > 0:
+            s_bnd.set("rlimit", int(rlimit))
+        bad_bnd = [
+            _smt_and([*p.path_conds, z3.Not(_smt_and(list(p.bounds_conds)))])
+            for p in res_c["paths"] if p.bounds_conds
+        ]
+        if bad_bnd:
+            s_bnd.add(_smt_or(bad_bnd))
+            chk_b = s_bnd.check()
+            if chk_b != z3.unsat:
+                return {
+                    "available": True,
+                    "proved_equiv": False,
+                    "bounds_proved": False,
+                    "alias_mode": "partitions",
+                    "failing_partition": pname,
+                    "partitions_checked": checked,
+                    "rlimit": int(rlimit),
+                    "status": "memory_oob_violation" if chk_b == z3.sat else "bounds_timeout",
+                }
+
+        # Equivalence check
+        solver = z3.Solver()
+        solver.set("timeout", int(timeout_ms))
+        if rlimit and rlimit > 0:
+            solver.set("rlimit", int(rlimit))
+        pair_mismatches = []
+        for pb in res_b["paths"]:
+            ob = _extract_out_bytes(pb)
+            ib = _extract_in_bytes(pb) if eff_in_rw else None
+            for pc in res_c["paths"]:
+                oc = _extract_out_bytes(pc)
+                diffs = [pb.x[0] != pc.x[0]] + [a != b for a, b in zip(ob, oc)]
+                if eff_in_rw and ib is not None:
+                    ic = _extract_in_bytes(pc)
+                    diffs.extend(a != b for a, b in zip(ib, ic))
+                pair_mismatches.append(_smt_and([*pb.path_conds, *pc.path_conds, _smt_or(diffs)]))
+        solver.add(_smt_or(pair_mismatches))
+        if return_smt2:
+            body = solver.to_smt2()
+            logic = "QF_ABV" if "Array" in body else "QF_BV"
+            smt2_map[pname] = f"(set-logic {logic})\n" + body
+        chk = solver.check()
+        if chk != z3.unsat:
+            out_fail: dict[str, Any] = {
+                "available": True,
+                "proved_equiv": False,
+                "bounds_proved": True,
+                "alias_mode": "partitions",
+                "failing_partition": pname,
+                "partitions_checked": checked,
+                "rlimit": int(rlimit),
+                "status": f"alias_counterexample_found:{pname}" if chk == z3.sat else f"z3_timeout:{pname}",
+            }
+            if chk == z3.sat:
+                m = solver.model()
+                out_fail["counterexample"] = {
+                    "alias_partition": pname,
+                    "in_hex": bytes(int(m.evaluate(b, model_completion=True).as_long()) for b in in_bytes).hex(),
+                    "init_out_hex": bytes(int(m.evaluate(b, model_completion=True).as_long()) for b in out_init).hex(),
+                    "x2": int(m.evaluate(x2_sym, model_completion=True).as_long()),
+                    "x3": int(m.evaluate(x3_sym, model_completion=True).as_long()),
+                }
+            if pname in smt2_map:
+                out_fail["smt2"] = smt2_map[pname]
+            return out_fail
+
+        checked.append(pname)
+        base_ct_all = base_ct_all and (not (res_b["secret_branch"] or res_b["secret_mem_addr"]))
+        cand_ct_all = cand_ct_all and (not (res_c["secret_branch"] or res_c["secret_mem_addr"]))
+        cand_secret_branch = cand_secret_branch or bool(res_c["secret_branch"])
+        cand_secret_mem_addr = cand_secret_mem_addr or bool(res_c["secret_mem_addr"])
+
+    out_ok: dict[str, Any] = {
+        "available": True,
+        "proved_equiv": True,
+        "bounds_proved": True,
+        "alias_mode": "partitions",
+        "partitions_checked": checked,
+        "status": f"proved_mem64_equiv_all_alias_partitions({len(checked)})",
+        "rlimit": int(rlimit),
+        "base_ct_static": base_ct_all,
+        "cand_ct_static": cand_ct_all,
+        "cand_secret_branch": cand_secret_branch,
+        "cand_secret_mem_addr": cand_secret_mem_addr,
+    }
+    if smt2_map:
+        out_ok["smt2_partitions"] = smt2_map
+        out_ok["smt2"] = smt2_map.get("eq_01") or smt2_map.get("disjoint")
+    return out_ok
+
+
+def _prove_mem64_symbolic_bases_z3(
+    base_raw: bytes,
+    cand_raw: bytes,
+    *,
+    alias_mode: str,
+    timeout_ms: int,
+    x2_fixed: int | None,
+    x3_fixed: int | None,
+    max_steps: int,
+    max_paths: int,
+    in_rw: bool,
+    x2_is_buf: bool,
+    rlimit: int,
+    return_smt2: bool,
+) -> dict[str, Any]:
+    """Single unified `QF_ABV` symbolic-base proof across arbitrary (`any`) or C-object (`same_or_disjoint`) pointer aliasing."""
+    mem0 = z3.Array("mem0", z3.BitVecSort(64), z3.BitVecSort(8))
+    base_0 = _bv(IN_BASE, 64)
+    delta_01 = z3.BitVec("delta_01", 16)
+    base_1 = base_0 + z3.SignExt(48, delta_01)
+    bases: list[Any] = [base_0, base_1]
+    deltas: list[Any] = [delta_01]
+    if x2_is_buf:
+        delta_02 = z3.BitVec("delta_02", 16)
+        base_2 = base_0 + z3.SignExt(48, delta_02)
+        bases.append(base_2)
+        deltas.append(delta_02)
+        x2_sym = base_2
+    else:
+        x2_sym = _bv(x2_fixed, 64) if x2_fixed is not None else z3.BitVec("x2", 64)
+    x3_sym = _bv(x3_fixed, 64) if x3_fixed is not None else z3.BitVec("x3", 64)
+
+    preconds = build_alias_preconds(deltas, alias_mode=alias_mode, buf_size=BUF_SIZE)
+    read_bases = list(bases)
+    write_bases = [base_0, base_1] if in_rw else [base_1]
+    init_x = [base_0, base_1, x2_sym, x3_sym]
+    dummy = [_bv(0, 8)] * BUF_SIZE
+
+    try:
+        res_b = _eval_mem64_paths(
+            base_raw, dummy, dummy, x2_sym, x3_sym,
+            uninit_tag="base", max_steps=max_steps, max_paths=max_paths,
+            in_rw=in_rw, init_x_override=init_x,
+            flat_mem_init=mem0, flat_read_bases=read_bases, flat_write_bases=write_bases,
+            base_preconds=preconds,
+        )
+        res_c = _eval_mem64_paths(
+            cand_raw, dummy, dummy, x2_sym, x3_sym,
+            uninit_tag="cand", max_steps=max_steps, max_paths=max_paths,
+            in_rw=in_rw, init_x_override=init_x,
+            flat_mem_init=mem0, flat_read_bases=read_bases, flat_write_bases=write_bases,
+            base_preconds=preconds,
+        )
+    except Exception as exc:
+        return {"available": True, "proved_equiv": False, "alias_mode": alias_mode, "status": f"unsupported_mem64:{exc}"}
+
+    if res_b["truncated"] or res_c["truncated"] or not res_b["paths"] or not res_c["paths"]:
+        return {
+            "available": True,
+            "proved_equiv": False,
+            "alias_mode": alias_mode,
+            "status": "bounded_unroll_truncated",
+            "base_paths": len(res_b["paths"]),
+            "cand_paths": len(res_c["paths"]),
+        }
+
+    def _smt_and(items: list[Any]) -> Any:
+        if not items:
+            return z3.BoolVal(True)
+        return items[0] if len(items) == 1 else z3.And(*items)
+
+    def _smt_or(items: list[Any]) -> Any:
+        if not items:
+            return z3.BoolVal(False)
+        return items[0] if len(items) == 1 else z3.Or(*items)
+
+    # 1. Prove memory bounds safety for candidate across all aliasing layouts
+    s_bnd = z3.Solver()
+    s_bnd.set("timeout", int(timeout_ms))
+    if rlimit and rlimit > 0:
+        s_bnd.set("rlimit", int(rlimit))
+    bad_bnd_clauses = [
+        _smt_and([*p.path_conds, z3.Not(_smt_and(list(p.bounds_conds)))])
+        for p in res_c["paths"] if p.bounds_conds
+    ]
+    bounds_proved = True
+    smt2_bounds: str | None = None
+    if bad_bnd_clauses:
+        s_bnd.add(*preconds)
+        s_bnd.add(_smt_or(bad_bnd_clauses))
+        if return_smt2:
+            smt2_bounds = "(set-logic QF_ABV)\n" + s_bnd.to_smt2()
+        chk_b = s_bnd.check()
+        if chk_b != z3.unsat:
+            return {
+                "available": True,
+                "proved_equiv": False,
+                "bounds_proved": False,
+                "alias_mode": alias_mode,
+                "rlimit": int(rlimit),
+                "status": "memory_oob_violation" if chk_b == z3.sat else "bounds_timeout",
+            }
+
+    # 2. Prove bit-exact equivalence (`x0` AND every byte at symbolic `probe_addr` in `BV64`)
+    # Using an unconstrained `probe_addr` avoids array extensionality so BOTH Z3 and Bitwuzla replay cleanly.
+    probe_addr = z3.BitVec("probe_addr", 64)
+    solver = z3.Solver()
+    solver.set("timeout", int(timeout_ms))
+    if rlimit and rlimit > 0:
+        solver.set("rlimit", int(rlimit))
+    solver.add(*preconds)
+
+    pair_mismatches = []
+    for pb in res_b["paths"]:
+        for pc in res_c["paths"]:
+            diff = z3.Or(
+                pb.x[0] != pc.x[0],
+                z3.Select(pb.flat_mem, probe_addr) != z3.Select(pc.flat_mem, probe_addr),
+            )
+            pair_mismatches.append(_smt_and([*pb.path_conds, *pc.path_conds, diff]))
+    solver.add(_smt_or(pair_mismatches))
+
+    smt2_equiv: str | None = None
+    if return_smt2:
+        smt2_equiv = "(set-logic QF_ABV)\n" + solver.to_smt2()
+
+    chk = solver.check()
+    if chk == z3.unsat:
+        out_r: dict[str, Any] = {
+            "available": True,
+            "proved_equiv": True,
+            "bounds_proved": bounds_proved,
+            "alias_mode": alias_mode,
+            "status": f"proved_mem64_symbolic_base_equiv({alias_mode})",
+            "rlimit": int(rlimit),
+            "base_paths": len(res_b["paths"]),
+            "cand_paths": len(res_c["paths"]),
+            "base_ct_static": not (res_b["secret_branch"] or res_b["secret_mem_addr"]),
+            "cand_ct_static": not (res_c["secret_branch"] or res_c["secret_mem_addr"]),
+            "cand_secret_branch": res_c["secret_branch"],
+            "cand_secret_mem_addr": res_c["secret_mem_addr"],
+        }
+        if smt2_equiv is not None:
+            out_r["smt2"] = smt2_equiv
+        if smt2_bounds is not None:
+            out_r["smt2_bounds"] = smt2_bounds
+        return out_r
+
+    if chk == z3.sat:
+        m = solver.model()
+        bvals = [int(m.evaluate(b, model_completion=True).as_long()) for b in bases]
+        p_addr = int(m.evaluate(probe_addr, model_completion=True).as_long())
+        alias_rel = _classify_alias_witness(bvals, BUF_SIZE)
+        ce: dict[str, Any] = {
+            "alias_relation": alias_rel,
+            "base_0": f"0x{bvals[0]:016x}",
+            "base_1": f"0x{bvals[1]:016x}",
+            "probe_addr": f"0x{p_addr:016x}",
+            "x2": int(m.evaluate(x2_sym, model_completion=True).as_long()),
+            "x3": int(m.evaluate(x3_sym, model_completion=True).as_long()),
+        }
+        if len(bvals) > 2:
+            ce["base_2"] = f"0x{bvals[2]:016x}"
+        out_r = {
+            "available": True,
+            "proved_equiv": False,
+            "bounds_proved": bounds_proved,
+            "alias_mode": alias_mode,
+            "rlimit": int(rlimit),
+            "status": f"alias_counterexample_found:{alias_rel}",
+            "counterexample": ce,
+        }
+        if smt2_equiv is not None:
+            out_r["smt2"] = smt2_equiv
+        return out_r
+
+    return {
+        "available": True,
+        "proved_equiv": False,
+        "bounds_proved": bounds_proved,
+        "alias_mode": alias_mode,
+        "rlimit": int(rlimit),
+        "status": "z3_timeout",
+    }
+
 
 def prove_mem64_equiv_z3(
     base_raw: bytes,
@@ -1638,15 +2118,43 @@ def prove_mem64_equiv_z3(
     x2_is_buf: bool = False,
     rlimit: int = DEFAULT_MEM64_Z3_RLIMIT,
     return_smt2: bool = False,
+    alias_mode: str = "disjoint",
 ) -> dict[str, Any]:
-    """Formally prove BOTH memory safety AND bit-exact equivalence (`x0` + all 64 `out_buf` bytes) across `2^512` `in_buf` states."""
+    """Formally prove BOTH memory safety AND bit-exact equivalence (`x0` + memory).
+
+    `alias_mode`:
+      - `"disjoint"` (default): legacy disjoint fixed-base buffers (`x0=IN_BASE, x1=OUT_BASE, x2=AUX_BASE`).
+      - `"partitions"`: proves all Bell-number exact-aliasing partitions (`disjoint`, `x0==x1`, ...).
+      - `"same_or_disjoint"`: unified `QF_ABV` symbolic-base proof for legal C object aliasing
+        (each pair of pointer args is either identical `fn(p, p)` or disjoint).
+      - `"any"`: unified `QF_ABV` symbolic-base proof with ZERO aliasing assumptions (includes arbitrary
+        byte-shifted partial overlaps like `fn(p, p + 4)`).
+    """
     if not Z3_AVAILABLE:
         return {"available": False, "proved_equiv": False, "status": "z3_not_installed"}
+    if alias_mode not in VALID_ALIAS_MODES:
+        raise ValueError(f"Unknown alias_mode {alias_mode!r}; expected one of {VALID_ALIAS_MODES}")
 
     ok1, why1 = is_safe_bounded_mem_arm64(base_raw)
     ok2, why2 = is_safe_bounded_mem_arm64(cand_raw)
     if not ok1 or not ok2:
         return {"available": True, "proved_equiv": False, "status": f"unsafe_control_flow:{why1},{why2}"}
+
+    if alias_mode == "partitions":
+        return _prove_mem64_partitions_z3(
+            base_raw, cand_raw,
+            timeout_ms=timeout_ms, x2_fixed=x2_fixed, x3_fixed=x3_fixed,
+            max_steps=max_steps, max_paths=max_paths,
+            in_rw=in_rw, x2_is_buf=x2_is_buf, rlimit=rlimit, return_smt2=return_smt2,
+        )
+    if alias_mode in ("same_or_disjoint", "any"):
+        return _prove_mem64_symbolic_bases_z3(
+            base_raw, cand_raw,
+            alias_mode=alias_mode,
+            timeout_ms=timeout_ms, x2_fixed=x2_fixed, x3_fixed=x3_fixed,
+            max_steps=max_steps, max_paths=max_paths,
+            in_rw=in_rw, x2_is_buf=x2_is_buf, rlimit=rlimit, return_smt2=return_smt2,
+        )
 
     in_bytes = [z3.BitVec(f"in_{i}", 8) for i in range(BUF_SIZE)]
     out_init = [z3.BitVec(f"out_{i}", 8) for i in range(BUF_SIZE)]

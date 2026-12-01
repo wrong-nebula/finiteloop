@@ -45,6 +45,7 @@ from verifier.loop_induction import (  # noqa: E402
 )
 from verifier.mem_lifter import (  # noqa: E402
     DEFAULT_MEM64_Z3_RLIMIT,
+    VALID_ALIAS_MODES,
     analyze_mem64_z3,
     disassemble_with_addrs,
     prove_branched_scalar_equiv_z3,
@@ -846,8 +847,11 @@ def recheck_object_pair(
     emit_smt2_dir: Path | str | None = None,
     secondary_solver: str = "auto",
     strict_cert: bool = False,
+    alias_mode: str = "disjoint",
 ) -> dict[str, Any]:
     """Clean-room re-verification of `(orig.o, opt.o)` Mach-O object equivalence."""
+    if alias_mode not in VALID_ALIAS_MODES:
+        raise ValueError(f"Unknown alias_mode {alias_mode!r}; expected one of {VALID_ALIAS_MODES}")
     t0 = time.perf_counter()
     orig_path = Path(orig_obj)
     opt_path = Path(opt_obj)
@@ -1016,6 +1020,7 @@ def recheck_object_pair(
                         in_rw=mem_in_rw,
                         x2_is_buf=mem_x2_buf,
                         return_smt2=True,
+                        alias_mode=alias_mode,
                     )
             else:
                 sym_errors.append("unsupported_abi_for_cleanroom_recheck")
@@ -1110,6 +1115,7 @@ def recheck_object_pair(
             "require_ct": require_ct,
             "strict_cert": strict_cert,
             "secondary_solver": secondary_solver,
+            "alias_mode": alias_mode,
         },
         "structural_errors": structural_errors,
         "modified_symbols": symbol_reports,
@@ -1145,6 +1151,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Fail closed unless an independent non-Z3 solver (bitwuzla or cvc5) confirms unsat",
     )
+    ap.add_argument(
+        "--alias-mode",
+        choices=list(VALID_ALIAS_MODES),
+        default="disjoint",
+        help="Pointer aliasing regime for whole-symbol mem64 proofs (default: disjoint)",
+    )
     ap.add_argument("--json", action="store_true", help="Emit strict JSON report on stdout")
     args = ap.parse_args(argv)
 
@@ -1157,6 +1169,7 @@ def main(argv: list[str] | None = None) -> int:
             emit_smt2_dir=args.emit_smt2,
             secondary_solver=args.secondary_solver,
             strict_cert=args.strict_cert,
+            alias_mode=args.alias_mode,
         )
     except Exception as exc:
         if args.json:
