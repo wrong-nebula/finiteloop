@@ -102,7 +102,7 @@ Differential consistency fuzzing comparing our Python Z3 lifters (`verifier/arm6
 - **Scalar ARM64 (`verifier/arm64_lifter.py`):** `4,580` random & adversarial programs × `24` test vectors = **`109,920` checks — `0` crashes, `0` mismatches** (after fixing 5 discovered fail-open bugs: FEAT_MTE `op1=0b011`, `SP`/`WSP` in `addsub_imm`/`addsub_ext`/`logic_imm`, `x18..x30` callee-saved clobbers, and 32-bit `rev64`/bitfield/`extr` bounds).
 - **128-Bit NEON (`verifier/neon_lifter.py`):** `121` instruction templates × `32` vector states = **`3,872` checks — `0` crashes, `0` mismatches**.
 - **Bounded Memory (`verifier/mem_lifter.py`):** `13` kernel templates × `16` buffer states = **`208` checks — `0` crashes, `0` mismatches** (`ldursh` fails closed cleanly).
-- **Studio Browser Prover (`studio/src/engine/z3Prover.ts`):** `24/24` Node + Z3-Wasm regression checks passing (`eval/check_studio_soundness.mjs`), locking in all 9 fixed unallocated-encoding / bitmask / carry-flag decoder bugs.
+- **Studio Browser Prover (`studio/src/engine/z3Prover.ts`):** `31/31` Node + Z3-Wasm regression checks passing (`eval/check_studio_soundness.mjs`), locking in all 9 fixed unallocated-encoding / bitmask / carry-flag decoder bugs plus `loop_ind` (`K=8` RO `x2` table & `K=24` `eor3.16b`) and `region` (`rax1.2d` + `bcax.16b`) proofs and counterexamples.
 - **Independent Dual-Solver `--strict-cert` Audit (`Z3 + Bitwuzla 0.11.0`, `runs/dual_solver_cert_audit.json`):** **`125/125` (`100.0%`)** independently confirmed `UNSAT` by non-Z3 solver `bitwuzla 0.11.0` (plus **`9/9` (`100%`)** browser Studio `.smt2` exports):
   - `99/99` macOS & Apple Clang superopt wins (`78/78` scalar `QF_BV` + `21/21` NEON `QF_BV`/`QF_BVFP`, `4.04s` total)
   - `12/12` Wave-2 upstream cryptography wins (`libsodium`, `secp256k1`, `Mbed-TLS`, `1.33s` total)
@@ -157,7 +157,26 @@ Built directly from unmodified upstream release archives/git repositories (`make
 - **Evaluation Harness, Failure Detectors & Verified Brevity/CT DPO (`eval/failure_detectors.py`, `autoresearch/run_experiment.py`, `pipeline/build_verified_dpo.py`, `autoresearch/grpo_shaping.py`, `mlx_compiler/train_verified_dpo_mlx.py`):**
   - Deterministic model-vs-harness-vs-oracle failure attribution (`ppv@pi0 × coverage`) across `757` Best-of-16 traces, atomic experiment runner with formal/CT backpressure checks and MAD noise guard, and solved-only GRPO brevity shaping.
   - **Zero-leakage Z3-verified DPO dataset (`pipeline/build_verified_dpo.py`):** **`555` Z3-proved both-correct preference pairs** (`514` train + `41` grouped val; `0` overlap with `val`/`test`/`test_dsc` by `id`, `arm64_hex`, or `x86_64_hex`; `390` `strict_shorter_bytes` + `165` `ct_hardening` branched-vs-CT scalar pairs unlocked by `touched_mem` in `verifier/mem_lifter.py`).
-  - **Local Apple Silicon MLX Verified-DPO (`exp90`, `mlx_compiler/train_verified_dpo_mlx.py`):** fp32 LoRA upcasting + grad-clip `1.0` + RPO anchoring (`nll_weight=0.50`, `beta=0.25`, `lr=5e-6`, task-pure `x86_to_arm64`) lifts held-out grouped DPO preference accuracy `0.0% → 100.0%` (`margin +4.45`, `loss 0.693 → 0.271`) while holding greedy Z3 functional `val` pass@1 (`0.2083`, `8.8B` avg, `100%` CT) with zero collapse (vs. unanchored `nll_weight=0.05` DPO which collapsed greedy Z3 `test` pass@1 from `9/24 → 3/24`, automatically caught by `run_experiment.py --metric val_gated_score`). Also wired as Stage 2.5 (`DPOTrainer`, `ANC_DPO_DATA`) in `autoresearch/train.py` for remote GPU runs (`autoresearch/run_exp90_dpo_grpo.sh`).
+  - **Local Apple Silicon MLX Verified-DPO (`exp90`, `mlx_compiler/train_verified_dpo_mlx.py`):** fp32 LoRA upcasting + grad-clip `1.0` + RPO anchoring (`nll_weight=0.50`, `beta=0.25`, `lr=5e-6`, task-pure `x86_to_arm64`) lifts held-out grouped DPO preference accuracy `0.0% → 100.0%` (`margin +4.45`, `loss 0.693 → 0.271`) while holding greedy Z3 functional `val` pass@1 (`0.2083`, `8.8B` avg, `100%` CT) with zero collapse (vs. unanchored `nll_weight=0.05` DPO which collapsed greedy Z3 `test` pass@1 from `9/24 → 3/24`, automatically caught by `run_experiment.py --metric val_gated_score`). Also wired as Stage 2.5 (`DPOTrainer`, `ANC_DPO_DATA`) in `autoresearch/train.py` for remote GPU runs (`autoresearch/run_exp90_dpo_grpo.sh`, `colab/run_exp90_colab.py`).
+
+### 6. Paired Alternating AB/BA Apple Silicon M1 Cycle-Benchmark Suite (`eval/bench_m1_crypto_suite.py`, `runs/m1_crypto_interleaved_bench.json`)
+Measured natively on Apple Silicon M1 (`MAP_JIT`) via `bench_mem64_interleaved_gate` (`20` paired alternating AB/BA rounds per kernel, `12.5k–100k` iterations/round, `2,000`-resample bootstrap 95% confidence intervals, `13/13` live bit-exact outputs verified):
+
+| Kernel | Orig → Opt Size | Delta | Z3 Proof | Orig → Opt Median (ns) | **M1 Speedup (95% CI)** | Verdict |
+|---|---:|---:|---|---:|---:|---|
+| **`Monocypher 4.0.2 (-O2) :: _crypto_aead_init_ietf`** | `336B → 36B` | `-89.3%` | `mem64` (`2^512`) | `20.97 → 2.91` | **`7.19×`** `[7.16, 7.35]` | `CONFIRMED_M1_WIN` |
+| **`Monocypher 4.0.2 (-O2) :: _crypto_aead_init_djb`** | `328B → 28B` | `-91.5%` | `mem64` (`2^512`) | `20.85 → 2.91` | **`7.17×`** `[7.08, 7.47]` | `CONFIRMED_M1_WIN` |
+| **`Monocypher 4.0.2 (-O2) :: _crypto_eddsa_trim_scalar`** | `280B → 32B` | `-88.6%` | `mem64` (`2^512`) | `17.04 → 2.91` | **`5.90×`** `[5.83, 6.60]` | `CONFIRMED_M1_WIN` |
+| **`FEAT_SHA3 :: 16-Round XAR Loop (xar.2d)`** | `72B → 48B` | `-33.3%` | `loop_ind` (`K=16`) | `111.73 → 39.25` | **`2.84×`** `[2.73, 2.85]` | `CONFIRMED_M1_WIN` |
+| **`Monocypher 4.0.2 (-O2) :: _fe_cswap`** | `384B → 92B` | `-76.0%` | `mem64` (`2^512`) | `14.06 → 6.91` | **`2.04×`** `[2.04, 2.05]` | `CONFIRMED_M1_WIN` |
+| **`FEAT_SHA3 :: 24-Round ARX Loop (eor3.16b)`** | `56B → 48B` | `-14.3%` | `loop_ind` (`K=24`) | `80.51 → 54.55` | **`1.48×`** `[1.41, 1.48]` | `CONFIRMED_M1_WIN` |
+| **`TweetNaCl (-O2) :: _crypto_verify_32_tweet`** | `88B → 40B` | `-54.5%` | `mem64` (`2^512`) | `1.69 → 1.16` | **`1.46×`** `[1.42, 1.46]` | `CONFIRMED_M1_WIN` |
+| **`Monocypher 4.0.2 (-O2) :: _chacha20_rounds`** | `472B → 464B` | `-1.7%` | `loop_ind` (`K=10`) | `215.60 → 164.01` | **`1.31×`** `[1.30, 1.34]` | `CONFIRMED_M1_WIN` |
+| **`FEAT_SHA3 :: Keccak theta+chi (rax1.2d + bcax.16b)`** | `60B → 36B` | `-40.0%` | `mem64` (`2^512`) | `1.35 → 1.09` | **`1.24×`** `[1.24, 1.24]` | `CONFIRMED_M1_WIN` |
+| **`Monocypher 4.0.2 (-O2) :: _crypto_verify64`** | `76B → 64B` | `-15.8%` | `mem64` (`2^512`) | `4.36 → 3.76` | **`1.16×`** `[1.16, 1.17]` | `CONFIRMED_M1_WIN` |
+| **`Monocypher 4.0.2 (-O2) :: _crypto_verify32`** | `52B → 40B` | `-23.1%` | `mem64` (`2^512`) | `3.22 → 2.91` | **`1.10×`** `[1.01, 1.13]` | `TIE_OR_SIZE_ONLY` |
+| **`TweetNaCl (-O2) :: _crypto_verify_16_tweet`** | `60B → 32B` | `-46.7%` | `mem64` (`2^512`) | `1.26 → 1.16` | **`1.08×`** `[1.08, 1.08]` | `CONFIRMED_M1_WIN` |
+| **`Monocypher 4.0.2 (-O2) :: _crypto_verify16`** | `40B → 32B` | `-20.0%` | `mem64` (`2^512`) | `3.02 → 2.91` | **`1.04×`** `[1.04, 1.04]` | `CONFIRMED_M1_WIN` |
 
 ---
 

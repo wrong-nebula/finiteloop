@@ -902,6 +902,7 @@ def bench_mem64_interleaved_gate(
     bench_iters: int = 100000,
     min_speedup: float = 0.98,
     in_rw: bool = False,
+    x2_is_buf: bool = False,
 ) -> dict[str, Any]:
     """Paired alternating (AB/BA) Apple Silicon microbenchmark gate for mem64 symbols.
 
@@ -934,6 +935,7 @@ def bench_mem64_interleaved_gate(
                     bench_iters=bench_iters,
                     return_outputs=(r == 0),
                     in_rw=in_rw,
+                    x2_is_buf=x2_is_buf,
                 )
                 if not res.ok:
                     return {
@@ -951,13 +953,15 @@ def bench_mem64_interleaved_gate(
                 outputs_match = False
         orig_med = statistics.median(orig_samples)
         opt_med = statistics.median(opt_samples)
-        speedup = (orig_med / opt_med) if opt_med > 0 else 1.0
+        ratios = [round(o / p, 4) for o, p in zip(orig_samples, opt_samples) if p > 0]
+        speedup = statistics.median(ratios) if ratios else ((orig_med / opt_med) if opt_med > 0 else 1.0)
         return {
             "passed": bool(outputs_match and speedup >= min_speedup),
             "outputs_match": outputs_match,
             "orig_median_ns": round(orig_med, 3),
             "opt_median_ns": round(opt_med, 3),
             "speedup": round(speedup, 4),
+            "ratios": ratios,
             "min_speedup": min_speedup,
             "rounds": rounds,
         }

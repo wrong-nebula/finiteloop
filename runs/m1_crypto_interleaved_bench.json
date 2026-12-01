@@ -1,0 +1,268 @@
+{
+  "schema": "finiteloop-m1-interleaved-bench-v1",
+  "platform": "macOS-15.6.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "rounds": 20,
+  "results": [
+    {
+      "name": "Monocypher 4.0.2 (-O2) :: _crypto_verify16",
+      "category": "upstream_clang_o2_leaf",
+      "in_rw": false,
+      "orig_bytes": 40,
+      "opt_bytes": 32,
+      "size_delta_pct": -20.0,
+      "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 100000,
+      "orig_median_ns": 3.023,
+      "opt_median_ns": 2.908,
+      "median_speedup": 1.0393,
+      "ci95": [
+        1.0387,
+        1.04
+      ],
+      "verdict": "CONFIRMED_M1_WIN"
+    },
+    {
+      "name": "Monocypher 4.0.2 (-O2) :: _crypto_verify32",
+      "category": "upstream_clang_o2_leaf",
+      "in_rw": false,
+      "orig_bytes": 52,
+      "opt_bytes": 40,
+      "size_delta_pct": -23.1,
+      "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 100000,
+      "orig_median_ns": 3.217,
+      "opt_median_ns": 2.908,
+      "median_speedup": 1.0986,
+      "ci95": [
+        1.0135,
+        1.1268
+      ],
+      "verdict": "TIE_OR_SIZE_ONLY"
+    },
+    {
+      "name": "Monocypher 4.0.2 (-O2) :: _crypto_verify64",
+      "category": "upstream_clang_o2_leaf",
+      "in_rw": false,
+      "orig_bytes": 76,
+      "opt_bytes": 64,
+      "size_delta_pct": -15.8,
+      "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 100000,
+      "orig_median_ns": 4.361,
+      "opt_median_ns": 3.755,
+      "median_speedup": 1.1614,
+      "ci95": [
+        1.1612,
+        1.1714
+      ],
+      "verdict": "CONFIRMED_M1_WIN"
+    },
+    {
+      "name": "Monocypher 4.0.2 (-O2) :: _chacha20_rounds",
+      "category": "upstream_clang_o2_leaf",
+      "in_rw": true,
+      "orig_bytes": 472,
+      "opt_bytes": 464,
+      "size_delta_pct": -1.7,
+      "z3_status": "proved_mem64_loop_induction_k10_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 25000,
+      "orig_median_ns": 215.601,
+      "opt_median_ns": 164.01,
+      "median_speedup": 1.311,
+      "ci95": [
+        1.3016,
+        1.3397
+      ],
+      "verdict": "CONFIRMED_M1_WIN"
+    },
+    {
+      "name": "Monocypher 4.0.2 (-O2) :: _crypto_eddsa_trim_scalar",
+      "category": "upstream_clang_o2_leaf",
+      "in_rw": true,
+      "orig_bytes": 280,
+      "opt_bytes": 32,
+      "size_delta_pct": -88.6,
+      "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 25000,
+      "orig_median_ns": 17.038,
+      "opt_median_ns": 2.912,
+      "median_speedup": 5.8956,
+      "ci95": [
+        5.8301,
+        6.5995
+      ],
+      "verdict": "CONFIRMED_M1_WIN"
+    },
+    {
+      "name": "Monocypher 4.0.2 (-O2) :: _crypto_aead_init_djb",
+      "category": "upstream_clang_o2_leaf",
+      "in_rw": true,
+      "orig_bytes": 328,
+      "opt_bytes": 28,
+      "size_delta_pct": -91.5,
+      "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 25000,
+      "orig_median_ns": 20.853,
+      "opt_median_ns": 2.908,
+      "median_speedup": 7.1703,
+      "ci95": [
+        7.0785,
+        7.4713
+      ],
+      "verdict": "CONFIRMED_M1_WIN"
+    },
+    {
+      "name": "Monocypher 4.0.2 (-O2) :: _crypto_aead_init_ietf",
+      "category": "upstream_clang_o2_leaf",
+      "in_rw": true,
+      "orig_bytes": 336,
+      "opt_bytes": 36,
+      "size_delta_pct": -89.3,
+      "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 25000,
+      "orig_median_ns": 20.966,
+      "opt_median_ns": 2.91,
+      "median_speedup": 7.1912,
+      "ci95": [
+        7.1571,
+        7.3462
+      ],
+      "verdict": "CONFIRMED_M1_WIN"
+    },
+    {
+      "name": "Monocypher 4.0.2 (-O2) :: _fe_cswap",
+      "category": "upstream_clang_o2_leaf",
+      "in_rw": true,
+      "orig_bytes": 384,
+      "opt_bytes": 92,
+      "size_delta_pct": -76.0,
+      "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 25000,
+      "orig_median_ns": 14.061,
+      "opt_median_ns": 6.905,
+      "median_speedup": 2.0415,
+      "ci95": [
+        2.0364,
+        2.0493
+      ],
+      "verdict": "CONFIRMED_M1_WIN"
+    },
+    {
+      "name": "TweetNaCl (-O2) :: _crypto_verify_16_tweet",
+      "category": "upstream_clang_o2_leaf",
+      "in_rw": false,
+      "orig_bytes": 60,
+      "opt_bytes": 32,
+      "size_delta_pct": -46.7,
+      "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 100000,
+      "orig_median_ns": 1.255,
+      "opt_median_ns": 1.158,
+      "median_speedup": 1.0835,
+      "ci95": [
+        1.0831,
+        1.0837
+      ],
+      "verdict": "CONFIRMED_M1_WIN"
+    },
+    {
+      "name": "TweetNaCl (-O2) :: _crypto_verify_32_tweet",
+      "category": "upstream_clang_o2_leaf",
+      "in_rw": false,
+      "orig_bytes": 88,
+      "opt_bytes": 40,
+      "size_delta_pct": -54.5,
+      "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 100000,
+      "orig_median_ns": 1.688,
+      "opt_median_ns": 1.158,
+      "median_speedup": 1.4575,
+      "ci95": [
+        1.4228,
+        1.4586
+      ],
+      "verdict": "CONFIRMED_M1_WIN"
+    },
+    {
+      "name": "FEAT_SHA3 :: Keccak theta+chi (rax1.2d + bcax.16b)",
+      "category": "feat_sha3_kernel",
+      "in_rw": false,
+      "orig_bytes": 60,
+      "opt_bytes": 36,
+      "size_delta_pct": -40.0,
+      "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 100000,
+      "orig_median_ns": 1.353,
+      "opt_median_ns": 1.088,
+      "median_speedup": 1.2438,
+      "ci95": [
+        1.242,
+        1.2447
+      ],
+      "verdict": "CONFIRMED_M1_WIN"
+    },
+    {
+      "name": "FEAT_SHA3 :: 24-Round ARX Loop (eor3.16b, O(1) loop-ind)",
+      "category": "feat_sha3_kernel",
+      "in_rw": false,
+      "orig_bytes": 56,
+      "opt_bytes": 48,
+      "size_delta_pct": -14.3,
+      "z3_status": "proved_mem64_loop_induction_k24_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 12500,
+      "orig_median_ns": 80.51,
+      "opt_median_ns": 54.55,
+      "median_speedup": 1.4754,
+      "ci95": [
+        1.4081,
+        1.48
+      ],
+      "verdict": "CONFIRMED_M1_WIN"
+    },
+    {
+      "name": "FEAT_SHA3 :: 16-Round XAR Loop (xar.2d, O(1) loop-ind)",
+      "category": "feat_sha3_kernel",
+      "in_rw": false,
+      "orig_bytes": 72,
+      "opt_bytes": 48,
+      "size_delta_pct": -33.3,
+      "z3_status": "proved_mem64_loop_induction_k16_all_2_512",
+      "outputs_match": true,
+      "rounds": 20,
+      "bench_iters": 12500,
+      "orig_median_ns": 111.727,
+      "opt_median_ns": 39.252,
+      "median_speedup": 2.8395,
+      "ci95": [
+        2.7282,
+        2.8493
+      ],
+      "verdict": "CONFIRMED_M1_WIN"
+    }
+  ]
+}
