@@ -747,6 +747,184 @@ _MEM64_RW_CANDIDATES_ASM: list[tuple[str, str]] = [
         ret
         """,
     ),
+    (
+        "chacha20_rounds_scalar_zerostack_4way",
+        """
+        ldp w2, w3, [x1]
+        ldp w4, w5, [x1, #8]
+        ldp w6, w7, [x1, #16]
+        ldp w8, w9, [x1, #24]
+        ldp w10, w11, [x1, #32]
+        ldp w12, w13, [x1, #40]
+        ldp w14, w15, [x1, #48]
+        ldp w16, w1, [x1, #56]
+        mov w17, #10
+1:
+        add w2, w2, w6
+        add w3, w3, w7
+        add w4, w4, w8
+        add w5, w5, w9
+        eor w14, w14, w2
+        eor w15, w15, w3
+        eor w16, w16, w4
+        eor w1, w1, w5
+        ror w14, w14, #16
+        ror w15, w15, #16
+        ror w16, w16, #16
+        ror w1, w1, #16
+        add w10, w10, w14
+        add w11, w11, w15
+        add w12, w12, w16
+        add w13, w13, w1
+        eor w6, w6, w10
+        eor w7, w7, w11
+        eor w8, w8, w12
+        eor w9, w9, w13
+        ror w6, w6, #20
+        ror w7, w7, #20
+        ror w8, w8, #20
+        ror w9, w9, #20
+        add w2, w2, w6
+        add w3, w3, w7
+        add w4, w4, w8
+        add w5, w5, w9
+        eor w14, w14, w2
+        eor w15, w15, w3
+        eor w16, w16, w4
+        eor w1, w1, w5
+        ror w14, w14, #24
+        ror w15, w15, #24
+        ror w16, w16, #24
+        ror w1, w1, #24
+        add w10, w10, w14
+        add w11, w11, w15
+        add w12, w12, w16
+        add w13, w13, w1
+        eor w6, w6, w10
+        eor w7, w7, w11
+        eor w8, w8, w12
+        eor w9, w9, w13
+        ror w6, w6, #25
+        ror w7, w7, #25
+        ror w8, w8, #25
+        ror w9, w9, #25
+
+        add w2, w2, w7
+        add w3, w3, w8
+        add w4, w4, w9
+        add w5, w5, w6
+        eor w1, w1, w2
+        eor w14, w14, w3
+        eor w15, w15, w4
+        eor w16, w16, w5
+        ror w1, w1, #16
+        ror w14, w14, #16
+        ror w15, w15, #16
+        ror w16, w16, #16
+        add w12, w12, w1
+        add w13, w13, w14
+        add w10, w10, w15
+        add w11, w11, w16
+        eor w7, w7, w12
+        eor w8, w8, w13
+        eor w9, w9, w10
+        eor w6, w6, w11
+        ror w7, w7, #20
+        ror w8, w8, #20
+        ror w9, w9, #20
+        ror w6, w6, #20
+        add w2, w2, w7
+        add w3, w3, w8
+        add w4, w4, w9
+        add w5, w5, w6
+        eor w1, w1, w2
+        eor w14, w14, w3
+        eor w15, w15, w4
+        eor w16, w16, w5
+        ror w1, w1, #24
+        ror w14, w14, #24
+        ror w15, w15, #24
+        ror w16, w16, #24
+        add w12, w12, w1
+        add w13, w13, w14
+        add w10, w10, w15
+        add w11, w11, w16
+        eor w7, w7, w12
+        eor w8, w8, w13
+        eor w9, w9, w10
+        eor w6, w6, w11
+        ror w7, w7, #25
+        ror w8, w8, #25
+        ror w9, w9, #25
+        ror w6, w6, #25
+
+        subs w17, w17, #1
+        b.ne 1b
+        stp w2, w3, [x0]
+        stp w4, w5, [x0, #8]
+        stp w6, w7, [x0, #16]
+        stp w8, w9, [x0, #24]
+        stp w10, w11, [x0, #32]
+        stp w12, w13, [x0, #40]
+        stp w14, w15, [x0, #48]
+        stp w16, w1, [x0, #56]
+        ret
+        """,
+    ),
+    (
+        "chacha20_rounds_neon_loop",
+        """
+        ldp q0, q1, [x1]
+        ldp q2, q3, [x1, #32]
+        mov w8, #10
+1:
+        add.4s v0, v0, v1
+        eor.16b v3, v3, v0
+        rev32.8h v3, v3
+        add.4s v2, v2, v3
+        eor.16b v1, v1, v2
+        shl.4s v4, v1, #12
+        sri.4s v4, v1, #20
+        add.4s v0, v0, v4
+        eor.16b v3, v3, v0
+        shl.4s v5, v3, #8
+        sri.4s v5, v3, #24
+        add.4s v2, v2, v5
+        eor.16b v1, v4, v2
+        shl.4s v4, v1, #7
+        sri.4s v4, v1, #25
+
+        ext.16b v1, v4, v4, #4
+        ext.16b v2, v2, v2, #8
+        ext.16b v3, v5, v5, #12
+
+        add.4s v0, v0, v1
+        eor.16b v3, v3, v0
+        rev32.8h v3, v3
+        add.4s v2, v2, v3
+        eor.16b v1, v1, v2
+        shl.4s v4, v1, #12
+        sri.4s v4, v1, #20
+        add.4s v0, v0, v4
+        eor.16b v3, v3, v0
+        shl.4s v5, v3, #8
+        sri.4s v5, v3, #24
+        add.4s v2, v2, v5
+        eor.16b v1, v4, v2
+        shl.4s v4, v1, #7
+        sri.4s v4, v1, #25
+
+        ext.16b v1, v4, v4, #12
+        ext.16b v2, v2, v2, #8
+        ext.16b v3, v5, v5, #4
+
+        subs w8, w8, #1
+        b.ne 1b
+        stp q0, q1, [x0]
+        stp q2, q3, [x0, #32]
+        ret
+        """,
+    ),
 ]
 
 # 3-buffer (`x0` RW + `x1` RO + `x2` RO, `in_rw=True, x2_is_buf=True`) crypto primitives:

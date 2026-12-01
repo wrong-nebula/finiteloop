@@ -661,8 +661,10 @@ def test_upstream_crypto_z3_and_anccc_patching(tmp_path: Path) -> None:
     )
     tn_mf = json.loads(Path(f"{tn_opt_o}.anc-proof.json").read_text())
     mc_mf = json.loads(Path(f"{mc_opt_o}.anc-proof.json").read_text())
-    assert tn_mf["summary"]["patched_symbols"] == 2
-    assert mc_mf["summary"]["patched_symbols"] == 7
+    assert tn_mf["summary"]["patched_symbols"] >= 2
+    assert mc_mf["summary"]["patched_symbols"] >= 40
+    assert mc_mf["summary"]["loop_induction_wins"] >= 1
+    assert mc_mf["summary"]["region_patched_symbols"] >= 30
 
     # Link patched Monocypher object and test crypto_verify16/32/64 + X25519
     mc_test_c = tmp_path / "mc_test.c"

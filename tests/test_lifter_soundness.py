@@ -420,7 +420,7 @@ def test_elf64_aarch64_anccc_and_cleanroom_recheck(tmp_path: Path) -> None:
         rep = json.loads(chk.stdout)
         assert rep["verified"] is True
         assert rep["object_format"] == "elf64"
-        assert rep["summary"]["verified_modified_symbols"] == 7
+        assert rep["summary"]["verified_modified_symbols"] >= 35
 
         # Tamper 1 byte outside modified slots -> MUST reject fail-closed
         tampered = tmp_path / f"mc_{label}_tampered.o"

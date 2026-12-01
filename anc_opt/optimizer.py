@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from anc_opt.macho_rewriter import MachOSymbol, parse_macho_obj, patch_macho_obj
+from anc_opt.region_opt import optimize_symbol_regions
 from cryptogate.engine import audit_kernel, extract_obj_symbols
 from cryptogate.repair import (
     _get_mem64_bank,
@@ -312,6 +313,7 @@ def _optimize_mem64_symbol(
             "speedup_x": speedup,
             "welch_t": cert["layers"]["layer2_silicon_dudect"].get("welch_t"),
             "z3_status": cert["layers"]["layer3_z3_equiv"].get("status"),
+            "proof_method": cert["layers"]["layer3_z3_equiv"].get("proof_method", "bounded_unroll"),
             "certificate_sha256": cert["certificate_sha256"],
             "new_raw": cand_raw,
         }
@@ -643,9 +645,10 @@ def optimize_object_file(
     timeout_ms: int = 12000,
     neural: bool = False,
     neural_n: int = 4,
+    enable_regions: bool = True,
     manifest_out: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Scan, formally superoptimize + CT-harden, and rewrite an ARM64 Mach-O `.o` object file."""
+    """Scan, formally superoptimize + CT-harden, and rewrite an ARM64 Mach-O or ELF64 `.o` object file."""
     t0 = time.perf_counter()
     in_path = Path(in_obj)
     out_path = Path(out_obj)
@@ -654,6 +657,7 @@ def optimize_object_file(
     syms = parse_macho_obj(in_path)
     results: list[dict[str, Any]] = []
     patches: dict[str, bytes] = {}
+    has_reloc_safe_patches = False
 
     vecs = default_mem64_vectors(12)
     ext_pool = ExtendedVerifierPool(num_workers=1)
@@ -661,6 +665,14 @@ def optimize_object_file(
         for sym in syms:
             abi = classify_symbol_abi(sym)
             if abi == "skip":
+                if enable_regions:
+                    r_reg = optimize_symbol_regions(sym, timeout_ms=min(5000, timeout_ms))
+                    if r_reg.get("patched") and "new_raw" in r_reg:
+                        patches[sym.name] = r_reg.pop("new_raw")
+                        if sym.has_relocs:
+                            has_reloc_safe_patches = True
+                        results.append(r_reg)
+                        continue
                 results.append(
                     {
                         "symbol": sym.name,
@@ -709,17 +721,28 @@ def optimize_object_file(
                     neural_n=neural_n,
                 )
 
+            if not r.get("patched") and enable_regions:
+                r_reg = optimize_symbol_regions(sym, timeout_ms=min(5000, timeout_ms))
+                if r_reg.get("patched") and "new_raw" in r_reg:
+                    r = r_reg
+
             if r.get("patched") and "new_raw" in r:
                 patches[sym.name] = r.pop("new_raw")
+                if sym.has_relocs:
+                    has_reloc_safe_patches = True
             results.append(r)
     finally:
         ext_pool.close()
 
-    applied = patch_macho_obj(in_path, out_path, patches)
+    applied = patch_macho_obj(in_path, out_path, patches, allow_reloc_safe=has_reloc_safe_patches)
     out_sha256 = hashlib.sha256(out_path.read_bytes()).hexdigest()
 
     n_patched = len(patches)
     n_ct_repaired = sum(1 for r in results if r.get("reason") == "ct_leak_repaired")
+    n_region_patched = sum(1 for r in results if r.get("patched") and r.get("abi") == "region")
+    n_regions_total = sum(int(r.get("regions_patched", 0)) for r in results if r.get("patched") and r.get("abi") == "region")
+    n_region_insns = sum(int(r.get("insns_eliminated", 0)) for r in results if r.get("patched") and r.get("abi") == "region")
+    n_loop_ind = sum(1 for r in results if r.get("patched") and r.get("proof_method") == "lockstep_loop_induction")
     n_superopt = sum(1 for r in results if r.get("patched") and r.get("reason") != "ct_leak_repaired")
     bytes_saved = sum(max(0, r["orig_bytes"] - r.get("new_bytes", r["orig_bytes"])) for r in results if r.get("patched"))
 
@@ -732,6 +755,7 @@ def optimize_object_file(
             "hardware_dudect_executed": bool(run_dudect),
             "z3_smt_proved": True,
             "neural_enabled": bool(neural),
+            "regions_enabled": bool(enable_regions),
         },
         "in_obj": str(in_path),
         "out_obj": str(out_path),
@@ -742,6 +766,10 @@ def optimize_object_file(
             "patched_symbols": n_patched,
             "ct_leaks_repaired": n_ct_repaired,
             "superopt_wins": n_superopt,
+            "loop_induction_wins": n_loop_ind,
+            "region_patched_symbols": n_region_patched,
+            "regions_patched": n_regions_total,
+            "region_insns_eliminated": n_region_insns,
             "active_code_bytes_saved": bytes_saved,
             "dudect_enabled": run_dudect,
             "neural_enabled": neural,

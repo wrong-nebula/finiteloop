@@ -497,6 +497,10 @@ def _eval_mem64_paths(
     in_rw: bool = False,
     aux_bytes: list[Any] | None = None,
     init_x_override: list[Any] | None = None,
+    init_v_override: list[Any] | None = None,
+    init_flags_override: tuple[Any, Any, Any, Any] | None = None,
+    init_stack_override: list[Any] | None = None,
+    allow_fallthrough: bool = False,
 ) -> dict[str, Any]:
     """Symbolically execute bounded-memory + bounded-loop ARM64 machine code."""
     dis = disassemble_with_addrs(raw)
@@ -505,9 +509,12 @@ def _eval_mem64_paths(
     addr_to_idx = {a: i for i, (a, _) in enumerate(dis)}
 
     if init_x_override is not None:
-        init_x: list[Any] = list(init_x_override) + [
-            z3.BitVec(f"{uninit_tag}_x{i}", 64) for i in range(len(init_x_override), 31)
-        ] + [_bv(0, 64), _bv(SP_TOP, 64)]
+        if len(init_x_override) == 33:
+            init_x = list(init_x_override)
+        else:
+            init_x = list(init_x_override) + [
+                z3.BitVec(f"{uninit_tag}_x{i}", 64) for i in range(len(init_x_override), 31)
+            ] + [_bv(0, 64), _bv(SP_TOP, 64)]
     else:
         init_x = [
             _bv(IN_BASE, 64),
@@ -515,17 +522,32 @@ def _eval_mem64_paths(
             x2_sym,
             x3_sym,
         ] + [z3.BitVec(f"{uninit_tag}_x{i}", 64) for i in range(4, 31)] + [_bv(0, 64), _bv(SP_TOP, 64)]
-    init_v: list[Any] = [z3.BitVec(f"{uninit_tag}_v{i}", 128) for i in range(32)]
-    init_stack: list[Any] = [z3.BitVec(f"{uninit_tag}_sp{i}", 8) for i in range(SP_SIZE)]
+    init_v: list[Any] = (
+        list(init_v_override)
+        if init_v_override is not None
+        else [z3.BitVec(f"{uninit_tag}_v{i}", 128) for i in range(32)]
+    )
+    init_stack: list[Any] = (
+        list(init_stack_override)
+        if init_stack_override is not None
+        else [z3.BitVec(f"{uninit_tag}_sp{i}", 8) for i in range(SP_SIZE)]
+    )
+    if init_flags_override is not None:
+        fn0, fz0, fc0, fv0 = init_flags_override
+    else:
+        fn0 = z3.Bool(f"{uninit_tag}_N")
+        fz0 = z3.Bool(f"{uninit_tag}_Z")
+        fc0 = z3.Bool(f"{uninit_tag}_C")
+        fv0 = z3.Bool(f"{uninit_tag}_V")
 
     root_st = _SymState(
         pc=0,
         x=init_x,
         v=init_v,
-        flag_n=z3.Bool(f"{uninit_tag}_N"),
-        flag_z=z3.Bool(f"{uninit_tag}_Z"),
-        flag_c=z3.Bool(f"{uninit_tag}_C"),
-        flag_v=z3.Bool(f"{uninit_tag}_V"),
+        flag_n=fn0,
+        flag_z=fz0,
+        flag_c=fc0,
+        flag_v=fv0,
         in_bytes=list(in_bytes),
         out_bytes=list(out_init),
         out_arr=None,
@@ -640,6 +662,9 @@ def _eval_mem64_paths(
     while worklist:
         st = worklist.pop()
         while True:
+            if st.pc == len(dis) and allow_fallthrough:
+                finished.append(st)
+                break
             if st.pc < 0 or st.pc >= len(dis):
                 raise ValueError(f"PC out of bounds: {st.pc}")
             if st.steps >= max_steps:
@@ -828,6 +853,32 @@ def _eval_mem64_paths(
             # ---- NEON VECTOR OPS (with dot suffix e.g. `eor.16b`, `xar.2d`, `umaxv.16b`) ----
             if "." in raw_mnem:
                 mnem, arr = raw_mnem.split(".", 1)
+                if mnem in ("mov", "ins") and arr in ("b", "h", "s", "d"):
+                    w = {"b": 8, "h": 16, "s": 32, "d": 64}[arr]
+                    cnt = 128 // w
+                    t0, t1 = ops[0].strip().lower(), ops[1].strip().lower()
+                    if t0.startswith("v") and t1.startswith(("w", "x")):
+                        vd, _, lane_d = _parse_vreg(t0)
+                        rn, _ = _parse_gpreg(t1)
+                        lanes = _lanes(st.v[vd], cnt, w)
+                        lanes[lane_d or 0] = z3.Extract(w - 1, 0, get_x(st, rn, 64))
+                        st.v[vd] = _pack(lanes)
+                    elif t0.startswith(("w", "x")) and t1.startswith("v"):
+                        rd, bits = _parse_gpreg(t0)
+                        vn, _, lane_n = _parse_vreg(t1)
+                        lane = _lanes(st.v[vn], cnt, w)[lane_n or 0]
+                        set_x(st, rd, z3.ZeroExt(bits - w, lane) if bits > w else z3.Extract(bits - 1, 0, lane), bits)
+                    elif t0.startswith("v") and t1.startswith("v"):
+                        vd, _, lane_d = _parse_vreg(t0)
+                        vn, _, lane_n = _parse_vreg(t1)
+                        lanes_d = _lanes(st.v[vd], cnt, w)
+                        lanes_n = _lanes(st.v[vn], cnt, w)
+                        lanes_d[lane_d or 0] = lanes_n[lane_n or 0]
+                        st.v[vd] = _pack(lanes_d)
+                    else:
+                        raise NotImplementedError(f"Unsupported NEON lane mov/ins: `{insn}`")
+                    st.pc += 1
+                    continue
                 if mnem in ("bsl", "bit", "bif"):
                     vd, _, _ = _parse_vreg(ops[0])
                     vn, _, _ = _parse_vreg(ops[1])

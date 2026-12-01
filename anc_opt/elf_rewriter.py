@@ -235,6 +235,8 @@ def patch_elf_obj(
     in_obj: Path | str,
     out_obj: Path | str,
     patches: dict[str, bytes],
+    *,
+    allow_reloc_safe: bool = False,
 ) -> dict[str, dict[str, int]]:
     """Patch verified ARM64 replacements in-place into a copy of ELF `in_obj` -> `out_obj`."""
     in_path = Path(in_obj)
@@ -248,7 +250,20 @@ def patch_elf_obj(
             raise KeyError(f"Symbol `{sym_name}` not found in {in_path}")
         sym = syms[sym_name]
         if sym.has_relocs:
-            raise ValueError(f"Refusing to patch `{sym_name}`: contains relocations at {sym.reloc_offsets}")
+            if not allow_reloc_safe:
+                raise ValueError(f"Refusing to patch `{sym_name}`: contains relocations at {sym.reloc_offsets}")
+            if len(new_raw) != len(sym.raw):
+                raise ValueError(
+                    f"Refusing reloc-safe patch for `{sym_name}`: length changed ({len(sym.raw)}B -> {len(new_raw)}B)"
+                )
+            for r_off in sym.reloc_offsets:
+                rel = (r_off - sym.text_off) & ~3
+                if rel < 0 or rel + 4 > len(sym.raw):
+                    raise ValueError(f"Relocation offset 0x{r_off:x} out of bounds for `{sym_name}`")
+                if new_raw[rel : rel + 4] != sym.raw[rel : rel + 4]:
+                    raise ValueError(
+                        f"Refusing reloc-safe patch for `{sym_name}`: relocation word at +0x{rel:x} was modified"
+                    )
         if not new_raw or len(new_raw) % 4 != 0:
             raise ValueError(f"Replacement for `{sym_name}` has invalid ARM64 length: {len(new_raw)}B")
         if len(new_raw) > sym.slot_bytes:

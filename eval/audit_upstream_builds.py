@@ -91,6 +91,8 @@ def _recheck_patched_objects(repo_dir: Path) -> tuple[list[dict[str, Any]], int,
                     "opt_bytes": nb,
                     "verified": bool(m.get("verified")),
                     "ct_static": bool(m.get("ct_static")),
+                    "z3_status": m.get("z3_status"),
+                    "regions_verified": m.get("regions_verified"),
                     "cert_status": (m.get("smt2_cert") or {}).get("status"),
                 }
             )

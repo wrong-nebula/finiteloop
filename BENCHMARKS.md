@@ -135,16 +135,25 @@ Built directly from unmodified upstream C sources in `third_party_crypto/`, veri
 | **`tiny-AES-c` (`aes.c`)** | `12` | `0/0` (byte-for-byte invariant) | `10` relocs/calls, `2` eligible leaves no win | **100% bit-identical** (FIPS-197 ECB + CBC) |
 
 ### 4. Full Upstream Repo Builds & Official Test Suites under `CC=./anc-cc` (`eval/audit_upstream_builds.py`, `runs/upstream_full_builds_audit.json`)
-Built directly from unmodified upstream release archives/git repositories (`make` / `./configure && make` with `CC=./anc-cc`), executing each project's official upstream test suite and verifying every patched `.o` via clean-room `verifier/recheck_obj.py --require-ct --strict-cert` (`Z3 + Bitwuzla 0.11.0`):
+Built directly from unmodified upstream release archives/git repositories (`make` / `./configure && make` with `CC=./anc-cc`), combining **Leaf `mem64` Superopt + Sound Lockstep Loop Induction + Reloc-Safe Intra-Function Region Superopt**, executing each project's official upstream test suite, and verifying every patched `.o` via clean-room `verifier/recheck_obj.py --require-ct --strict-cert` (`Z3 + Bitwuzla 0.11.0`):
 
 | Upstream Project | Ref | Build & Test Command | `.o` Compiled | Auto-Patched Symbols | Clean-Room Strict Cert | Official Test Suite |
 |---|---|---|---:|---:|---|---|
-| **`LoupVaillant/Monocypher`** | `4.0.2` | `make CC=./anc-cc CFLAGS='-O2 -Wall -Wextra -std=c99' static-library test` | `4` | **`7/7`** (`-1132B` in `lib/monocypher.o`) | **`7/7` `dual_solver_unsat_confirmed`** (`ct_static=True`) | **`All tests OK!`** |
-| **`jedisct1/libsodium`** | `1.0.20-RELEASE` | `./configure CC=./anc-cc CFLAGS=-O2 --disable-shared && make -j2 check` | `195` | **`3/3`** (`-140B` in `libsodium_la-verify.o`) | **`3/3` `dual_solver_unsat_confirmed`** (`ct_static=True`) | **`80/80 PASS` (`0 FAIL`)** |
-| **`bitcoin-core/secp256k1`** | `v0.5.1` | `./configure CC=./anc-cc CFLAGS=-O2 --disable-shared && make -j2 && make check` | `8` | `0` (all internal `fe_*`/`scalar_*` inlined; `0` false patches) | **`VERIFIED`** | **`2/2 PASS`** (`tests` + `noverify_tests`) |
+| **`LoupVaillant/Monocypher`** | `4.0.2` | `make CC=./anc-cc CFLAGS='-O2 -Wall -Wextra -std=c99' static-library test` | `4` | **`41/41`** (`-12,864B` active in `lib/monocypher.o`: `7` leaf + `1` lockstep loop `_chacha20_rounds` + `33` reloc-safe region symbols) | **`41/41` `dual_solver_unsat_confirmed`** (`ct_static=True`) | **`All tests OK!`** |
+| **`jedisct1/libsodium`** | `1.0.20-RELEASE` | `./configure CC=./anc-cc CFLAGS=-O2 --disable-shared && make -j2 check` | `195` | **`10/10`** (`-276B` active across `6` `.o`s: `verify.o` + `aegis128l_soft.o` + `aegis256_soft.o` + `chacha20_ref.o` + tests) | **`10/10` `dual_solver_unsat_confirmed`** (`ct_static=True`) | **`80/80 PASS` (`0 FAIL`)** |
+| **`bitcoin-core/secp256k1`** | `v0.5.1` | `./configure CC=./anc-cc CFLAGS=-O2 --disable-shared && make -j2 && make check` | `8` | **`11/11`** (`-68B` active across `5` `.o`s: `libsecp256k1_la-secp256k1.o` `ellswift`, `schnorrsig_verify`, `modinv32`/`modinv64`) | **`11/11` `dual_solver_unsat_confirmed`** (`ct_static=True`) | **`2/2 PASS`** (`tests` + `noverify_tests`) |
 | **`kokke/tiny-AES-c`** | `master` | `make CC=./anc-cc LD=./anc-cc LDFLAGS=-O2 test.elf` (AES-128/192/256) | `2` | `0` (byte-for-byte invariant) | **`VERIFIED`** | **`3/3 PASS`** (NIST FIPS-197) |
 
-**Total:** **`209`** unmodified upstream `.o` objects compiled via `CC=./anc-cc`, **`10`** auto-patched symbols (`-1,272B`), **`10/10`** `Z3 + Bitwuzla` dual-solver `--require-ct --strict-cert` confirmed, **`4/4`** official upstream test suites green.
+**Total:** **`209`** unmodified upstream `.o` objects compiled via `CC=./anc-cc`, **`62`** auto-patched symbols (`-13,208B` active code, up from `10` / `-1,272B` leaf-only), **`62/62`** `Z3 + Bitwuzla 0.11.0` dual-solver `--require-ct --strict-cert` confirmed, **`4/4`** official upstream test suites green.
+
+### 5. Sound Lockstep Loop Induction & Reloc-Safe Intra-Function Region Superopt (`verifier/loop_induction.py`, `verifier/region_lifter.py`, `anc_opt/region_opt.py`)
+- **Lockstep Loop Induction (`_chacha20_rounds`, `K=10` double-rounds over all $2^{512}$ inputs):**
+  - **Zero-stack 4-way-interleaved scalar (`472B → 464B`, `0` stack spills):** **`1.11×` faster on native Apple M1** (`97.8 ns → 88.2 ns`), proved by Z3 in `1.18s` and confirmed `UNSAT` by Bitwuzla `--strict-cert` in `18.05ms`.
+  - **Cross-ISA scalar → NEON (`472B → 176B`, `-62.7%`):** Proved by Z3 + Bitwuzla `--strict-cert` (`208ms`); adversarial tests reject wrong trip counts (`K=9`), 1-bit rotation bugs, and hidden loop-carried state.
+- **Reloc-Safe Region Superopt (Mach-O + Linux ELF64 `-ffunction-sections`):**
+  - Unrestricted flat-memory `QF_ABV`/`QF_BV` equivalence (zero aliasing assumptions), conservative live-out analysis, in-place `nop`-padded rewrites leaving every relocation word and branch offset byte-invariant, and `<=96`-instruction chunking keeping Bitwuzla replay `~20ms`/hunk on large stack wipes.
+- **Evaluation Harness, Failure Detectors & Verified Brevity DPO (`eval/failure_detectors.py`, `autoresearch/run_experiment.py`, `pipeline/build_verified_dpo.py`, `autoresearch/grpo_shaping.py`):**
+  - Deterministic model-vs-harness-vs-oracle failure attribution (`ppv@pi0 × coverage`) across `757` Best-of-16 traces, atomic experiment runner with formal/CT backpressure checks and MAD noise guard, solved-only GRPO brevity shaping, and **`90` Z3 `2^384`-proved both-correct DPO preference pairs** (`data/verified_brevity_dpo.jsonl`).
 
 ---
 

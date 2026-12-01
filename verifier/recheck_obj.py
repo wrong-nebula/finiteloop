@@ -39,6 +39,10 @@ if str(ROOT) not in sys.path:
 from verifier.arm64_lifter import DEFAULT_Z3_RLIMIT, prove_arm64_equiv_z3  # noqa: E402
 from verifier.client import is_constant_time_arm64, is_pure_register_leaf_arm64  # noqa: E402
 from verifier.extended_client import is_safe_bounded_mem_arm64  # noqa: E402
+from verifier.loop_induction import (  # noqa: E402
+    extract_fixed_trip_loop,
+    prove_mem64_loop_inductive_equiv_z3,
+)
 from verifier.mem_lifter import (  # noqa: E402
     DEFAULT_MEM64_Z3_RLIMIT,
     analyze_mem64_z3,
@@ -48,6 +52,11 @@ from verifier.mem_lifter import (  # noqa: E402
 )
 from verifier.neon_client import is_pure_neon_leaf_arm64  # noqa: E402
 from verifier.neon_lifter import DEFAULT_NEON_Z3_RLIMIT, prove_neon_equiv_z3  # noqa: E402
+from verifier.region_lifter import (  # noqa: E402
+    compute_conservative_live_out,
+    find_region_barriers_and_targets,
+    prove_region_equiv_z3,
+)
 from verifier.smt_cert import replay_smt2_certificate  # noqa: E402
 from verifier.trust_boundary import get_assumptions_and_departures  # noqa: E402
 
@@ -480,6 +489,194 @@ def _check_static_ct(
     return False, "unsupported_abi"
 
 
+def _recheck_symbol_regions(
+    s1: CleanSymbol,
+    s2: CleanSymbol,
+    *,
+    require_ct: bool,
+    timeout_ms: int,
+    smt2_dir_path: Path | None,
+    secondary_solver: str,
+    strict_cert: bool,
+) -> dict[str, Any]:
+    """Clean-room straight-line region equivalence verification for reloc-bearing or non-leaf symbols."""
+    has_relocs = s1.has_relocs or s2.has_relocs
+    errors: list[str] = []
+
+    if len(s1.slot_raw) != len(s2.slot_raw) or (len(s1.slot_raw) % 4) != 0:
+        errors.append("region_slot_length_mismatch")
+    else:
+        n_insns = len(s1.slot_raw) // 4
+        dis1 = disassemble_with_addrs(s1.slot_raw)
+        dis2 = disassemble_with_addrs(s2.slot_raw)
+        if len(dis1) != n_insns or len(dis2) != n_insns:
+            errors.append("region_disasm_length_mismatch")
+        else:
+            reloc_rel = {r - s1.text_off for r in s1.reloc_offsets if 0 <= (r - s1.text_off) < len(s1.slot_raw)}
+            safe1, barriers1, targets1 = find_region_barriers_and_targets(dis1, reloc_rel)
+            safe2, barriers2, targets2 = find_region_barriers_and_targets(dis2, reloc_rel)
+            if not safe1 or not safe2:
+                errors.append("region_indirect_branch_forbidden")
+            if targets1 != targets2:
+                errors.append("region_branch_targets_changed")
+
+            # Compute exact maximal contiguous modified instruction hunks
+            hunks: list[tuple[int, int]] = []
+            i = 0
+            while i < n_insns:
+                if s1.slot_raw[i * 4 : i * 4 + 4] != s2.slot_raw[i * 4 : i * 4 + 4]:
+                    j = i + 1
+                    while j < n_insns and s1.slot_raw[j * 4 : j * 4 + 4] != s2.slot_raw[j * 4 : j * 4 + 4]:
+                        j += 1
+                    hunks.append((i, j))
+                    i = j
+                else:
+                    i += 1
+
+            if not hunks:
+                errors.append("region_no_diff_found")
+
+            all_barriers = barriers1 | barriers2
+            all_targets = targets1 | targets2
+            reloc_indices = {r // 4 for r in reloc_rel}
+            region_certs: list[dict[str, Any]] = []
+            active_insns_saved = 0
+            ct_ok = True
+            ct_why = "ok"
+
+            if not errors:
+                for h_idx, (h_start, h_end) in enumerate(hunks):
+                    for idx in range(h_start, h_end):
+                        if idx in reloc_indices:
+                            errors.append(f"reloc_instruction_modified:0x{idx * 4:x}")
+                        elif idx in all_barriers:
+                            errors.append(f"barrier_instruction_modified:0x{idx * 4:x}")
+                    for t in all_targets:
+                        if h_start < t < h_end:
+                            errors.append(f"branch_target_inside_modified_region:0x{t * 4:x}")
+
+                    if errors:
+                        break
+
+                    # Static CT check on every modified instruction in opt hunk
+                    for idx in range(h_start, h_end):
+                        mnem = dis2[idx][1].split(None, 1)[0].lower()
+                        if mnem in ("udiv", "sdiv", "fdiv", "fsqrt"):
+                            ct_ok = False
+                            ct_why = f"var_time_op:{mnem}"
+                    if require_ct and not ct_ok:
+                        errors.append(f"ct_static_failed:{ct_why}")
+                        break
+
+                    live_g, live_v, live_f = compute_conservative_live_out(dis1, h_end)
+                    orig_slice = s1.slot_raw[h_start * 4 : h_end * 4]
+                    opt_slice = s2.slot_raw[h_start * 4 : h_end * 4]
+                    zres = prove_region_equiv_z3(
+                        orig_slice,
+                        opt_slice,
+                        live_out_gprs=live_g,
+                        live_out_vregs=live_v,
+                        live_out_flags=live_f,
+                        timeout_ms=timeout_ms,
+                        return_smt2=True,
+                        orig_dis=dis1[h_start:h_end],
+                        opt_dis=dis2[h_start:h_end],
+                    )
+                    if not zres.get("proved_equiv"):
+                        errors.append(f"region_hunk_{h_idx}_not_proved:{zres.get('status')}")
+                        break
+
+                    # Count active non-nop instructions saved in this hunk
+                    orig_non_nop = sum(
+                        1 for k in range(h_start, h_end) if s1.slot_raw[k * 4 : k * 4 + 4] != ARM64_NOP
+                    )
+                    opt_non_nop = sum(
+                        1 for k in range(h_start, h_end) if s2.slot_raw[k * 4 : k * 4 + 4] != ARM64_NOP
+                    )
+                    active_insns_saved += orig_non_nop - opt_non_nop
+
+                    smt2_text = zres.pop("smt2", None)
+                    if smt2_text and (smt2_dir_path is not None or strict_cert or secondary_solver != "none"):
+                        safe_name = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in s1.name)
+                        save_p = (
+                            (smt2_dir_path / f"{safe_name}_r{h_idx}.smt2")
+                            if smt2_dir_path is not None
+                            else None
+                        )
+                        crep = replay_smt2_certificate(
+                            smt2_text,
+                            save_path=save_p,
+                            secondary_solver=secondary_solver,
+                            strict_cert=strict_cert,
+                        )
+                        region_certs.append(crep)
+                        if not crep["ok"]:
+                            errors.append(f"region_hunk_{h_idx}_smt2_replay_failed:{crep['status']}")
+                            break
+                    elif strict_cert:
+                        errors.append(f"region_hunk_{h_idx}_no_smt2_generated")
+                        break
+
+            if not errors:
+                # Aggregate dual-solver summary across all proved region hunks
+                agg_cert: dict[str, Any] | None = None
+                if region_certs:
+                    agg_cert = {
+                        "ok": all(c["ok"] for c in region_certs),
+                        "status": (
+                            "dual_solver_unsat_confirmed"
+                            if all(c.get("independent_solver_confirmed") for c in region_certs)
+                            else region_certs[0]["status"]
+                        ),
+                        "strict_cert": strict_cert,
+                        "independent_solver_confirmed": all(
+                            c.get("independent_solver_confirmed") for c in region_certs
+                        ),
+                        "region_hunks_replayed": len(region_certs),
+                        "smt2_bytes": sum(int(c.get("smt2_bytes", 0)) for c in region_certs),
+                    }
+                return {
+                    "symbol": s1.name,
+                    "abi": "region",
+                    "verified": True,
+                    "orig_bytes": len(s1.active_raw),
+                    "opt_bytes": max(0, len(s1.active_raw) - active_insns_saved * 4),
+                    "slot_bytes": s1.slot_bytes,
+                    "size_delta_bytes": -(active_insns_saved * 4),
+                    "regions_verified": len(hunks),
+                    "tail_nop_clean": s2.tail_nop_clean,
+                    "has_relocs": has_relocs,
+                    "z3_proved": True,
+                    "z3_status": f"proved_{len(hunks)}_regions_equiv_all_states",
+                    "z3_rlimit": None,
+                    "ct_static": ct_ok,
+                    "ct_reason": ct_why,
+                    "smt2_cert": agg_cert,
+                    "errors": [],
+                }
+
+    if has_relocs:
+        errors.insert(0, f"modified_symbol_has_relocs:{list(s1.reloc_offsets)}")
+    return {
+        "symbol": s1.name,
+        "abi": "region",
+        "verified": False,
+        "orig_bytes": len(s1.active_raw),
+        "opt_bytes": len(s2.active_raw),
+        "slot_bytes": s1.slot_bytes,
+        "size_delta_bytes": len(s2.active_raw) - len(s1.active_raw),
+        "tail_nop_clean": s2.tail_nop_clean,
+        "has_relocs": has_relocs,
+        "z3_proved": False,
+        "z3_status": "region_recheck_failed",
+        "z3_rlimit": None,
+        "ct_static": False,
+        "ct_reason": "region_recheck_failed",
+        "smt2_cert": None,
+        "errors": errors,
+    }
+
+
 def recheck_object_pair(
     orig_obj: Path | str,
     opt_obj: Path | str,
@@ -550,19 +747,50 @@ def recheck_object_pair(
     all_symbols_ok = True
 
     for s1, s2 in modified_syms:
-        sym_errors: list[str] = []
         if s1.has_relocs or s2.has_relocs:
-            sym_errors.append(f"modified_symbol_has_relocs:{list(s1.reloc_offsets)}")
+            reg_rep = _recheck_symbol_regions(
+                s1,
+                s2,
+                require_ct=require_ct,
+                timeout_ms=timeout_ms,
+                smt2_dir_path=smt2_dir_path,
+                secondary_solver=secondary_solver,
+                strict_cert=strict_cert,
+            )
+            if not reg_rep["verified"]:
+                all_symbols_ok = False
+            symbol_reports.append(reg_rep)
+            continue
+
+        sym_errors: list[str] = []
         if not s2.tail_nop_clean:
             sym_errors.append("non_nop_tail_padding")
         if len(s2.active_raw) > s1.slot_bytes:
             sym_errors.append("exceeds_slot_bytes")
 
         abi = _classify_pair_abi(s1.active_raw, s2.active_raw)
+        if abi == "unsupported" and not sym_errors:
+            # Relocation-free non-leaf / >2KB symbol modified via reloc-safe straight-line regions
+            reg_rep = _recheck_symbol_regions(
+                s1,
+                s2,
+                require_ct=require_ct,
+                timeout_ms=timeout_ms,
+                smt2_dir_path=smt2_dir_path,
+                secondary_solver=secondary_solver,
+                strict_cert=strict_cert,
+            )
+            if not reg_rep["verified"]:
+                all_symbols_ok = False
+            symbol_reports.append(reg_rep)
+            continue
+
         z3_res: dict[str, Any] = {"available": True, "proved_equiv": False, "status": "not_run"}
         ct_ok: bool | None = None
         ct_why = ""
         cert_replay: dict[str, Any] | None = None
+        mem_in_rw = False
+        mem_x2_buf = False
 
         if not sym_errors:
             if abi == "scalar":
@@ -593,8 +821,6 @@ def recheck_object_pair(
                 # Soundly detect whether the ORIGINAL baseline writes `in_buf` (`x0`)
                 # and/or dereferences a 3rd RO buffer in `x2`: only enable `in_rw`/`x2_is_buf`
                 # when `s1` itself fails `bounds_proved` under stricter modes.
-                mem_in_rw = False
-                mem_x2_buf = False
                 an_base_ro = analyze_mem64_z3(s1.active_raw, timeout_ms=timeout_ms, in_rw=False, x2_is_buf=False)
                 if not an_base_ro.get("bounds_proved"):
                     an_base_rw = analyze_mem64_z3(s1.active_raw, timeout_ms=timeout_ms, in_rw=True, x2_is_buf=False)
@@ -605,19 +831,44 @@ def recheck_object_pair(
                         if an_base_rw3.get("bounds_proved"):
                             mem_in_rw = True
                             mem_x2_buf = True
-                z3_res = prove_mem64_equiv_z3(
-                    s1.active_raw,
-                    s2.active_raw,
-                    timeout_ms=timeout_ms,
-                    rlimit=DEFAULT_MEM64_Z3_RLIMIT,
-                    in_rw=mem_in_rw,
-                    x2_is_buf=mem_x2_buf,
-                    return_smt2=True,
-                )
+
+                lp1 = extract_fixed_trip_loop(s1.active_raw) if not mem_x2_buf else None
+                lp2 = extract_fixed_trip_loop(s2.active_raw) if lp1 is not None else None
+                if lp1 is not None and lp2 is not None and lp1.trip_count >= 2 and lp1.trip_count == lp2.trip_count:
+                    z3_res = prove_mem64_loop_inductive_equiv_z3(
+                        s1.active_raw,
+                        s2.active_raw,
+                        in_rw=mem_in_rw,
+                        timeout_ms=timeout_ms,
+                        return_smt2=True,
+                    )
+                else:
+                    z3_res = prove_mem64_equiv_z3(
+                        s1.active_raw,
+                        s2.active_raw,
+                        timeout_ms=timeout_ms,
+                        rlimit=DEFAULT_MEM64_Z3_RLIMIT,
+                        in_rw=mem_in_rw,
+                        x2_is_buf=mem_x2_buf,
+                        return_smt2=True,
+                    )
             else:
                 sym_errors.append("unsupported_abi_for_cleanroom_recheck")
 
             if not z3_res.get("proved_equiv"):
+                # Check whether this relocation-free leaf was region-patched in-place (e.g. zero_store_coalesce)
+                reg_rep = _recheck_symbol_regions(
+                    s1,
+                    s2,
+                    require_ct=require_ct,
+                    timeout_ms=timeout_ms,
+                    smt2_dir_path=smt2_dir_path,
+                    secondary_solver=secondary_solver,
+                    strict_cert=strict_cert,
+                )
+                if reg_rep["verified"]:
+                    symbol_reports.append(reg_rep)
+                    continue
                 sym_errors.append(f"z3_not_proved:{z3_res.get('status')}")
 
             ct_ok, ct_why = _check_static_ct(

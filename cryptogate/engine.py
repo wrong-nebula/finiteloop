@@ -24,6 +24,7 @@ from verifier.extended_client import (
     default_mem64_vectors,
     is_safe_bounded_mem_arm64,
 )
+from verifier.loop_induction import extract_fixed_trip_loop, prove_mem64_loop_inductive_equiv_z3
 from verifier.mem_lifter import analyze_mem64_z3, disassemble_with_addrs, prove_mem64_equiv_z3
 from verifier.neon_client import NeonVerifierPool, default_neon_test_vectors, is_pure_neon_leaf_arm64
 from verifier.neon_lifter import prove_neon_equiv_z3
@@ -346,15 +347,30 @@ def audit_kernel(
             elif abi == "neon":
                 zr = prove_neon_equiv_z3(ref_raw, cand_raw, timeout_ms=timeout_ms)
             else:
-                zr = prove_mem64_equiv_z3(
-                    ref_raw,
-                    cand_raw,
-                    timeout_ms=timeout_ms,
-                    x2_fixed=x2_fixed,
-                    x3_fixed=x3_fixed,
-                    in_rw=in_rw,
-                    x2_is_buf=x2_is_buf,
-                )
+                lp_ref = extract_fixed_trip_loop(ref_raw) if not x2_is_buf else None
+                lp_cand = extract_fixed_trip_loop(cand_raw) if lp_ref is not None else None
+                if (
+                    lp_ref is not None
+                    and lp_cand is not None
+                    and lp_ref.trip_count >= 2
+                    and lp_ref.trip_count == lp_cand.trip_count
+                ):
+                    zr = prove_mem64_loop_inductive_equiv_z3(
+                        ref_raw,
+                        cand_raw,
+                        in_rw=in_rw,
+                        timeout_ms=max(timeout_ms, 25000),
+                    )
+                else:
+                    zr = prove_mem64_equiv_z3(
+                        ref_raw,
+                        cand_raw,
+                        timeout_ms=timeout_ms,
+                        x2_fixed=x2_fixed,
+                        x3_fixed=x3_fixed,
+                        in_rw=in_rw,
+                        x2_is_buf=x2_is_buf,
+                    )
             layer3.update(zr)
 
     # -------------------------------------------------------------------------

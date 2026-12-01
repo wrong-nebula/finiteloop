@@ -25,6 +25,7 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerCallback
 from trl import GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
 
+from autoresearch.grpo_shaping import shape_solved_only_grpo_rewards
 from autoresearch.prepare_eval import (
     evaluate_predictions,
     format_prompt,
@@ -58,6 +59,9 @@ CFG: dict[str, Any] = {
     "reward_size_weight": float(os.environ.get("ANC_W_SIZE", "0.15")),
     "reward_speed_weight": float(os.environ.get("ANC_W_SPEED", "0.50")),
     "reward_ct_weight": float(os.environ.get("ANC_W_CT", "0.10")),
+    "reward_solved_brevity_weight": float(os.environ.get("ANC_W_SOLVED_BREVITY", "0.20")),
+    "reward_beat_baseline_bonus": float(os.environ.get("ANC_W_BEAT_BASE", "0.10")),
+    "reward_bloat_penalty_weight": float(os.environ.get("ANC_W_BLOAT_PEN", "0.08")),
     "max_completion_tokens": int(
         os.environ.get(
             "ANC_MAX_TOK",
@@ -285,8 +289,10 @@ def main() -> None:
             args=sft_args,
             callbacks=[WallClockStopCallback(sft_deadline)],
         )
+        print(f"TIMING start sft {time.perf_counter():.4f}", flush=True)
         print(f"[stage2] Running SFT (completion_only={CFG['completion_only_loss']}, bs={sft_bs}x{sft_ga}) until +{total_budget * CFG['sft_fraction']:.0f}s...", flush=True)
         sft_trainer.train()
+        print(f"TIMING end sft {time.perf_counter():.4f}", flush=True)
         del sft_trainer
         gc.collect()
         if torch.cuda.is_available():
@@ -321,7 +327,14 @@ def main() -> None:
             reward_stats["calls"] += 1
             reward_stats["exact"] += sum(1 for v in ver if v["reason"] == "exact_pass")
             reward_stats["total"] += len(ver)
-            return [float(v["reward"]) for v in ver]
+            return shape_solved_only_grpo_rewards(
+                ver,
+                rows_batch,
+                group_size=int(CFG["grpo_num_generations"]),
+                brevity_weight=float(CFG["reward_solved_brevity_weight"]),
+                beat_baseline_bonus=float(CFG["reward_beat_baseline_bonus"]),
+                bloat_penalty_weight=float(CFG["reward_bloat_penalty_weight"]),
+            )
 
         num_gen = int(CFG["grpo_num_generations"])
         grpo_bs = min(4, num_gen) if (gpu_gb < 20.0 or is_large_model) else (num_gen if num_gen <= 8 else 4)
@@ -358,8 +371,10 @@ def main() -> None:
             train_dataset=grpo_ds,
             callbacks=[WallClockStopCallback(final_deadline)],
         )
+        print(f"TIMING start grpo {time.perf_counter():.4f}", flush=True)
         print(f"[stage3] Running GRPO RLVR ({args.verifier_mode}, G={num_gen}) for remaining {remaining:.0f}s...", flush=True)
         grpo_trainer.train()
+        print(f"TIMING end grpo {time.perf_counter():.4f}", flush=True)
         print(f"[stage3] GRPO done: {reward_stats['exact']}/{reward_stats['total']} exact rollouts across {reward_stats['calls']} batches", flush=True)
         del grpo_trainer
         gc.collect()
@@ -374,6 +389,7 @@ def main() -> None:
     tokenizer.save_pretrained(adapter_dir)
 
     # ---------------- IMMUTABLE EVALUATION ----------------
+    print(f"TIMING start eval {time.perf_counter():.4f}", flush=True)
     t_eval = time.time()
     preds = generate_eval_predictions(
         model, tokenizer, val_rows, CFG["task"], CFG["target_format"],
@@ -388,6 +404,7 @@ def main() -> None:
         remote_token=args.remote_token,
     )
     eval_seconds = time.time() - t_eval
+    print(f"TIMING end eval {time.perf_counter():.4f}", flush=True)
     peak_vram_mb = (torch.cuda.max_memory_allocated() / (1024 * 1024)) if torch.cuda.is_available() else 0.0
 
     report = {
@@ -410,6 +427,10 @@ def main() -> None:
     print(f"eval_seconds:         {eval_seconds:.1f}", flush=True)
     print(f"peak_vram_mb:         {peak_vram_mb:.1f}", flush=True)
     print(f"taxonomy:             {json.dumps(metrics['taxonomy'])}", flush=True)
+    print(f"METRIC val_score={metrics['val_score']:.6f}", flush=True)
+    print(f"METRIC val_pass_at_1={metrics['val_pass_at_1']:.6f}", flush=True)
+    print(f"METRIC val_beat_bytes={metrics['val_beat_bytes']:.6f}", flush=True)
+    print(f"METRIC val_beat_speed={metrics['val_beat_speed']:.6f}", flush=True)
 
 
 if __name__ == "__main__":
