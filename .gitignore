@@ -22,6 +22,7 @@ venv/
 # Compiled verifier binaries & temporary Mach-O outputs
 verifier/arm64_jit_verifier
 verifier/arm64_jit_verifier_ext
+verifier/diff_oracle_jit
 verifier/extended_jit_verifier
 verifier/neon_jit_verifier
 *.dylib

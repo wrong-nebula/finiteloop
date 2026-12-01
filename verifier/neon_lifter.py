@@ -449,7 +449,10 @@ def _eval_neon_symbolic(
                 if len(ops) >= 3 and "lsl" in ops[2].lower():
                     imm = imm << _parse_imm(ops[2].lower().replace("lsl", "").strip())
                 mask = _pack([_bv(imm, w) for _ in range(cnt)])
-                v[rd] = (v[rd] | mask) if mnem == "orr" else (v[rd] & ~mask)
+                res = (v[rd] | mask) if mnem == "orr" else (v[rd] & ~mask)
+                if arr_d in ("8b", "4h", "2s", "1d"):
+                    res = z3.ZeroExt(64, z3.Extract(63, 0, res))
+                v[rd] = res
                 continue
             rn, _, _ = vreg(ops[1])
             rm, _, _ = vreg(ops[2])
@@ -866,9 +869,36 @@ def _eval_neon_symbolic(
                 elif mnem == "fdiv":
                     r = z3.fpDiv(rne, a, b)
                 elif mnem in ("fminnm", "fmin"):
-                    r = z3.fpMin(a, b)
+                    # ARMv8-A FPMin/FPMinNum deterministically return -0.0 on {+0.0, -0.0}
+                    # (unlike SMT-LIB2 `fp.min`, which leaves signed-zero ties unspecified),
+                    # and `fmin` propagates NaN when either lane is NaN.
+                    fp_sort = z3.Float32() if w == 32 else z3.Float64()
+                    both_zero = z3.And(z3.fpIsZero(a), z3.fpIsZero(b))
+                    any_neg_zero = z3.Or(
+                        z3.And(z3.fpIsZero(a), z3.fpIsNegative(a)),
+                        z3.And(z3.fpIsZero(b), z3.fpIsNegative(b)),
+                    )
+                    base_r = z3.If(
+                        both_zero,
+                        z3.If(any_neg_zero, z3.fpMinusZero(fp_sort), z3.fpPlusZero(fp_sort)),
+                        z3.fpMin(a, b),
+                    )
+                    r = z3.If(z3.Or(z3.fpIsNaN(a), z3.fpIsNaN(b)), z3.fpNaN(fp_sort), base_r) if mnem == "fmin" else base_r
                 else:
-                    r = z3.fpMax(a, b)
+                    # ARMv8-A FPMax/FPMaxNum deterministically return +0.0 on {+0.0, -0.0},
+                    # and `fmax` propagates NaN when either lane is NaN.
+                    fp_sort = z3.Float32() if w == 32 else z3.Float64()
+                    both_zero = z3.And(z3.fpIsZero(a), z3.fpIsZero(b))
+                    any_pos_zero = z3.Or(
+                        z3.And(z3.fpIsZero(a), z3.fpIsPositive(a)),
+                        z3.And(z3.fpIsZero(b), z3.fpIsPositive(b)),
+                    )
+                    base_r = z3.If(
+                        both_zero,
+                        z3.If(any_pos_zero, z3.fpPlusZero(fp_sort), z3.fpMinusZero(fp_sort)),
+                        z3.fpMax(a, b),
+                    )
+                    r = z3.If(z3.Or(z3.fpIsNaN(a), z3.fpIsNaN(b)), z3.fpNaN(fp_sort), base_r) if mnem == "fmax" else base_r
                 out_fb.append(_fp_to_bv(r, w))
             v[rd] = _pack(out_fb)
             continue

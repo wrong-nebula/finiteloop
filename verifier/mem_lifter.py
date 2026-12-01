@@ -753,7 +753,7 @@ def _eval_mem64_paths(
                 continue
 
             # ---- MEMORY LOADS & STORES ----
-            if raw_mnem in ("ldr", "ldur", "ldrb", "ldurb", "ldrh", "ldurh", "ldrsb", "ldrsh", "ldrsw"):
+            if raw_mnem in ("ldr", "ldur", "ldrb", "ldurb", "ldrh", "ldurh", "ldrsb", "ldursb", "ldrsh", "ldursh", "ldrsw", "ldursw"):
                 dst_tok = ops[0].strip().lower()
                 addr, wb_r, wb_v = _parse_mem_operand(st, ops, 1)
                 if dst_tok.startswith(("q", "d", "s", "h", "b")) and dst_tok[1:].isdigit():
@@ -767,11 +767,11 @@ def _eval_mem64_paths(
                         set_x(st, rd, z3.ZeroExt(bits - 8, _load_le(st, addr, 1)), bits)
                     elif raw_mnem in ("ldrh", "ldurh"):
                         set_x(st, rd, z3.ZeroExt(bits - 16, _load_le(st, addr, 2)), bits)
-                    elif raw_mnem == "ldrsb":
+                    elif raw_mnem in ("ldrsb", "ldursb"):
                         set_x(st, rd, z3.SignExt(bits - 8, _load_le(st, addr, 1)), bits)
-                    elif raw_mnem == "ldrsh":
+                    elif raw_mnem in ("ldrsh", "ldursh"):
                         set_x(st, rd, z3.SignExt(bits - 16, _load_le(st, addr, 2)), bits)
-                    elif raw_mnem == "ldrsw":
+                    elif raw_mnem in ("ldrsw", "ldursw"):
                         set_x(st, rd, z3.SignExt(32, _load_le(st, addr, 4)), 64)
                     else:
                         set_x(st, rd, _load_le(st, addr, bits // 8), bits)
@@ -889,11 +889,14 @@ def _eval_mem64_paths(
                     vm, _, _ = _parse_vreg(ops[2])
                     d, a, b = st.v[vd], st.v[vn], st.v[vm]
                     if mnem == "bsl":
-                        st.v[vd] = (a & d) | (b & (~d))
+                        res = (a & d) | (b & (~d))
                     elif mnem == "bit":
-                        st.v[vd] = (a & b) | (d & (~b))
+                        res = (a & b) | (d & (~b))
                     else:
-                        st.v[vd] = (d & b) | (a & (~b))
+                        res = (d & b) | (a & (~b))
+                    if arr in ("8b", "4h", "2s", "1d"):
+                        res = z3.ZeroExt(64, z3.Extract(63, 0, res))
+                    st.v[vd] = res
                     st.pc += 1
                     continue
                 if mnem in ("eor", "orr", "and", "bic", "orn"):
@@ -901,11 +904,14 @@ def _eval_mem64_paths(
                     vn, _, _ = _parse_vreg(ops[1])
                     vm, _, _ = _parse_vreg(ops[2])
                     a, b = st.v[vn], st.v[vm]
-                    if mnem == "eor": st.v[vd] = a ^ b
-                    elif mnem == "orr": st.v[vd] = a | b
-                    elif mnem == "and": st.v[vd] = a & b
-                    elif mnem == "bic": st.v[vd] = a & (~b)
-                    else: st.v[vd] = a | (~b)
+                    if mnem == "eor": res = a ^ b
+                    elif mnem == "orr": res = a | b
+                    elif mnem == "and": res = a & b
+                    elif mnem == "bic": res = a & (~b)
+                    else: res = a | (~b)
+                    if arr in ("8b", "4h", "2s", "1d"):
+                        res = z3.ZeroExt(64, z3.Extract(63, 0, res))
+                    st.v[vd] = res
                     st.pc += 1
                     continue
                 if mnem == "eor3":
@@ -1043,7 +1049,10 @@ def _eval_mem64_paths(
                     else:
                         vd, _, _ = _parse_vreg(t0)
                         vn, _, _ = _parse_vreg(t1)
-                        st.v[vd] = st.v[vn]
+                        res = st.v[vn]
+                        if arr in ("8b", "4h", "2s", "1d"):
+                            res = z3.ZeroExt(64, z3.Extract(63, 0, res))
+                        st.v[vd] = res
                     st.pc += 1
                     continue
                 if mnem in ("mvn", "not"):

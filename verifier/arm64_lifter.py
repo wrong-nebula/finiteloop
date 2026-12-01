@@ -619,17 +619,23 @@ def _eval_z3_sequence(
     xs: list[Any],
     uninit_tag: str = "u",
     ret_regs: tuple[int, ...] = (0,),
+    init_nzcv: tuple[Any, Any, Any, Any] | None = None,
+    return_flags: bool = False,
 ):
     import z3  # type: ignore
 
+    n_in = min(len(xs), 31)
     regs: list[Any] = [
-        xs[i] if i < 6 else (z3.BitVecVal(0, 64) if i == 31 else z3.BitVec(f"{uninit_tag}_x{i}", 64))
+        xs[i] if i < n_in else (z3.BitVecVal(0, 64) if i == 31 else z3.BitVec(f"{uninit_tag}_x{i}", 64))
         for i in range(32)
     ]
-    N = z3.Bool(f"{uninit_tag}_N")
-    Z = z3.Bool(f"{uninit_tag}_Z")
-    C = z3.Bool(f"{uninit_tag}_C")
-    V = z3.Bool(f"{uninit_tag}_V")
+    if init_nzcv is not None:
+        N, Z, C, V = init_nzcv
+    else:
+        N = z3.Bool(f"{uninit_tag}_N")
+        Z = z3.Bool(f"{uninit_tag}_Z")
+        C = z3.Bool(f"{uninit_tag}_C")
+        V = z3.Bool(f"{uninit_tag}_V")
 
     def get_r(reg: int, sf: int):
         v = z3.BitVecVal(0, 64) if reg == 31 else regs[reg]
@@ -692,7 +698,8 @@ def _eval_z3_sequence(
         if k == "nop":
             continue
         if k == "ret":
-            return regs[ret_regs[0]] if len(ret_regs) == 1 else tuple(regs[r] for r in ret_regs)
+            val = regs[ret_regs[0]] if len(ret_regs) == 1 else tuple(regs[r] for r in ret_regs)
+            return (val, (N, Z, C, V)) if return_flags else val
         sf = a.get("sf", 1)
         w = 64 if sf else 32
         if k == "addsub_imm":

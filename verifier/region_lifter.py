@@ -300,7 +300,7 @@ def _exec_region(
             continue
 
         # ---- MEMORY LOADS ----
-        if raw_mnem in ("ldr", "ldur", "ldrb", "ldurb", "ldrsb", "ldrh", "ldurh", "ldrsh", "ldrsw"):
+        if raw_mnem in ("ldr", "ldur", "ldrb", "ldurb", "ldrsb", "ldursb", "ldrh", "ldurh", "ldrsh", "ldursh", "ldrsw", "ldursw"):
             addr, wb_r, wb_v = _parse_region_mem_operand(st, ops, 1)
             tok0 = ops[0].strip().lower()
             if tok0.startswith(("q", "d", "s", "h", "b")) and tok0[1:].isdigit():
@@ -310,16 +310,16 @@ def _exec_region(
                 _set_v(st, vr, z3.ZeroExt(128 - nbytes * 8, val) if nbytes < 16 else val)
             else:
                 rt, bits = _parse_gpreg(tok0)
-                if raw_mnem in ("ldrb", "ldurb", "ldrsb"):
+                if raw_mnem in ("ldrb", "ldurb", "ldrsb", "ldursb"):
                     nbytes = 1
-                elif raw_mnem in ("ldrh", "ldurh", "ldrsh"):
+                elif raw_mnem in ("ldrh", "ldurh", "ldrsh", "ldursh"):
                     nbytes = 2
-                elif raw_mnem == "ldrsw":
+                elif raw_mnem in ("ldrsw", "ldursw"):
                     nbytes = 4
                 else:
                     nbytes = bits // 8
                 val = _mem_load_le(st.mem, addr, nbytes)
-                if raw_mnem in ("ldrsb", "ldrsh", "ldrsw"):
+                if raw_mnem in ("ldrsb", "ldursb", "ldrsh", "ldursh", "ldrsw", "ldursw"):
                     val = z3.SignExt(bits - nbytes * 8, val)
                 elif nbytes * 8 < bits:
                     val = z3.ZeroExt(bits - nbytes * 8, val)
@@ -384,6 +384,14 @@ def _exec_region(
                 else:
                     raise NotImplementedError(f"Unsupported NEON lane op: `{insn}`")
                 continue
+            if mnem == "mov" and arr in ("8b", "16b"):
+                vd, _, _ = _parse_vreg(ops[0])
+                vn, _, _ = _parse_vreg(ops[1])
+                res = st.v[vn]
+                if arr == "8b":
+                    res = z3.ZeroExt(64, z3.Extract(63, 0, res))
+                _set_v(st, vd, res)
+                continue
             if mnem in ("eor", "orr", "and", "bic", "orn"):
                 vd, _, _ = _parse_vreg(ops[0])
                 vn, _, _ = _parse_vreg(ops[1])
@@ -399,6 +407,8 @@ def _exec_region(
                     res = a & (~b)
                 else:
                     res = a | (~b)
+                if arr in ("8b", "4h", "2s", "1d"):
+                    res = z3.ZeroExt(64, z3.Extract(63, 0, res))
                 _set_v(st, vd, res)
                 continue
             if mnem == "eor3":
@@ -504,9 +514,12 @@ def _exec_region(
         # ---- SCALAR ALU / COMPARE / CSEL ----
         if raw_mnem in ("mov", "movz"):
             if ops[0].strip().lower().startswith("v") or ops[1].strip().lower().startswith("v"):
-                vr, _, _ = _parse_vreg(ops[0])
-                vn, _, _ = _parse_vreg(ops[1])
-                _set_v(st, vr, st.v[vn])
+                vr, arr_d, _ = _parse_vreg(ops[0])
+                vn, arr_n, _ = _parse_vreg(ops[1])
+                res = st.v[vn]
+                if (arr_d or arr_n) in ("8b", "4h", "2s", "1d"):
+                    res = z3.ZeroExt(64, z3.Extract(63, 0, res))
+                _set_v(st, vr, res)
                 continue
             rd, bits = _parse_gpreg(ops[0])
             if ops[1].strip().startswith("#"):
@@ -705,7 +718,7 @@ def compute_conservative_live_out(
             _scan_reads(ops)
             break
 
-        if base in ("csel", "csinc", "csinv", "csneg", "cset", "csetm", "cinc", "cinv", "cneg", "adc", "adcs", "sbc", "sbcs"):
+        if base in ("csel", "csinc", "csinv", "csneg", "cset", "csetm", "cinc", "cinv", "cneg", "adc", "adcs", "sbc", "sbcs", "ccmp", "ccmn"):
             read_flags = True
 
         # Stores read ALL operands; loads write ops[0] (and ops[1] for ldp) and read address regs
@@ -729,7 +742,7 @@ def compute_conservative_live_out(
             continue
 
         # Standard ALU/NEON op
-        reads_dst = base in ("sli", "sri", "bsl", "bit", "bif", "movk", "ins", "mla", "mls", "usra", "ssra")
+        reads_dst = base in ("sli", "sri", "bsl", "bit", "bif", "movk", "ins", "mla", "mls", "usra", "ssra", "bfi", "bfxil", "bfm")
         if base == "mov" and "." in mnem and ops and "[" in ops[0]:
             reads_dst = True
         if base in ("cmp", "cmn", "tst"):
