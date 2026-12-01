@@ -2,9 +2,9 @@
   "schema": "finiteloop-upstream-full-builds-v1",
   "all_tests_passed": true,
   "all_strict_certs_verified": true,
-  "total_objects_compiled": 209,
-  "total_symbols_patched": 62,
-  "total_bytes_saved": 13208,
+  "total_objects_compiled": 348,
+  "total_symbols_patched": 99,
+  "total_bytes_saved": 25752,
   "projects": [
     {
       "project": "Monocypher",
@@ -880,6 +880,481 @@
         }
       ],
       "elapsed_s": 329.87
+    },
+    {
+      "project": "Mbed-TLS",
+      "repo": "https://github.com/Mbed-TLS/mbedtls",
+      "ref": "v3.6.2",
+      "commit": "release-3.6.2",
+      "build_cmd": "cmake -DCMAKE_C_COMPILER=./anc-cc -DCMAKE_C_FLAGS=-O2 -DENABLE_TESTING=OFF && cmake --build build --target selftest -j2",
+      "test_cmd": "./build/programs/test/selftest",
+      "build_rc": 0,
+      "test_rc": 0,
+      "test_passed": true,
+      "test_tail": [
+        "  ECJPAKE test #2 (reference handshake): passed",
+        "  DHM parameter load: passed",
+        "  ENTROPY test: passed",
+        "  PBKDF2 (SHA1) #0: passed",
+        "  PBKDF2 (SHA1) #1: passed",
+        "  PBKDF2 (SHA1) #2: passed",
+        "  PBKDF2 (SHA1) #3: passed",
+        "  PBKDF2 (SHA1) #4: passed",
+        "  PBKDF2 (SHA1) #5: passed",
+        "  Executed 30 test suites"
+      ],
+      "objects_compiled": 137,
+      "objects_patched": 1,
+      "symbols_patched": 1,
+      "bytes_saved": 4,
+      "cleanroom_strict_cert_verified": true,
+      "patched_objects": [
+        {
+          "object": "library/CMakeFiles/mbedcrypto.dir/rsa.c.o",
+          "verified": true,
+          "verdict": "VERIFIED_EQUIV",
+          "modified_symbols": [
+            {
+              "symbol": "_hash_mprime",
+              "abi": "region",
+              "orig_bytes": 288,
+              "opt_bytes": 284,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            }
+          ]
+        }
+      ],
+      "elapsed_s": 156.41
+    },
+    {
+      "project": "Monocypher (Linux AArch64 ELF64)",
+      "repo": "https://monocypher.org/download/monocypher-4.0.2.tar.gz",
+      "ref": "4.0.2-elf64",
+      "commit": "release-4.0.2",
+      "build_cmd": "./anc-cc --target=aarch64-unknown-linux-gnu -O2 -ffreestanding -c src/monocypher.c src/optional/monocypher-ed25519.c",
+      "test_cmd": "ELF64 magic + clean-room verifier/recheck_obj.py --require-ct --strict-cert (Z3 + Bitwuzla)",
+      "build_rc": 0,
+      "test_rc": 0,
+      "test_passed": true,
+      "test_tail": [
+        "monocypher.linux_arm64.o: magic=b'\\x7fELF' size=69416B",
+        "monocypher-ed25519.linux_arm64.o: magic=b'\\x7fELF' size=11776B"
+      ],
+      "objects_compiled": 2,
+      "objects_patched": 1,
+      "symbols_patched": 36,
+      "bytes_saved": 12540,
+      "cleanroom_strict_cert_verified": true,
+      "patched_objects": [
+        {
+          "object": "monocypher.linux_arm64.o",
+          "verified": true,
+          "verdict": "VERIFIED_EQUIV",
+          "modified_symbols": [
+            {
+              "symbol": "crypto_aead_init_djb",
+              "abi": "mem64",
+              "orig_bytes": 328,
+              "opt_bytes": 28,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+              "regions_verified": null,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_aead_init_ietf",
+              "abi": "mem64",
+              "orig_bytes": 336,
+              "opt_bytes": 36,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+              "regions_verified": null,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_aead_lock",
+              "abi": "region",
+              "orig_bytes": 340,
+              "opt_bytes": 160,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_aead_read",
+              "abi": "region",
+              "orig_bytes": 568,
+              "opt_bytes": 284,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_aead_unlock",
+              "abi": "region",
+              "orig_bytes": 340,
+              "opt_bytes": 160,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_aead_write",
+              "abi": "region",
+              "orig_bytes": 456,
+              "opt_bytes": 216,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_argon2",
+              "abi": "region",
+              "orig_bytes": 3044,
+              "opt_bytes": 2668,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_10_regions_equiv_all_states",
+              "regions_verified": 10,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_chacha20_djb",
+              "abi": "region",
+              "orig_bytes": 1684,
+              "opt_bytes": 976,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_4_regions_equiv_all_states",
+              "regions_verified": 4,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_chacha20_h",
+              "abi": "region",
+              "orig_bytes": 356,
+              "opt_bytes": 116,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_chacha20_x",
+              "abi": "region",
+              "orig_bytes": 240,
+              "opt_bytes": 120,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_eddsa_key_pair",
+              "abi": "region",
+              "orig_bytes": 820,
+              "opt_bytes": 476,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_2_regions_equiv_all_states",
+              "regions_verified": 2,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_eddsa_mul_add",
+              "abi": "region",
+              "orig_bytes": 608,
+              "opt_bytes": 128,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_eddsa_reduce",
+              "abi": "region",
+              "orig_bytes": 304,
+              "opt_bytes": 64,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_eddsa_sign",
+              "abi": "region",
+              "orig_bytes": 648,
+              "opt_bytes": 288,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_eddsa_to_x25519",
+              "abi": "region",
+              "orig_bytes": 716,
+              "opt_bytes": 268,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_2_regions_equiv_all_states",
+              "regions_verified": 2,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_eddsa_trim_scalar",
+              "abi": "mem64",
+              "orig_bytes": 280,
+              "opt_bytes": 32,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+              "regions_verified": null,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_elligator_key_pair",
+              "abi": "region",
+              "orig_bytes": 672,
+              "opt_bytes": 192,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_2_regions_equiv_all_states",
+              "regions_verified": 2,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_elligator_map",
+              "abi": "region",
+              "orig_bytes": 1320,
+              "opt_bytes": 580,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_elligator_rev",
+              "abi": "region",
+              "orig_bytes": 1764,
+              "opt_bytes": 1296,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_6_regions_equiv_all_states",
+              "regions_verified": 6,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_verify16",
+              "abi": "mem64",
+              "orig_bytes": 44,
+              "opt_bytes": 32,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+              "regions_verified": null,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_verify32",
+              "abi": "mem64",
+              "orig_bytes": 56,
+              "opt_bytes": 40,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+              "regions_verified": null,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_verify64",
+              "abi": "mem64",
+              "orig_bytes": 84,
+              "opt_bytes": 64,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+              "regions_verified": null,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_x25519",
+              "abi": "region",
+              "orig_bytes": 224,
+              "opt_bytes": 104,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_x25519_dirty_fast",
+              "abi": "region",
+              "orig_bytes": 1344,
+              "opt_bytes": 780,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_4_regions_equiv_all_states",
+              "regions_verified": 4,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_x25519_dirty_small",
+              "abi": "region",
+              "orig_bytes": 388,
+              "opt_bytes": 268,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_x25519_inverse",
+              "abi": "region",
+              "orig_bytes": 1456,
+              "opt_bytes": 616,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_2_regions_equiv_all_states",
+              "regions_verified": 2,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "crypto_x25519_to_eddsa",
+              "abi": "region",
+              "orig_bytes": 652,
+              "opt_bytes": 204,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_2_regions_equiv_all_states",
+              "regions_verified": 2,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "extended_hash",
+              "abi": "region",
+              "orig_bytes": 724,
+              "opt_bytes": 712,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "fe_cswap",
+              "abi": "mem64",
+              "orig_bytes": 332,
+              "opt_bytes": 92,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_mem64_equiv_and_safe_all_2_512",
+              "regions_verified": null,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "fe_isequal",
+              "abi": "region",
+              "orig_bytes": 364,
+              "opt_bytes": 172,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_5_regions_equiv_all_states",
+              "regions_verified": 5,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "ge_frombytes_neg_vartime",
+              "abi": "region",
+              "orig_bytes": 456,
+              "opt_bytes": 344,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_2_regions_equiv_all_states",
+              "regions_verified": 2,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "ge_scalarmult_base",
+              "abi": "region",
+              "orig_bytes": 808,
+              "opt_bytes": 392,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_3_regions_equiv_all_states",
+              "regions_verified": 3,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "ge_tobytes",
+              "abi": "region",
+              "orig_bytes": 944,
+              "opt_bytes": 232,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_3_regions_equiv_all_states",
+              "regions_verified": 3,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "invsqrt",
+              "abi": "region",
+              "orig_bytes": 1688,
+              "opt_bytes": 1240,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "redc",
+              "abi": "region",
+              "orig_bytes": 1368,
+              "opt_bytes": 1008,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_1_regions_equiv_all_states",
+              "regions_verified": 1,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "scalarmult",
+              "abi": "region",
+              "orig_bytes": 3960,
+              "opt_bytes": 2788,
+              "verified": true,
+              "ct_static": true,
+              "z3_status": "proved_3_regions_equiv_all_states",
+              "regions_verified": 3,
+              "cert_status": "dual_solver_unsat_confirmed"
+            }
+          ]
+        }
+      ],
+      "elapsed_s": 51.91
     }
   ]
 }

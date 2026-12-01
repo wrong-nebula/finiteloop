@@ -325,13 +325,157 @@ def audit_secp256k1(work_dir: Path, base_env: dict[str, str]) -> dict[str, Any]:
     }
 
 
+def audit_mbedtls(work_dir: Path, base_env: dict[str, str]) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    tbz = work_dir / "mbedtls-3.6.2.tar.bz2"
+    dl = _run(
+        [
+            "curl",
+            "-sSL",
+            "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.2/mbedtls-3.6.2.tar.bz2",
+            "-o",
+            str(tbz),
+        ],
+        cwd=work_dir,
+        timeout=180,
+    )
+    if dl.returncode != 0 or not tbz.exists():
+        return {"project": "Mbed-TLS", "error": "download_failed", "stderr": dl.stderr[-400:]}
+    _run(["tar", "-xjf", str(tbz), "-C", str(work_dir)], cwd=work_dir, timeout=120)
+    repo_dir = work_dir / "mbedtls-3.6.2"
+    build_dir = repo_dir / "build"
+    cfg = _run(
+        [
+            "cmake",
+            "-S",
+            str(repo_dir),
+            "-B",
+            str(build_dir),
+            f"-DCMAKE_C_COMPILER={ANC_CC}",
+            "-DCMAKE_C_FLAGS=-O2",
+            "-DENABLE_TESTING=OFF",
+            "-DENABLE_PROGRAMS=ON",
+            "-DUSE_SHARED_MBEDTLS_LIBRARY=OFF",
+        ],
+        cwd=repo_dir,
+        env=base_env,
+        timeout=240,
+    )
+    if cfg.returncode != 0:
+        return {"project": "Mbed-TLS", "error": "cmake_configure_failed", "stderr": cfg.stderr[-500:]}
+    build = _run(
+        ["cmake", "--build", str(build_dir), "--target", "selftest", "-j2"],
+        cwd=repo_dir,
+        env=base_env,
+        timeout=720,
+    )
+    selftest_bin = build_dir / "programs" / "test" / "selftest"
+    test = (
+        _run([str(selftest_bin)], cwd=repo_dir, env=base_env, timeout=300)
+        if build.returncode == 0 and selftest_bin.exists()
+        else build
+    )
+    manifests = list(build_dir.rglob("*.anc-proof.json"))
+    rechecks, n_syms, saved, all_ok = _recheck_patched_objects(build_dir)
+    test_lines = [ln for ln in test.stdout.splitlines() if "passed" in ln.lower() or "executed" in ln.lower() or "fail" in ln.lower()]
+    return {
+        "project": "Mbed-TLS",
+        "repo": "https://github.com/Mbed-TLS/mbedtls",
+        "ref": "v3.6.2",
+        "commit": "release-3.6.2",
+        "build_cmd": "cmake -DCMAKE_C_COMPILER=./anc-cc -DCMAKE_C_FLAGS=-O2 -DENABLE_TESTING=OFF && cmake --build build --target selftest -j2",
+        "test_cmd": "./build/programs/test/selftest",
+        "build_rc": build.returncode,
+        "test_rc": test.returncode,
+        "test_passed": build.returncode == 0 and test.returncode == 0 and "All tests PASS" in test.stdout,
+        "test_tail": test_lines[-10:] or test.stdout.strip().splitlines()[-10:],
+        "objects_compiled": len(manifests),
+        "objects_patched": len(rechecks),
+        "symbols_patched": n_syms,
+        "bytes_saved": saved,
+        "cleanroom_strict_cert_verified": all_ok,
+        "patched_objects": rechecks,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+    }
+
+
+def audit_monocypher_elf64(work_dir: Path, base_env: dict[str, str]) -> dict[str, Any]:
+    """Cross-compile Monocypher 4.0.2 to Linux AArch64 ELF64 `.o` files under `./anc-cc` and clean-room recheck."""
+    t0 = time.perf_counter()
+    repo_dir = work_dir / "monocypher-4.0.2"
+    if not repo_dir.exists():
+        tgz = work_dir / "monocypher-4.0.2.tar.gz"
+        _run(["curl", "-sSL", "https://monocypher.org/download/monocypher-4.0.2.tar.gz", "-o", str(tgz)], cwd=work_dir)
+        _run(["tar", "-xzf", str(tgz), "-C", str(work_dir)], cwd=work_dir)
+    elf_dir = work_dir / "monocypher_elf64_out"
+    elf_dir.mkdir(parents=True, exist_ok=True)
+    targets = [
+        (repo_dir / "src" / "monocypher.c", elf_dir / "monocypher.linux_arm64.o"),
+        (repo_dir / "src" / "optional" / "monocypher-ed25519.c", elf_dir / "monocypher-ed25519.linux_arm64.o"),
+    ]
+    build_rc = 0
+    elf_magic_ok = True
+    tails: list[str] = []
+    for src_p, obj_p in targets:
+        cp = _run(
+            [
+                str(ANC_CC),
+                "--target=aarch64-unknown-linux-gnu",
+                "-O2",
+                "-ffreestanding",
+                "-Wall",
+                "-Wextra",
+                "-std=c99",
+                f"-I{repo_dir / 'src'}",
+                f"-I{repo_dir / 'src' / 'optional'}",
+                "-c",
+                str(src_p),
+                "-o",
+                str(obj_p),
+            ],
+            cwd=repo_dir,
+            env=base_env,
+            timeout=300,
+        )
+        if cp.returncode != 0 or not obj_p.exists():
+            build_rc = cp.returncode or 1
+            tails.append(f"{obj_p.name}: compile failed ({cp.stderr[-200:]})")
+            continue
+        magic = obj_p.read_bytes()[:4]
+        if magic != b"\x7fELF":
+            elf_magic_ok = False
+        tails.append(f"{obj_p.name}: magic={magic!r} size={obj_p.stat().st_size}B")
+
+    manifests = list(elf_dir.rglob("*.anc-proof.json"))
+    rechecks, n_syms, saved, all_ok = _recheck_patched_objects(elf_dir)
+    return {
+        "project": "Monocypher (Linux AArch64 ELF64)",
+        "repo": "https://monocypher.org/download/monocypher-4.0.2.tar.gz",
+        "ref": "4.0.2-elf64",
+        "commit": "release-4.0.2",
+        "build_cmd": "./anc-cc --target=aarch64-unknown-linux-gnu -O2 -ffreestanding -c src/monocypher.c src/optional/monocypher-ed25519.c",
+        "test_cmd": "ELF64 magic + clean-room verifier/recheck_obj.py --require-ct --strict-cert (Z3 + Bitwuzla)",
+        "build_rc": build_rc,
+        "test_rc": 0 if (build_rc == 0 and elf_magic_ok and all_ok and len(rechecks) > 0) else 1,
+        "test_passed": build_rc == 0 and elf_magic_ok and all_ok and len(rechecks) > 0,
+        "test_tail": tails,
+        "objects_compiled": len(manifests),
+        "objects_patched": len(rechecks),
+        "symbols_patched": n_syms,
+        "bytes_saved": saved,
+        "cleanroom_strict_cert_verified": all_ok and len(rechecks) > 0,
+        "patched_objects": rechecks,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--projects",
         nargs="+",
-        default=["monocypher", "tinyaes", "libsodium", "secp256k1"],
-        choices=["monocypher", "tinyaes", "libsodium", "secp256k1"],
+        default=["monocypher", "tinyaes", "libsodium", "secp256k1", "mbedtls", "monocypher_elf64"],
+        choices=["monocypher", "tinyaes", "libsodium", "secp256k1", "mbedtls", "monocypher_elf64"],
     )
     ap.add_argument("--out", default=str(ROOT / "runs" / "upstream_full_builds_audit.json"))
     ap.add_argument("--merge", action="store_true", help="Merge updated projects into existing --out JSON")
@@ -359,6 +503,8 @@ def main() -> int:
         "tinyaes": audit_tiny_aes,
         "libsodium": audit_libsodium,
         "secp256k1": audit_secp256k1,
+        "mbedtls": audit_mbedtls,
+        "monocypher_elf64": audit_monocypher_elf64,
     }
 
     def _write_payload(reps: list[dict[str, Any]]) -> dict[str, Any]:
