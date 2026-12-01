@@ -271,6 +271,7 @@ class _SymState:
     bounds_conds: list[Any] = field(default_factory=list)
     secret_branch: bool = False
     secret_mem_addr: bool = False
+    touched_mem: bool = False
     steps: int = 0
 
     def clone(self) -> "_SymState":
@@ -293,6 +294,7 @@ class _SymState:
             bounds_conds=list(self.bounds_conds),
             secret_branch=self.secret_branch,
             secret_mem_addr=self.secret_mem_addr,
+            touched_mem=self.touched_mem,
             steps=self.steps,
         )
 
@@ -314,6 +316,7 @@ def _ensure_out_arr(st: _SymState) -> Any:
 
 
 def _read_byte(st: _SymState, addr: Any) -> Any:
+    st.touched_mem = True
     c = _try_const_int(addr)
     if c is not None:
         if IN_BASE <= c < IN_BASE + BUF_SIZE:
@@ -391,6 +394,7 @@ def _load_le(st: _SymState, addr: Any, nbytes: int) -> Any:
 
 
 def _store_le(st: _SymState, addr: Any, val: Any, nbytes: int) -> None:
+    st.touched_mem = True
     c = _try_const_int(addr)
     if c is not None:
         if OUT_BASE <= c and (c + nbytes) <= OUT_BASE + BUF_SIZE:
@@ -1799,8 +1803,8 @@ def prove_branched_scalar_equiv_z3(
     if res_b["truncated"] or res_c["truncated"] or not res_b["paths"] or not res_c["paths"]:
         return {"available": True, "proved_equiv": False, "status": "bounded_unroll_truncated"}
 
-    # Refuse if either side actually touched memory (bounds_conds non-empty)
-    if any(p.bounds_conds for p in res_b["paths"]) or any(p.bounds_conds for p in res_c["paths"]):
+    # Refuse if either side actually touched memory or left SP unbalanced
+    if any(p.touched_mem for p in res_b["paths"]) or any(p.touched_mem for p in res_c["paths"]):
         return {"available": True, "proved_equiv": False, "status": "unexpected_memory_access"}
 
     solver = z3.Solver()

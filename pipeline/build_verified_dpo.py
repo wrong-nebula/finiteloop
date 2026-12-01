@@ -24,9 +24,12 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +37,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from anc_opt.macho_rewriter import parse_macho_obj  # noqa: E402
 from verifier.arm64_lifter import prove_arm64_equiv_z3  # noqa: E402
+from verifier.mem_lifter import prove_branched_scalar_equiv_z3  # noqa: E402
 
 _HEX_WORD_RE = re.compile(r"^[0-9a-fA-F]{8}$")
 
@@ -119,6 +124,12 @@ def _z3_equiv_cached(
         ok = bool(res.get("proved_equiv"))
     except Exception:
         ok = False
+    if not ok:
+        try:
+            res_b = prove_branched_scalar_equiv_z3(base_raw, cand_raw, timeout_ms=timeout_ms)
+            ok = bool(res_b.get("proved_equiv"))
+        except Exception:
+            ok = False
     cache[key] = ok
     return ok
 
@@ -215,26 +226,173 @@ def extract_verified_dpo_pairs_from_candidates(
     return pairs
 
 
+def _load_exclusion_sets(
+    exclude_splits: list[Path] | None,
+) -> tuple[set[str], set[str], set[str]]:
+    """Collect held-out `(ids, arm64_hexes, x86_hexes)` so zero val/test functions leak into DPO."""
+    ex_ids: set[str] = set()
+    ex_arm: set[str] = set()
+    ex_x86: set[str] = set()
+    for sp in exclude_splits or []:
+        if not sp.exists():
+            continue
+        for ln in sp.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            rid = str(r.get("id") or "").strip()
+            if rid:
+                ex_ids.add(rid)
+            ah = str(r.get("arm64_hex") or "").strip().lower()
+            if ah:
+                ex_arm.add(ah)
+            xh = str(r.get("x86_64_hex") or "").strip().lower()
+            if xh:
+                ex_x86.add(xh)
+    return ex_ids, ex_arm, ex_x86
+
+
+def _is_register_or_branched_leaf(code: bytes) -> bool:
+    """Allow pure register OR bounded internal-branch leaves (no loads/stores/calls), so CT-hardening DPO pairs are mined."""
+    if not code or (len(code) % 4) != 0 or len(code) > 256:
+        return False
+    has_ret = False
+    for i in range(0, len(code), 4):
+        w = int.from_bytes(code[i : i + 4], "little")
+        if w == 0xD65F03C0:
+            has_ret = True
+            continue
+        op0 = (w >> 25) & 0xF
+        # Reject loads/stores (0x4, 0x6, 0xC, 0xE) and BL/BLR/BR/SVC/system calls
+        if op0 in (0x4, 0x6, 0xC, 0xE):
+            return False
+        if (w & 0xFC000000) == 0x94000000:  # BL
+            return False
+        if (w & 0xFF000000) == 0xD4000000:  # SVC/HVC/BRK
+            return False
+    return has_ret
+
+
+def _is_excluded_row(
+    row: dict[str, Any],
+    ex_ids: set[str],
+    ex_arm: set[str],
+    ex_x86: set[str],
+) -> bool:
+    rid = str(row.get("id") or "").strip()
+    if rid and rid in ex_ids:
+        return True
+    ah = str(row.get("arm64_hex") or "").strip().lower()
+    if ah and ah in ex_arm:
+        return True
+    xh = str(row.get("x86_64_hex") or "").strip().lower()
+    if xh and xh in ex_x86:
+        return True
+    return False
+
+
+def _compile_c_bodies_batch(
+    rows: list[dict[str, Any]],
+    opt_flags: list[str],
+    *,
+    chunk_size: int = 80,
+) -> dict[str, bytes]:
+    """Batch-compile `c_body` leaf functions with Apple Clang (`-O1`, `-Os`, etc.) and return `{id: raw_arm64}`.
+
+    Uses fast recursive chunk bisection when a batch fails to compile so one invalid C body never drops
+    its neighbors.
+    """
+    if not Path("/usr/bin/clang").exists():
+        return {}
+    out: dict[str, bytes] = {}
+    header = [
+        "#include <stdint.h>",
+        "#include <stdbool.h>",
+        "#include <stddef.h>",
+        "",
+    ]
+
+    valid_all: list[tuple[str, str, str]] = []
+    for idx, r in enumerate(rows):
+        body = str(r.get("c_body") or "").strip()
+        rid = str(r.get("id") or "")
+        if body and rid:
+            valid_all.append((f"dpo_fn_{idx}", rid, body))
+
+    counter = [0]
+
+    def _compile_items(td_p: Path, items: list[tuple[str, str, str]]) -> None:
+        if not items:
+            return
+        counter[0] += 1
+        tag = counter[0]
+        sym_to_id: dict[str, str] = {}
+        src_lines = list(header)
+        for fn_name, rid, body in items:
+            sym_to_id[f"_{fn_name}"] = rid
+            sym_to_id[fn_name] = rid
+            src_lines.append(
+                f"__attribute__((noinline)) uint64_t {fn_name}"
+                "(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5) {"
+            )
+            src_lines.append("  (void)x0; (void)x1; (void)x2; (void)x3; (void)x4; (void)x5;")
+            src_lines.append(body)
+            src_lines.append("}")
+        c_file = td_p / f"b_{tag}.c"
+        o_file = td_p / f"b_{tag}.o"
+        c_file.write_text("\n".join(src_lines) + "\n", encoding="utf-8")
+        cp = subprocess.run(
+            ["/usr/bin/clang", "-arch", "arm64", *opt_flags, "-Wno-everything", "-c", str(c_file), "-o", str(o_file)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if cp.returncode == 0 and o_file.exists():
+            for sym in parse_macho_obj(o_file):
+                rid = sym_to_id.get(sym.name)
+                if not rid or sym.has_relocs:
+                    continue
+                if _is_register_or_branched_leaf(sym.raw):
+                    out[rid] = sym.raw
+        elif len(items) > 1:
+            mid = len(items) // 2
+            _compile_items(td_p, items[:mid])
+            _compile_items(td_p, items[mid:])
+
+    with tempfile.TemporaryDirectory(prefix="anc_dpo_diff_") as td:
+        td_p = Path(td)
+        for c_idx in range(0, len(valid_all), chunk_size):
+            _compile_items(td_p, valid_all[c_idx : c_idx + chunk_size])
+    return out
+
+
 def build_verified_dpo_dataset(
     *,
     best_of_n_dir: Path | None = None,
     map_elites_archive: Path | None = None,
     map_elites_selfplay: Path | None = None,
     superopt_catalog: Path | None = None,
+    train_jsonl: Path | None = None,
+    exclude_splits: list[Path] | None = None,
     timeout_ms: int = 3000,
     max_tasks: int | None = None,
+    max_train_diff: int = 1200,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Build the deduplicated Z3-verified both-correct DPO dataset across all configured sources."""
+    ex_ids, ex_arm, ex_x86 = _load_exclusion_sets(exclude_splits)
     z3_cache: dict[tuple[bytes, bytes], bool] = {}
     all_pairs: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str, str, str]] = set()
-    stats = {
+    stats: dict[str, Any] = {
         "tasks_scanned": 0,
+        "excluded_heldout_rows": 0,
         "z3_checks": 0,
         "z3_proved": 0,
         "pairs_by_reason": {},
         "pairs_by_kind": {},
         "pairs_by_source": {},
+        "pairs_by_task": {},
+        "heldout_id_overlap": 0,
     }
 
     def _add_pairs(new_pairs: list[dict[str, Any]]) -> None:
@@ -247,8 +405,9 @@ def build_verified_dpo_dataset(
             stats["pairs_by_reason"][p["reason"]] = stats["pairs_by_reason"].get(p["reason"], 0) + 1
             stats["pairs_by_kind"][p["pair_kind"]] = stats["pairs_by_kind"].get(p["pair_kind"], 0) + 1
             stats["pairs_by_source"][p["source"]] = stats["pairs_by_source"].get(p["source"], 0) + 1
+            stats["pairs_by_task"][p["task"]] = stats["pairs_by_task"].get(p["task"], 0) + 1
 
-    # Source 1: Best-of-16 candidate pools + row metadata
+    # Source 1: Best-of-16 candidate pools + row metadata (filtered against held-out splits!)
     if best_of_n_dir is not None and (best_of_n_dir / "best_of_16_candidates.json.gz").exists():
         with gzip.open(best_of_n_dir / "best_of_16_candidates.json.gz", "rt", encoding="utf-8") as f:
             b16 = json.load(f)
@@ -272,6 +431,9 @@ def build_verified_dpo_dataset(
                 row = row_by_id.get(item_id)
                 if not row:
                     continue
+                if _is_excluded_row(row, ex_ids, ex_arm, ex_x86):
+                    stats["excluded_heldout_rows"] += 1
+                    continue
                 stats["tasks_scanned"] += 1
                 pairs = extract_verified_dpo_pairs_from_candidates(
                     task=task,
@@ -288,14 +450,6 @@ def build_verified_dpo_dataset(
     if map_elites_archive is not None and map_elites_archive.exists():
         me = json.loads(map_elites_archive.read_text(encoding="utf-8"))
         elites = me.get("elites_by_id", {})
-        sp_by_id: dict[str, dict[str, Any]] = {}
-        if map_elites_selfplay is not None and map_elites_selfplay.exists():
-            for ln in map_elites_selfplay.read_text(encoding="utf-8").splitlines():
-                if ln.strip():
-                    r = json.loads(ln)
-                    sp_by_id[str(r.get("id", ""))] = r
-
-        # Build baseline map from best_of_16_x86 if available
         row_lookup: dict[str, dict[str, Any]] = {}
         if best_of_n_dir is not None and (best_of_n_dir / "best_of_16_x86.json").exists():
             for r in json.loads((best_of_n_dir / "best_of_16_x86.json").read_text(encoding="utf-8")):
@@ -307,6 +461,9 @@ def build_verified_dpo_dataset(
                 continue
             row = row_lookup.get(eid)
             if not row:
+                continue
+            if _is_excluded_row(row, ex_ids, ex_arm, ex_x86):
+                stats["excluded_heldout_rows"] += 1
                 continue
             cand_hex = str(elite.get("cand_hex") or "")
             cand_words = str(elite.get("cand_u32_words") or "")
@@ -347,6 +504,9 @@ def build_verified_dpo_dataset(
                 "base_asm": str(w.get("base_asm") or ""),
                 "lifted_c": str(w.get("lifted_c") or ""),
             }
+            if _is_excluded_row(row_cat, ex_ids, ex_arm, ex_x86):
+                stats["excluded_heldout_rows"] += 1
+                continue
             stats["tasks_scanned"] += 1
             pairs = extract_verified_dpo_pairs_from_candidates(
                 task="arm64_superopt",
@@ -359,10 +519,115 @@ def build_verified_dpo_dataset(
             )
             _add_pairs(pairs)
 
+    # Source 4: Compiler-differential mining (`-O1` / `-Os` vs `-O2`) strictly over training `c_body` rows!
+    if train_jsonl is not None and train_jsonl.exists() and max_train_diff > 0:
+        train_candidates: list[dict[str, Any]] = []
+        for ln in train_jsonl.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            if _is_excluded_row(r, ex_ids, ex_arm, ex_x86):
+                stats["excluded_heldout_rows"] += 1
+                continue
+            if r.get("c_body") and r.get("arm64_hex") and int(r.get("arm64_bytes", 0) or 0) <= 128:
+                train_candidates.append(r)
+        if max_tasks is not None:
+            train_candidates = train_candidates[: min(max_tasks, max_train_diff)]
+        else:
+            train_candidates = train_candidates[:max_train_diff]
+
+        o1_map = _compile_c_bodies_batch(train_candidates, ["-O1"])
+        os_map = _compile_c_bodies_batch(train_candidates, ["-Os"])
+        o3_map = _compile_c_bodies_batch(train_candidates, ["-O3"])
+        noifcvt_map = _compile_c_bodies_batch(
+            train_candidates,
+            ["-O1", "-mllvm", "-aarch64-enable-early-ifcvt=false", "-mllvm", "-aarch64-enable-ccmp=false"],
+        )
+
+        for r in train_candidates:
+            rid = str(r.get("id") or "")
+            base_hex = str(r.get("arm64_hex") or "").strip()
+            alt_raws: list[bytes] = []
+            for m in (o1_map, os_map, o3_map, noifcvt_map):
+                raw_alt = m.get(rid)
+                if raw_alt and raw_alt.hex() != base_hex and raw_alt not in alt_raws:
+                    alt_raws.append(raw_alt)
+            if not alt_raws:
+                continue
+            cand_texts = [_bytes_to_u32_words(x) for x in alt_raws]
+            stats["tasks_scanned"] += 1
+            if r.get("x86_64_asm"):
+                _add_pairs(
+                    extract_verified_dpo_pairs_from_candidates(
+                        task="x86_to_arm64",
+                        use_paraphrase=False,
+                        row=r,
+                        candidate_texts=cand_texts,
+                        z3_cache=z3_cache,
+                        timeout_ms=timeout_ms,
+                        source_tag="clang_diff_train",
+                    )
+                )
+            if r.get("seen_prompt"):
+                _add_pairs(
+                    extract_verified_dpo_pairs_from_candidates(
+                        task="spec_to_arm64",
+                        use_paraphrase=False,
+                        row=r,
+                        candidate_texts=cand_texts,
+                        z3_cache=z3_cache,
+                        timeout_ms=timeout_ms,
+                        source_tag="clang_diff_train",
+                    )
+                )
+            # Also emit `arm64_superopt` pairs when an alternate compilation is strictly dominated
+            # (longer or non-CT) by a Z3-proved better variant (e.g. -O1/-O3 -> -O2 CT/compact)!
+            row_so = {
+                "id": rid,
+                "symbol": str(r.get("symbol") or ""),
+                "arm64_hex": base_hex,
+                "base_u32_words": _bytes_to_u32_words(bytes.fromhex(base_hex)),
+                "base_asm": str(r.get("arm64_asm") or ""),
+                "lifted_c": str(r.get("c_body") or ""),
+            }
+            _add_pairs(
+                extract_verified_dpo_pairs_from_candidates(
+                    task="arm64_superopt",
+                    use_paraphrase=False,
+                    row=row_so,
+                    candidate_texts=cand_texts,
+                    z3_cache=z3_cache,
+                    timeout_ms=timeout_ms,
+                    source_tag="clang_diff_train",
+                )
+            )
+
+    # Final airtight leakage check
+    stats["heldout_id_overlap"] = sum(1 for p in all_pairs if p["id"] in ex_ids)
     stats["z3_checks"] = len(z3_cache)
     stats["z3_proved"] = sum(1 for ok in z3_cache.values() if ok)
     stats["total_pairs"] = len(all_pairs)
     return all_pairs, stats
+
+
+def split_dpo_train_val(
+    pairs: list[dict[str, Any]],
+    val_frac: float = 0.10,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministic group-aware split by function `id` so no symbol appears in both train and val."""
+    if val_frac <= 0.0:
+        return list(pairs), []
+    train_p: list[dict[str, Any]] = []
+    val_p: list[dict[str, Any]] = []
+    threshold = int(round(val_frac * 1000))
+    for p in pairs:
+        gid = str(p.get("id") or p.get("symbol") or p.get("chosen"))
+        bucket = int(hashlib.sha256(gid.encode("utf-8")).hexdigest()[:8], 16) % 1000
+        if bucket < threshold:
+            val_p.append(p)
+        else:
+            train_p.append(p)
+    return train_p, val_p
 
 
 def main() -> int:
@@ -375,8 +640,24 @@ def main() -> int:
         type=Path,
         default=ROOT / "runs/superopt_catalog/apple_clang_superopt_wins.json",
     )
+    ap.add_argument("--train-jsonl", type=Path, default=ROOT / "data/colab_bundle/train.jsonl")
+    ap.add_argument(
+        "--exclude-splits",
+        type=Path,
+        nargs="*",
+        default=[
+            ROOT / "data/colab_bundle/val.jsonl",
+            ROOT / "data/colab_bundle/test.jsonl",
+            ROOT / "data/colab_bundle/test_dsc.jsonl",
+            ROOT / "data/synthetic_seed/val.jsonl",
+            ROOT / "data/synthetic_seed/test.jsonl",
+        ],
+    )
     ap.add_argument("--out", type=Path, default=ROOT / "data/verified_brevity_dpo.jsonl")
-    ap.add_argument("--timeout-ms", type=int, default=3000)
+    ap.add_argument("--val-out", type=Path, default=ROOT / "data/verified_brevity_dpo_val.jsonl")
+    ap.add_argument("--val-frac", type=float, default=0.10)
+    ap.add_argument("--timeout-ms", type=int, default=2500)
+    ap.add_argument("--max-train-diff", type=int, default=1500)
     ap.add_argument("--max-tasks", type=int, default=None, help="Optional cap per benchmark for fast dry-runs")
     ap.add_argument("--json", action="store_true", help="Emit summary JSON to stdout")
     args = ap.parse_args()
@@ -386,22 +667,38 @@ def main() -> int:
         map_elites_archive=args.map_elites_archive,
         map_elites_selfplay=args.map_elites_selfplay,
         superopt_catalog=args.superopt_catalog,
+        train_jsonl=args.train_jsonl,
+        exclude_splits=args.exclude_splits,
         timeout_ms=args.timeout_ms,
         max_tasks=args.max_tasks,
+        max_train_diff=args.max_train_diff,
     )
+    train_pairs, val_pairs = split_dpo_train_val(pairs, val_frac=args.val_frac)
+
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", encoding="utf-8") as f:
-        for p in pairs:
+        for p in train_pairs:
             f.write(json.dumps(p) + "\n")
+    if args.val_out is not None:
+        args.val_out.parent.mkdir(parents=True, exist_ok=True)
+        with args.val_out.open("w", encoding="utf-8") as f:
+            for p in val_pairs:
+                f.write(json.dumps(p) + "\n")
 
-    summary = {"out_path": str(args.out), **stats}
+    summary = {
+        "out_path": str(args.out.name),
+        "val_out_path": str(args.val_out.name) if args.val_out else None,
+        "train_pairs": len(train_pairs),
+        "val_pairs": len(val_pairs),
+        **stats,
+    }
     if args.json:
         print(json.dumps(summary, indent=2))
     else:
         print(
-            f"[verified-dpo] wrote {stats['total_pairs']} Z3-verified both-correct pairs "
-            f"(z3_proved={stats['z3_proved']}/{stats['z3_checks']}, reasons={stats['pairs_by_reason']}, "
-            f"kinds={stats['pairs_by_kind']}) -> {args.out}"
+            f"[verified-dpo] wrote {len(train_pairs)} train + {len(val_pairs)} val Z3-verified both-correct pairs "
+            f"(z3_proved={stats['z3_proved']}/{stats['z3_checks']}, heldout_overlap={stats['heldout_id_overlap']}, "
+            f"reasons={stats['pairs_by_reason']}, tasks={stats['pairs_by_task']}) -> {args.out}"
         )
     return 0
 

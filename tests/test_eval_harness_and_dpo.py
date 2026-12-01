@@ -258,3 +258,70 @@ def test_solved_only_grpo_shaping_and_z3_verified_dpo() -> None:
     assert p["chosen"] == "8b000000 d65f03c0"
     assert p["rejected"] == "aa0003e1 8b010000 d65f03c0"
     assert p["bytes_saved"] == 4
+
+
+def test_verified_dpo_zero_leakage_and_ct_hardening_proof(tmp_path: Path) -> None:
+    """Verify held-out split exclusion, group-aware train/val split, and branched-vs-CT Z3 proof."""
+    from pipeline.build_verified_dpo import (
+        _is_excluded_row,
+        _load_exclusion_sets,
+        split_dpo_train_val,
+    )
+    from verifier.mem_lifter import prove_branched_scalar_equiv_z3
+
+    # 1. Held-out split exclusion catches id, arm64_hex, and x86_64_hex matches
+    heldout = tmp_path / "test.jsonl"
+    heldout.write_text(
+        json.dumps({"id": "held_1", "arm64_hex": "aabbccdd", "x86_64_hex": "90c3"}) + "\n",
+        encoding="utf-8",
+    )
+    ex_ids, ex_arm, ex_x86 = _load_exclusion_sets([heldout])
+    assert _is_excluded_row({"id": "held_1"}, ex_ids, ex_arm, ex_x86)
+    assert _is_excluded_row({"id": "other", "arm64_hex": "AABBCCDD"}, ex_ids, ex_arm, ex_x86)
+    assert _is_excluded_row({"id": "other", "x86_64_hex": "90C3"}, ex_ids, ex_arm, ex_x86)
+    assert not _is_excluded_row({"id": "train_1", "arm64_hex": "11223344"}, ex_ids, ex_arm, ex_x86)
+
+    # 2. Group-aware split never places the same function id in both train and val
+    synthetic_pairs = [
+        {"id": f"fn_{i // 2}", "chosen": f"c{i}", "rejected": f"r{i}"} for i in range(40)
+    ]
+    tr, va = split_dpo_train_val(synthetic_pairs, val_frac=0.25)
+    assert tr and va
+    assert {p["id"] for p in tr}.isdisjoint({p["id"] for p in va})
+
+    # 3. Branched scalar vs CT `csel` equivalence proof (`touched_mem` fix in mem_lifter.py):
+    # CT: cmp x0, #0; csel x0, x1, x2, eq; ret
+    ct_words = [0xF100001F, 0x9A820020, 0xD65F03C0]
+    # Branched: cbnz x0, +8 (to mov x0, x2); mov x0, x1; ret; mov x0, x2; ret
+    br_words = [0xB5000060, 0xAA0103E0, 0xD65F03C0, 0xAA0203E0, 0xD65F03C0]
+    ct_raw = b"".join(w.to_bytes(4, "little") for w in ct_words)
+    br_raw = b"".join(w.to_bytes(4, "little") for w in br_words)
+    res = prove_branched_scalar_equiv_z3(br_raw, ct_raw, timeout_ms=5000)
+    assert res.get("proved_equiv") is True
+
+    # Negative: wrong branch target must be DISPROVED (zero false UNSAT)
+    bad_br_words = [0xB5000060, 0xAA0203E0, 0xD65F03C0, 0xAA0103E0, 0xD65F03C0]
+    bad_br_raw = b"".join(w.to_bytes(4, "little") for w in bad_br_words)
+    res_bad = prove_branched_scalar_equiv_z3(bad_br_raw, ct_raw, timeout_ms=5000)
+    assert res_bad.get("proved_equiv") is False
+
+    # 4. On-disk verified DPO dataset has 0 overlap with held-out splits & 0 train/val id overlap
+    dpo_tr_p = ROOT / "data/verified_brevity_dpo.jsonl"
+    dpo_va_p = ROOT / "data/verified_brevity_dpo_val.jsonl"
+    if dpo_tr_p.exists() and dpo_va_p.exists():
+        tr_rows = [json.loads(ln) for ln in dpo_tr_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        va_rows = [json.loads(ln) for ln in dpo_va_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(tr_rows) >= 200 and len(va_rows) >= 10
+        assert {r["id"] for r in tr_rows}.isdisjoint({r["id"] for r in va_rows})
+        all_ex_ids, _, _ = _load_exclusion_sets(
+            [
+                ROOT / "data/colab_bundle/val.jsonl",
+                ROOT / "data/colab_bundle/test.jsonl",
+                ROOT / "data/colab_bundle/test_dsc.jsonl",
+                ROOT / "data/synthetic_seed/val.jsonl",
+                ROOT / "data/synthetic_seed/test.jsonl",
+            ]
+        )
+        assert all(r["id"] not in all_ex_ids for r in tr_rows + va_rows)
+        assert all(r.get("z3_proved_both") is True for r in tr_rows + va_rows)
+

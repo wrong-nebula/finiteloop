@@ -23,7 +23,7 @@ import torch
 from datasets import Dataset
 from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerCallback
-from trl import GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
+from trl import DPOConfig, DPOTrainer, GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
 
 from autoresearch.grpo_shaping import shape_solved_only_grpo_rewards
 from autoresearch.prepare_eval import (
@@ -52,6 +52,11 @@ CFG: dict[str, Any] = {
     "sft_grad_accum": int(os.environ.get("ANC_SFT_GA", "0")),
     "sft_epochs": float(os.environ.get("ANC_SFT_EPOCHS", "2.0")),
     "augment_paraphrase": os.environ.get("ANC_AUG_PARA", "false").lower() == "true",
+    "dpo_data": os.environ.get("ANC_DPO_DATA", ""),
+    "dpo_fraction": float(os.environ.get("ANC_DPO_FRAC", "0.0")),
+    "dpo_beta": float(os.environ.get("ANC_DPO_BETA", "0.10")),
+    "dpo_lr": float(os.environ.get("ANC_DPO_LR", "2e-5")),
+    "dpo_epochs": float(os.environ.get("ANC_DPO_EPOCHS", "2.0")),
     "grpo_lr": float(os.environ.get("ANC_GRPO_LR", "4e-5")),
     "grpo_num_generations": int(os.environ.get("ANC_GRPO_G", "4")),
     "grpo_beta": float(os.environ.get("ANC_GRPO_BETA", "0.02")),
@@ -122,6 +127,29 @@ def build_sft_dataset(
         msgs.append({"role": "assistant", "content": get_target_text(r, target_format)})
         texts.append(tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False))
     return Dataset.from_dict({"text": texts})
+
+
+def build_dpo_dataset(dpo_path: Path, tokenizer, task_filter: str = "all") -> Dataset:
+    """Load Z3-verified both-correct DPO pairs (`data/verified_brevity_dpo.jsonl`)."""
+    prompts: list[str] = []
+    chosens: list[str] = []
+    rejecteds: list[str] = []
+    eos = tokenizer.eos_token or ""
+    for ln in dpo_path.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        r = json.loads(ln)
+        if task_filter not in ("all", "both") and r.get("task") != task_filter:
+            continue
+        if not r.get("z3_proved_both"):
+            continue
+        msgs = r.get("prompt")
+        if not isinstance(msgs, list):
+            continue
+        prompts.append(tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+        chosens.append(str(r["chosen"]).strip() + eos)
+        rejecteds.append(str(r["rejected"]).strip() + eos)
+    return Dataset.from_dict({"prompt": prompts, "chosen": chosens, "rejected": rejecteds})
 
 
 def build_grpo_dataset(rows: list[dict[str, Any]], tokenizer, task: str, target_format: str) -> Dataset:
@@ -297,6 +325,50 @@ def main() -> None:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+    # ---------------- STAGE 2.5: VERIFIED BOTH-CORRECT DPO ----------------
+    dpo_path = Path(CFG["dpo_data"]) if CFG["dpo_data"] else None
+    if dpo_path is not None and dpo_path.exists() and CFG["dpo_fraction"] > 0.0:
+        dpo_deadline = min(final_deadline, time.time() + total_budget * CFG["dpo_fraction"])
+        dpo_ds = build_dpo_dataset(dpo_path, tokenizer, task_filter=CFG["task"])
+        if len(dpo_ds) > 0 and dpo_deadline - time.time() > 10.0:
+            dpo_bs = 4 if not is_large_model else 2
+            dpo_kwargs: dict[str, Any] = dict(
+                output_dir=str(args.out_dir / "dpo"),
+                per_device_train_batch_size=dpo_bs,
+                gradient_accumulation_steps=2,
+                learning_rate=CFG["dpo_lr"],
+                beta=CFG["dpo_beta"],
+                num_train_epochs=CFG["dpo_epochs"],
+                lr_scheduler_type="cosine",
+                bf16=use_bf16,
+                fp16=not use_bf16 and torch.cuda.is_available(),
+                gradient_checkpointing=use_grad_ckpt,
+                logging_steps=10,
+                save_strategy="no",
+                report_to="none",
+                seed=CFG["seed"],
+                max_length=512,
+                max_prompt_length=384,
+            )
+            if use_grad_ckpt:
+                dpo_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+            dpo_trainer = DPOTrainer(
+                model=model,
+                ref_model=None,  # PEFT implicit frozen base reference
+                args=DPOConfig(**dpo_kwargs),
+                train_dataset=dpo_ds,
+                processing_class=tokenizer,
+                callbacks=[WallClockStopCallback(dpo_deadline)],
+            )
+            print(f"TIMING start dpo {time.perf_counter():.4f}", flush=True)
+            print(f"[stage2.5] Running Verified-DPO ({len(dpo_ds)} Z3-proved pairs, beta={CFG['dpo_beta']})...", flush=True)
+            dpo_trainer.train()
+            print(f"TIMING end dpo {time.perf_counter():.4f}", flush=True)
+            del dpo_trainer
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     # ---------------- STAGE 3: GRPO RLVR ----------------
     remaining = final_deadline - time.time()
