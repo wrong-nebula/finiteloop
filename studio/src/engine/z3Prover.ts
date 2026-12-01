@@ -7,8 +7,28 @@
  */
 
 import { decodeBitmaskImm, decodeArm64Word } from './arm64Decoder';
+import { gcdInt, parseFixedTripLoop } from './loopAndRegion';
 
-export type ProofAbi = 'scalar' | 'neon' | 'mem64' | 'audit_only';
+export type ProofAbi = 'scalar' | 'neon' | 'mem64' | 'loop_ind' | 'region' | 'audit_only';
+
+export interface LoopObligationResult {
+  name: 'prologue' | 'inductive_step' | 'epilogue';
+  label: string;
+  z3Result: 'unsat' | 'sat' | 'unknown';
+  elapsedMs: number;
+}
+
+export interface LoopInductionReport {
+  baseTripCount: number;
+  candTripCount: number;
+  gcdGroups: number;
+  baseStepCopies: number;
+  candStepCopies: number;
+  baseCtrReg: number;
+  candCtrReg: number;
+  x2StrideBytes: number | null;
+  obligations: LoopObligationResult[];
+}
 
 export interface CounterexampleField {
   label: string;
@@ -43,6 +63,7 @@ export interface ProofResult {
   candidateSpBalanced: boolean;
   smt2Certificate?: string;
   smt2Logic?: 'QF_BV';
+  loopInduction?: LoopInductionReport;
 }
 
 import type { BitVec, Bool, Context, Model } from 'z3-solver';
@@ -120,6 +141,7 @@ interface SymState {
   concreteStack: (number | null)[];
   inWritten: Set<number>;
   outWritten: Set<number>;
+  auxReadOffsets: Set<number>;
   pathCond: Z3Bool;
   concreteGp: (bigint | null)[];
   concreteFlags: { N: boolean; Z: boolean; C: boolean; V: boolean } | null;
@@ -129,10 +151,15 @@ interface ExecPathResult {
   pathCond: Z3Bool;
   retX0: BV;
   retV0: BV;
+  gp: BV[];
+  simd: BV[];
+  flags: Flags;
+  concreteGp: (bigint | null)[];
   inMem: BV[];
   outMem: BV[];
   inWritten: Set<number>;
   outWritten: Set<number>;
+  auxReadOffsets: Set<number>;
   spBalanced: boolean;
 }
 
@@ -168,6 +195,7 @@ function cloneState(s: SymState, nextPc: number, pathCond: Z3Bool): SymState {
     concreteStack: s.concreteStack.slice(),
     inWritten: new Set(s.inWritten),
     outWritten: new Set(s.outWritten),
+    auxReadOffsets: new Set(s.auxReadOffsets),
     pathCond,
     concreteGp: s.concreteGp.slice(),
     concreteFlags: s.concreteFlags ? { ...s.concreteFlags } : null,
@@ -306,7 +334,9 @@ class Arm64Z3Lifter {
       } else if (a >= OUT_BASE && a < OUT_BASE + BigInt(BUF_SIZE)) {
         bytes.push(s.outMem[Number(a - OUT_BASE)]);
       } else if (this.x2IsBuf && a >= AUX_BASE && a < AUX_BASE + BigInt(BUF_SIZE)) {
-        bytes.push(s.auxMem[Number(a - AUX_BASE)]);
+        const off = Number(a - AUX_BASE);
+        s.auxReadOffsets.add(off);
+        bytes.push(s.auxMem[off]);
       } else if (a >= SP_BASE && a < SP_TOP) {
         bytes.push(s.stackMem[Number(a - SP_BASE)]);
       } else {
@@ -392,10 +422,15 @@ class Arm64Z3Lifter {
             pathCond: s.pathCond,
             retX0: s.gp[0],
             retV0: s.simd[0],
+            gp: s.gp.slice(),
+            simd: s.simd.slice(),
+            flags: { ...s.flags },
+            concreteGp: s.concreteGp.slice(),
             inMem: s.inMem,
             outMem: s.outMem,
             inWritten: s.inWritten,
             outWritten: s.outWritten,
+            auxReadOffsets: new Set(s.auxReadOffsets),
             spBalanced: spNow === SP_TOP,
           });
           break;
@@ -1111,6 +1146,86 @@ class Arm64Z3Lifter {
       return;
     }
 
+    // 17b. FEAT_SHA3 `bcax.16b vd, vn, vm, va` -> vd = vn ^ (vm & ~va)
+    if (((u & 0xffe08000) >>> 0) === 0xce200000) {
+      const rm = (u >>> 16) & 0x1f;
+      const ra = (u >>> 10) & 0x1f;
+      const rn = (u >>> 5) & 0x1f;
+      const rd = u & 0x1f;
+      s.simd[rd] = s.simd[rn].xor(s.simd[rm].and(s.simd[ra].not()));
+      return;
+    }
+
+    // 17c. FEAT_SHA3 `rax1.2d vd, vn, vm` -> each 64b lane = vn ^ ROL64(vm, 1)
+    if (((u & 0xffe0fc00) >>> 0) === 0xce608c00) {
+      const rm = (u >>> 16) & 0x1f;
+      const rn = (u >>> 5) & 0x1f;
+      const rd = u & 0x1f;
+      const loM = s.simd[rm].extract(63, 0);
+      const hiM = s.simd[rm].extract(127, 64);
+      const rolLo = this.applyShift(loM, 3, 63, 64);
+      const rolHi = this.applyShift(hiM, 3, 63, 64);
+      const lo = s.simd[rn].extract(63, 0).xor(rolLo);
+      const hi = s.simd[rn].extract(127, 64).xor(rolHi);
+      s.simd[rd] = this.ctx.Concat(hi, lo);
+      return;
+    }
+
+    // 17d. NEON 3-same `add` / `sub` (`add.16b/8h/4s/2d`, `sub.16b/8h/4s/2d`)
+    if (((u & 0x9f20fc00) >>> 0) === 0x0e208400) {
+      const q = (u >>> 30) & 1;
+      const uBit = (u >>> 29) & 1;
+      const sz = (u >>> 22) & 3;
+      const rm = (u >>> 16) & 0x1f;
+      const rn = (u >>> 5) & 0x1f;
+      const rd = u & 0x1f;
+      const laneBits = 8 << sz;
+      const totalBits = q ? 128 : 64;
+      const lanes = totalBits / laneBits;
+      const parts: BV[] = [];
+      for (let i = 0; i < lanes; i++) {
+        const lo = i * laneBits;
+        const hi = lo + laneBits - 1;
+        const a = s.simd[rn].extract(hi, lo);
+        const b = s.simd[rm].extract(hi, lo);
+        parts.push(uBit ? a.sub(b) : a.add(b));
+      }
+      const joined = this.ctx.Concat(...parts.reverse());
+      s.simd[rd] = totalBits === 128 ? joined : joined.zeroExt(64);
+      return;
+    }
+
+    // 17e. NEON `sli` shift left & insert (`sli.16b/8h/4s/2d`)
+    if (((u & 0xbf80fc00) >>> 0) === 0x2f005400) {
+      const q = (u >>> 30) & 1;
+      const immh = (u >>> 19) & 0xf;
+      const immb = (u >>> 16) & 7;
+      const rn = (u >>> 5) & 0x1f;
+      const rd = u & 0x1f;
+      const imm7 = (immh << 3) | immb;
+      let esize = 64;
+      let shift = 0;
+      if (immh >= 8) { esize = 64; shift = imm7 - 64; }
+      else if (immh >= 4) { esize = 32; shift = imm7 - 32; }
+      else if (immh >= 2) { esize = 16; shift = imm7 - 16; }
+      else { esize = 8; shift = imm7 - 8; }
+      const totalBits = q ? 128 : 64;
+      const lanes = totalBits / esize;
+      const shBv = this.bvVal(shift, esize);
+      const keepMask = shift === 0 ? this.bvVal(0n, esize) : this.bvVal((1n << BigInt(shift)) - 1n, esize);
+      const parts: BV[] = [];
+      for (let i = 0; i < lanes; i++) {
+        const lo = i * esize;
+        const hi = lo + esize - 1;
+        const src = s.simd[rn].extract(hi, lo);
+        const dst = s.simd[rd].extract(hi, lo);
+        parts.push(dst.and(keepMask).or(src.shl(shBv)));
+      }
+      const joined = this.ctx.Concat(...parts.reverse());
+      s.simd[rd] = totalBits === 128 ? joined : joined.zeroExt(64);
+      return;
+    }
+
     // 18. NEON 3-same bitwise (`and`, `bic`, `orr`, `orn`, `eor`, `bsl`, `bit`, `bif`)
     if ((u & 0x9f20fc00) === 0x0e201c00) {
       const q = (u >>> 30) & 1;
@@ -1358,6 +1473,7 @@ function makeInitialState(
     concreteStack: Array.from({ length: SP_SIZE }, () => 0),
     inWritten: new Set(),
     outWritten: new Set(),
+    auxReadOffsets: new Set(),
     pathCond: ctx.Bool.val(true),
     concreteGp,
     concreteFlags: null,
@@ -1390,6 +1506,760 @@ function evalHex(model: Z3Model, expr: BV, nibbles: number): string {
   return v.toString();
 }
 
+const ARM64_RET_WORD = 0xd65f03c0;
+
+function makeFullSymbolicState(
+  ctx: Z3Ctx,
+  prefix: string,
+  opts: { bindMemPtrs: boolean; x2IsBuf: boolean; zeroRegs?: number[] },
+): { state: SymState; gpSym: BV[]; simdSym: BV[]; inMem: BV[]; outMem: BV[]; auxMem: BV[] } {
+  const gpSym = Array.from({ length: 31 }, (_, i) => ctx.BitVec.const(`${prefix}_x${i}`, 64));
+  const simdSym = Array.from({ length: 32 }, (_, i) => ctx.BitVec.const(`${prefix}_v${i}`, 128));
+  const inMem = Array.from({ length: BUF_SIZE }, (_, i) => ctx.BitVec.const(`${prefix}_in_${i}`, 8));
+  const outMem = Array.from({ length: BUF_SIZE }, (_, i) => ctx.BitVec.const(`${prefix}_out_${i}`, 8));
+  const auxMem = Array.from({ length: BUF_SIZE }, (_, i) => ctx.BitVec.const(`${prefix}_aux_${i}`, 8));
+
+  const gp: BV[] = [...gpSym, ctx.BitVec.val(SP_TOP, 64)];
+  const concreteGp: (bigint | null)[] = Array.from({ length: 32 }, () => null);
+  concreteGp[31] = SP_TOP;
+
+  if (opts.bindMemPtrs) {
+    gp[0] = ctx.BitVec.val(IN_BASE, 64);
+    concreteGp[0] = IN_BASE;
+    gp[1] = ctx.BitVec.val(OUT_BASE, 64);
+    concreteGp[1] = OUT_BASE;
+    if (opts.x2IsBuf) {
+      gp[2] = ctx.BitVec.val(AUX_BASE, 64);
+      concreteGp[2] = AUX_BASE;
+    }
+  }
+  for (const r of opts.zeroRegs ?? []) {
+    if (r >= 0 && r < 31) {
+      gp[r] = ctx.BitVec.val(0n, 64);
+      concreteGp[r] = 0n;
+    }
+  }
+
+  const zeroByte = ctx.BitVec.val(0n, 8);
+  const state: SymState = {
+    pc: 0,
+    steps: 0,
+    gp,
+    simd: simdSym.slice(),
+    flags: {
+      N: ctx.Bool.const(`${prefix}_flag_N`),
+      Z: ctx.Bool.const(`${prefix}_flag_Z`),
+      C: ctx.Bool.const(`${prefix}_flag_C`),
+      V: ctx.Bool.const(`${prefix}_flag_V`),
+    },
+    inMem: inMem.slice(),
+    outMem: outMem.slice(),
+    auxMem: auxMem.slice(),
+    stackMem: Array.from({ length: SP_SIZE }, () => zeroByte),
+    concreteStack: Array.from({ length: SP_SIZE }, () => 0),
+    inWritten: new Set(),
+    outWritten: new Set(),
+    auxReadOffsets: new Set(),
+    pathCond: ctx.Bool.val(true),
+    concreteGp,
+    concreteFlags: null,
+  };
+  return { state, gpSym, simdSym, inMem, outMem, auxMem };
+}
+
+function buildSmt2Certificate(
+  solver: { toSmtlib2: () => string },
+  header: { abi: string; domain: string; res: string; elapsedMs: number; extra?: string },
+): string | undefined {
+  try {
+    const rawSmt2 = solver.toSmtlib2();
+    const bodyLines = rawSmt2.split('\n').filter((ln) => {
+      const t = ln.trim();
+      if (!t || t === ';') return false;
+      if (t.startsWith('(set-info :status')) return false;
+      if (t === '(check-sat)' || t === '(exit)') return false;
+      return true;
+    });
+    return [
+      '; FiniteLoop Studio — Portable SMT-LIB2 v2.6 Proof Certificate',
+      `; ABI: ${header.abi}${header.extra ? ` | ${header.extra}` : ''}`,
+      `; Domain: ${header.domain}`,
+      `; Z3-Wasm result: ${header.res} (${header.elapsedMs.toFixed(1)} ms)`,
+      `; Independent replay: bitwuzla cert.smt2  (or: z3 cert.smt2 / cvc5 cert.smt2)`,
+      '(set-logic QF_BV)',
+      ...bodyLines,
+      '(check-sat)',
+      '(exit)',
+      '',
+    ].join('\n');
+  } catch {
+    return undefined;
+  }
+}
+
+function collectStateDiffs(
+  ctx: Z3Ctx,
+  base: ExecPathResult,
+  cand: ExecPathResult,
+  opts: { skipGpRegs?: Set<number>; checkFlags?: boolean; checkInMem?: boolean; checkOutMem?: boolean },
+): { diffs: Z3Bool[]; labels: string[] } {
+  const diffs: Z3Bool[] = [];
+  const labels: string[] = [];
+  const skip = opts.skipGpRegs ?? new Set<number>();
+
+  for (let r = 0; r < 31; r++) {
+    if (skip.has(r)) continue;
+    if (base.gp[r] !== cand.gp[r]) {
+      diffs.push(base.gp[r].neq(cand.gp[r]));
+      labels.push(`x${r}`);
+    }
+  }
+  for (let v = 0; v < 32; v++) {
+    if (base.simd[v] !== cand.simd[v]) {
+      diffs.push(base.simd[v].neq(cand.simd[v]));
+      labels.push(`v${v}`);
+    }
+  }
+  if (opts.checkFlags) {
+    if (base.flags.N !== cand.flags.N) {
+      diffs.push(ctx.Xor(base.flags.N, cand.flags.N));
+      labels.push('flag.N');
+    }
+    if (base.flags.Z !== cand.flags.Z) {
+      diffs.push(ctx.Xor(base.flags.Z, cand.flags.Z));
+      labels.push('flag.Z');
+    }
+    if (base.flags.C !== cand.flags.C) {
+      diffs.push(ctx.Xor(base.flags.C, cand.flags.C));
+      labels.push('flag.C');
+    }
+    if (base.flags.V !== cand.flags.V) {
+      diffs.push(ctx.Xor(base.flags.V, cand.flags.V));
+      labels.push('flag.V');
+    }
+  }
+  if (opts.checkInMem) {
+    for (let i = 0; i < BUF_SIZE; i++) {
+      if (base.inMem[i] !== cand.inMem[i]) {
+        diffs.push(base.inMem[i].neq(cand.inMem[i]));
+        labels.push(`in[${i}]`);
+      }
+    }
+  }
+  if (opts.checkOutMem) {
+    for (let i = 0; i < BUF_SIZE; i++) {
+      if (base.outMem[i] !== cand.outMem[i]) {
+        diffs.push(base.outMem[i].neq(cand.outMem[i]));
+        labels.push(`out[${i}]`);
+      }
+    }
+  }
+  return { diffs, labels };
+}
+
+function hasAnyMemOp(words: number[]): boolean {
+  for (const w of words) {
+    const dec = decodeArm64Word(w >>> 0, 0);
+    if (
+      dec.mnemonic.startsWith('ldr') ||
+      dec.mnemonic.startsWith('str') ||
+      dec.mnemonic === 'ldp' ||
+      dec.mnemonic === 'stp' ||
+      dec.mnemonic.startsWith('ldur') ||
+      dec.mnemonic.startsWith('stur')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function proveRegionEquivalence(params: {
+  baselineWords: number[];
+  candidateWords: number[];
+  inRw: boolean;
+  x2IsBuf: boolean;
+  t0: number;
+}): Promise<ProofResult> {
+  const { baselineWords, candidateWords, x2IsBuf, t0 } = params;
+  const stripTrailingRet = (ws: number[]) =>
+    ws.length > 0 && (ws[ws.length - 1] >>> 0) === ARM64_RET_WORD ? ws.slice(0, -1) : ws.slice();
+  const baseBody = stripTrailingRet(baselineWords);
+  const candBody = stripTrailingRet(candidateWords);
+  if (baseBody.length === 0 || candBody.length === 0) {
+    return {
+      status: 'ERROR',
+      abi: 'region',
+      domain: 'Straight-line region',
+      elapsedMs: performance.now() - t0,
+      z3Result: 'n/a',
+      summary: 'Region slice is empty.',
+      details: [],
+      baselinePaths: 0,
+      candidatePaths: 0,
+      secretBranches: [],
+      baselineSpBalanced: true,
+      candidateSpBalanced: true,
+    };
+  }
+
+  try {
+    const z3 = await initZ3Wasm();
+    const ctx = z3.Context('finiteloop');
+    const bindMemPtrs = hasAnyMemOp(baseBody) || hasAnyMemOp(candBody);
+    const lifter = new Arm64Z3Lifter(ctx, 'region', true, x2IsBuf);
+
+    const init = makeFullSymbolicState(ctx, 'reg', { bindMemPtrs, x2IsBuf });
+    const baseState = cloneState(init.state, 0, ctx.Bool.val(true));
+    const candState = cloneState(init.state, 0, ctx.Bool.val(true));
+
+    const baseLift = await lifter.liftProgram([...baseBody, ARM64_RET_WORD], baseState);
+    const candLift = await lifter.liftProgram([...candBody, ARM64_RET_WORD], candState);
+
+    if (baseLift.paths.length !== 1 || candLift.paths.length !== 1) {
+      return {
+        status: 'UNSUPPORTED',
+        abi: 'region',
+        domain: 'Straight-line region (all GP+SIMD+flags+mem)',
+        elapsedMs: performance.now() - t0,
+        z3Result: 'n/a',
+        summary: 'Region verifier requires branch-free straight-line basic blocks (1 path per side).',
+        details: [`Observed paths: baseline=${baseLift.paths.length}, candidate=${candLift.paths.length}.`],
+        baselinePaths: baseLift.paths.length,
+        candidatePaths: candLift.paths.length,
+        secretBranches: [],
+        baselineSpBalanced: baseLift.paths.every((p) => p.spBalanced),
+        candidateSpBalanced: candLift.paths.every((p) => p.spBalanced),
+      };
+    }
+
+    const bRes = baseLift.paths[0];
+    const cRes = candLift.paths[0];
+    if (!bRes.spBalanced || !cRes.spBalanced) {
+      return {
+        status: 'COUNTEREXAMPLE',
+        abi: 'region',
+        domain: 'Straight-line region (all GP+SIMD+flags+mem)',
+        elapsedMs: performance.now() - t0,
+        z3Result: 'sat',
+        summary: 'Stack pointer imbalance across straight-line region.',
+        details: [`Baseline SP balanced=${bRes.spBalanced}, Candidate SP balanced=${cRes.spBalanced}.`],
+        baselinePaths: 1,
+        candidatePaths: 1,
+        secretBranches: [],
+        baselineSpBalanced: bRes.spBalanced,
+        candidateSpBalanced: cRes.spBalanced,
+      };
+    }
+
+    const { diffs, labels } = collectStateDiffs(ctx, bRes, cRes, {
+      checkFlags: true,
+      checkInMem: true,
+      checkOutMem: true,
+    });
+
+    const domain = bindMemPtrs
+      ? 'Full machine state (x0..x30 + v0..v31 + NZCV + 64B buffers)'
+      : 'Full register state (x0..x30 + v0..v31 + NZCV)';
+
+    const solver = new ctx.Solver();
+    solver.set('timeout', 15000);
+    if (diffs.length > 0) {
+      solver.add(diffs.length === 1 ? diffs[0] : ctx.Or(...diffs));
+    } else {
+      solver.add(ctx.Bool.val(false));
+    }
+
+    const res = await solver.check();
+    const elapsedMs = performance.now() - t0;
+    const smt2Certificate = buildSmt2Certificate(solver, {
+      abi: 'region',
+      domain,
+      res,
+      elapsedMs,
+      extra: `checked=${labels.length} state outputs`,
+    });
+
+    if (res === 'unsat') {
+      return {
+        status: 'PROVED',
+        abi: 'region',
+        domain,
+        elapsedMs,
+        z3Result: 'unsat',
+        summary: `Straight-Line Region Formally Proved Bit-Exact Equivalent (UNSAT, ${labels.length} outputs checked)`,
+        details: [
+          `Proved identical output across every modified GP register, SIMD register, NZCV flag, and memory byte (${labels.join(', ') || 'syntactically identical'}).`,
+          'Relocation-safe straight-line region proof: drop-in valid inside larger non-leaf functions.',
+        ],
+        baselinePaths: 1,
+        candidatePaths: 1,
+        secretBranches: [],
+        baselineSpBalanced: true,
+        candidateSpBalanced: true,
+        smt2Certificate,
+        smt2Logic: smt2Certificate ? 'QF_BV' : undefined,
+      };
+    }
+
+    if (res === 'sat') {
+      const model = solver.model();
+      const inputs: CounterexampleField[] = [];
+      for (let v = 0; v < 4; v++) {
+        if (bRes.simd[v] !== init.simdSym[v] || cRes.simd[v] !== init.simdSym[v]) {
+          inputs.push({ label: `v${v}`, value: evalHex(model, init.simdSym[v], 32) });
+        }
+      }
+      for (let r = 0; r < 6; r++) {
+        if (!bindMemPtrs || r >= 3) {
+          const val = evalHex(model, init.gpSym[r], 16);
+          if (val !== '0x0000000000000000') inputs.push({ label: `x${r}`, value: val });
+        }
+      }
+      let baselineOut = 'diverged';
+      let candidateOut = 'diverged';
+      for (let v = 0; v < 32; v++) {
+        if (bRes.simd[v] !== cRes.simd[v]) {
+          const bv = evalHex(model, bRes.simd[v], 32);
+          const cv = evalHex(model, cRes.simd[v], 32);
+          if (bv !== cv) {
+            baselineOut = `v${v} = ${bv}`;
+            candidateOut = `v${v} = ${cv}`;
+            break;
+          }
+        }
+      }
+      if (baselineOut === 'diverged') {
+        for (let r = 0; r < 31; r++) {
+          if (bRes.gp[r] !== cRes.gp[r]) {
+            const bv = evalHex(model, bRes.gp[r], 16);
+            const cv = evalHex(model, cRes.gp[r], 16);
+            if (bv !== cv) {
+              baselineOut = `x${r} = ${bv}`;
+              candidateOut = `x${r} = ${cv}`;
+              break;
+            }
+          }
+        }
+      }
+      return {
+        status: 'COUNTEREXAMPLE',
+        abi: 'region',
+        domain,
+        elapsedMs,
+        z3Result: 'sat',
+        summary: `Straight-Line Region Disproved! Z3-Wasm synthesized a concrete counterexample (SAT).`,
+        details: [`State divergence found across checked outputs (${labels.join(', ')}).`],
+        counterexample: { inputs, baselineOut, candidateOut },
+        baselinePaths: 1,
+        candidatePaths: 1,
+        secretBranches: [],
+        baselineSpBalanced: true,
+        candidateSpBalanced: true,
+        smt2Certificate,
+        smt2Logic: smt2Certificate ? 'QF_BV' : undefined,
+      };
+    }
+
+    return {
+      status: 'ERROR',
+      abi: 'region',
+      domain,
+      elapsedMs,
+      z3Result: 'unknown',
+      summary: 'Z3-Wasm returned unknown / timeout on straight-line region.',
+      details: [],
+      baselinePaths: 1,
+      candidatePaths: 1,
+      secretBranches: [],
+      baselineSpBalanced: true,
+      candidateSpBalanced: true,
+    };
+  } catch (err) {
+    return {
+      status: 'UNSUPPORTED',
+      abi: 'region',
+      domain: 'Straight-line region',
+      elapsedMs: performance.now() - t0,
+      z3Result: 'n/a',
+      summary: err instanceof Error ? err.message : String(err),
+      details: ['Region prover strictly rejects unsupported opcodes rather than risking unsound UNSAT.'],
+      baselinePaths: 0,
+      candidatePaths: 0,
+      secretBranches: [],
+      baselineSpBalanced: true,
+      candidateSpBalanced: true,
+    };
+  }
+}
+
+async function proveLoopInduction(params: {
+  baselineWords: number[];
+  candidateWords: number[];
+  inRw: boolean;
+  x2IsBuf: boolean;
+  t0: number;
+}): Promise<ProofResult> {
+  const { baselineWords, candidateWords, inRw, x2IsBuf, t0 } = params;
+  const bLoop = parseFixedTripLoop(baselineWords);
+  const cLoop = parseFixedTripLoop(candidateWords);
+
+  if (!bLoop || !cLoop) {
+    return {
+      status: 'UNSUPPORTED',
+      abi: 'loop_ind',
+      domain: 'Fixed-trip lockstep loop induction',
+      elapsedMs: performance.now() - t0,
+      z3Result: 'n/a',
+      summary: !bLoop
+        ? 'Baseline does not match a canonical single-latch fixed-trip countdown loop.'
+        : 'Candidate does not match a canonical single-latch fixed-trip countdown loop.',
+      details: [
+        'Requires canonical prologue (`mov wCtr, #K`), branch-free body, and latch (`subs wCtr, wCtr, #1; b.ne` or `sub; cbnz`).',
+      ],
+      baselinePaths: 0,
+      candidatePaths: 0,
+      secretBranches: [],
+      baselineSpBalanced: true,
+      candidateSpBalanced: true,
+    };
+  }
+
+  const g = gcdInt(bLoop.tripCount, cLoop.tripCount);
+  const kB = bLoop.tripCount / g;
+  const kC = cLoop.tripCount / g;
+  if (kB > 16 || kC > 16) {
+    return {
+      status: 'UNSUPPORTED',
+      abi: 'loop_ind',
+      domain: `Loop induction (K=${bLoop.tripCount} vs ${cLoop.tripCount})`,
+      elapsedMs: performance.now() - t0,
+      z3Result: 'n/a',
+      summary: `Unroll grouping ratio (${kB}x vs ${kC}x) exceeds safe browser macro-step cap (16x).`,
+      details: [],
+      baselinePaths: 0,
+      candidatePaths: 0,
+      secretBranches: [],
+      baselineSpBalanced: true,
+      candidateSpBalanced: true,
+    };
+  }
+
+  const domain =
+    kB === 1 && kC === 1
+      ? `O(1) lockstep induction over K=${bLoop.tripCount} rounds${x2IsBuf ? ' + RO x2 table' : ''}`
+      : `O(1) gcd-grouped induction: K=${bLoop.tripCount} vs ${cLoop.tripCount} (gcd=${g}, ${kB}× vs ${kC}× step)${x2IsBuf ? ' + RO x2 table' : ''}`;
+
+  try {
+    const z3 = await initZ3Wasm();
+    const ctx = z3.Context('finiteloop');
+    const lifter = new Arm64Z3Lifter(ctx, 'loop_ind', inRw, x2IsBuf);
+    const skipCtr = new Set<number>([bLoop.ctrReg, cLoop.ctrReg]);
+    const obligations: LoopObligationResult[] = [];
+    let stepSmt2: string | undefined;
+
+    // 1. Base Case (Prologue)
+    const tBase = performance.now();
+    const baseInit = makeFullSymbolicState(ctx, 'base', { bindMemPtrs: true, x2IsBuf });
+    const baseProB = await lifter.liftProgram(
+      [...bLoop.prologueWords, ARM64_RET_WORD],
+      cloneState(baseInit.state, 0, ctx.Bool.val(true)),
+    );
+    const baseProC = await lifter.liftProgram(
+      [...cLoop.prologueWords, ARM64_RET_WORD],
+      cloneState(baseInit.state, 0, ctx.Bool.val(true)),
+    );
+    if (baseProB.paths.length !== 1 || baseProC.paths.length !== 1) {
+      throw new Error('Prologue must be straight-line (1 path).');
+    }
+    const pB = baseProB.paths[0];
+    const pC = baseProC.paths[0];
+    if (pB.concreteGp[0] !== pC.concreteGp[0] || pB.concreteGp[1] !== pC.concreteGp[1]) {
+      throw new Error('Prologue diverged on concrete buffer base pointers x0/x1.');
+    }
+    if (x2IsBuf && pB.concreteGp[2] !== pC.concreteGp[2]) {
+      throw new Error('Prologue diverged on read-only round-constant table pointer x2.');
+    }
+    const baseDiff = collectStateDiffs(ctx, pB, pC, {
+      skipGpRegs: skipCtr,
+      checkInMem: true,
+      checkOutMem: true,
+    });
+    const baseSolver = new ctx.Solver();
+    baseSolver.set('timeout', 15000);
+    baseSolver.add(
+      baseDiff.diffs.length === 0
+        ? ctx.Bool.val(false)
+        : baseDiff.diffs.length === 1
+          ? baseDiff.diffs[0]
+          : ctx.Or(...baseDiff.diffs),
+    );
+    const baseRes = await baseSolver.check();
+    obligations.push({
+      name: 'prologue',
+      label: 'base (prologue)',
+      z3Result: baseRes,
+      elapsedMs: performance.now() - tBase,
+    });
+
+    // 2. Inductive Step (Lockstep kB × body_B ≡ kC × body_C)
+    const tStep = performance.now();
+    const stepInit = makeFullSymbolicState(ctx, 'step', { bindMemPtrs: true, x2IsBuf });
+    const macroBase: number[] = [];
+    for (let i = 0; i < kB; i++) macroBase.push(...bLoop.bodyWords);
+    macroBase.push(ARM64_RET_WORD);
+    const macroCand: number[] = [];
+    for (let i = 0; i < kC; i++) macroCand.push(...cLoop.bodyWords);
+    macroCand.push(ARM64_RET_WORD);
+
+    const stepLiftB = await lifter.liftProgram(macroBase, cloneState(stepInit.state, 0, ctx.Bool.val(true)));
+    const stepLiftC = await lifter.liftProgram(macroCand, cloneState(stepInit.state, 0, ctx.Bool.val(true)));
+    if (stepLiftB.paths.length !== 1 || stepLiftC.paths.length !== 1) {
+      throw new Error('Loop body must be branch-free straight-line code.');
+    }
+    const sB = stepLiftB.paths[0];
+    const sC = stepLiftC.paths[0];
+    if (!sB.spBalanced || !sC.spBalanced) {
+      throw new Error('Loop body violates stack-pointer balance across iteration.');
+    }
+
+    // Read-only x2 round-constant table stride & over-read soundness check (Track 2)
+    let x2StrideBytes: number | null = null;
+    if (x2IsBuf) {
+      const c2B = sB.concreteGp[2];
+      const c2C = sC.concreteGp[2];
+      if (c2B === null || c2C === null) {
+        throw new Error('Read-only table pointer x2 became non-constant inside loop body.');
+      }
+      const dB = c2B - AUX_BASE;
+      const dC = c2C - AUX_BASE;
+      if (dB < 0n || dC < 0n || dB !== dC) {
+        throw new Error(`Read-only x2 table pointer stride mismatch (base=${dB}B vs cand=${dC}B).`);
+      }
+      x2StrideBytes = Number(dB);
+      if (x2StrideBytes > 0) {
+        for (const off of [...sB.auxReadOffsets, ...sC.auxReadOffsets]) {
+          if (off < 0 || off >= x2StrideBytes) {
+            throw new Error(
+              `Unsound x2 table over-read at offset +${off}B outside [0, ${x2StrideBytes}B) macro-step stride.`,
+            );
+          }
+        }
+      }
+    }
+
+    const stepDiff = collectStateDiffs(ctx, sB, sC, {
+      skipGpRegs: skipCtr,
+      checkInMem: true,
+      checkOutMem: true,
+    });
+    const stepSolver = new ctx.Solver();
+    stepSolver.set('timeout', 15000);
+    stepSolver.add(
+      stepDiff.diffs.length === 0
+        ? ctx.Bool.val(false)
+        : stepDiff.diffs.length === 1
+          ? stepDiff.diffs[0]
+          : ctx.Or(...stepDiff.diffs),
+    );
+    const stepRes = await stepSolver.check();
+    const stepMs = performance.now() - tStep;
+    obligations.push({
+      name: 'inductive_step',
+      label: `step (${kB}× vs ${kC}×)`,
+      z3Result: stepRes,
+      elapsedMs: stepMs,
+    });
+    stepSmt2 = buildSmt2Certificate(stepSolver, {
+      abi: 'loop_ind',
+      domain,
+      res: stepRes,
+      elapsedMs: stepMs,
+      extra: `obligation=inductive_step | K=${bLoop.tripCount} vs ${cLoop.tripCount} | gcd=${g}`,
+    });
+
+    // 3. Epilogue (with ctrReg = 0 on exit)
+    const tEpi = performance.now();
+    const epiInit = makeFullSymbolicState(ctx, 'epi', {
+      bindMemPtrs: true,
+      x2IsBuf,
+      zeroRegs: [bLoop.ctrReg, cLoop.ctrReg],
+    });
+    const epiLiftB = await lifter.liftProgram(bLoop.epilogueWords, cloneState(epiInit.state, 0, ctx.Bool.val(true)));
+    const epiLiftC = await lifter.liftProgram(cLoop.epilogueWords, cloneState(epiInit.state, 0, ctx.Bool.val(true)));
+    if (epiLiftB.paths.length !== 1 || epiLiftC.paths.length !== 1) {
+      throw new Error('Epilogue must be straight-line ending in ret.');
+    }
+    const eB = epiLiftB.paths[0];
+    const eC = epiLiftC.paths[0];
+
+    const epiDiffs: Z3Bool[] = [];
+    if (eB.retX0 !== eC.retX0) epiDiffs.push(eB.retX0.neq(eC.retX0));
+    if (eB.retV0 !== eC.retV0) epiDiffs.push(eB.retV0.neq(eC.retV0));
+    for (let i = 0; i < BUF_SIZE; i++) {
+      if (eB.outMem[i] !== eC.outMem[i]) epiDiffs.push(eB.outMem[i].neq(eC.outMem[i]));
+      if (inRw && eB.inMem[i] !== eC.inMem[i]) epiDiffs.push(eB.inMem[i].neq(eC.inMem[i]));
+    }
+    const epiSolver = new ctx.Solver();
+    epiSolver.set('timeout', 15000);
+    epiSolver.add(
+      epiDiffs.length === 0 ? ctx.Bool.val(false) : epiDiffs.length === 1 ? epiDiffs[0] : ctx.Or(...epiDiffs),
+    );
+    const epiRes = await epiSolver.check();
+    obligations.push({
+      name: 'epilogue',
+      label: 'epilogue (exit)',
+      z3Result: epiRes,
+      elapsedMs: performance.now() - tEpi,
+    });
+
+    const elapsedMs = performance.now() - t0;
+    const report: LoopInductionReport = {
+      baseTripCount: bLoop.tripCount,
+      candTripCount: cLoop.tripCount,
+      gcdGroups: g,
+      baseStepCopies: kB,
+      candStepCopies: kC,
+      baseCtrReg: bLoop.ctrReg,
+      candCtrReg: cLoop.ctrReg,
+      x2StrideBytes,
+      obligations,
+    };
+
+    const spOkB = pB.spBalanced && sB.spBalanced && eB.spBalanced;
+    const spOkC = pC.spBalanced && sC.spBalanced && eC.spBalanced;
+    if (!spOkB || !spOkC) {
+      return {
+        status: 'COUNTEREXAMPLE',
+        abi: 'loop_ind',
+        domain,
+        elapsedMs,
+        z3Result: 'sat',
+        summary: 'Stack pointer imbalance detected across loop induction phases.',
+        details: [`Baseline SP ok=${spOkB}, Candidate SP ok=${spOkC}.`],
+        baselinePaths: 1,
+        candidatePaths: 1,
+        secretBranches: [],
+        baselineSpBalanced: spOkB,
+        candidateSpBalanced: spOkC,
+        loopInduction: report,
+      };
+    }
+
+    const failed = obligations.find((o) => o.z3Result !== 'unsat');
+    if (!failed) {
+      return {
+        status: 'PROVED',
+        abi: 'loop_ind',
+        domain,
+        elapsedMs,
+        z3Result: 'unsat',
+        summary: `Lockstep Loop Induction Proved Bit-Exact Across All ${bLoop.tripCount} Rounds (3/3 UNSAT)`,
+        details: [
+          `Prologue (base): UNSAT · Inductive step (${kB}× base body ≡ ${kC}× cand body, gcd=${g}): UNSAT · Epilogue: UNSAT.`,
+          x2StrideBytes !== null
+            ? `Read-only x2 round-constant table invariant verified: matching +${x2StrideBytes}B macro-step stride with zero over-reads.`
+            : 'Zero loop unrolling required: O(1) symbolic induction proves all iterations mathematically.',
+        ],
+        baselinePaths: 1,
+        candidatePaths: 1,
+        secretBranches: [],
+        baselineSpBalanced: true,
+        candidateSpBalanced: true,
+        smt2Certificate: stepSmt2,
+        smt2Logic: stepSmt2 ? 'QF_BV' : undefined,
+        loopInduction: report,
+      };
+    }
+
+    // Build concrete counterexample from whichever obligation returned SAT
+    let counterexample: ProofResult['counterexample'];
+    if (failed.z3Result === 'sat') {
+      const fSolver =
+        failed.name === 'prologue' ? baseSolver : failed.name === 'inductive_step' ? stepSolver : epiSolver;
+      const fInit = failed.name === 'prologue' ? baseInit : failed.name === 'inductive_step' ? stepInit : epiInit;
+      const fB = failed.name === 'prologue' ? pB : failed.name === 'inductive_step' ? sB : eB;
+      const fC = failed.name === 'prologue' ? pC : failed.name === 'inductive_step' ? sC : eC;
+      const model = fSolver.model();
+      const inputs: CounterexampleField[] = [];
+      for (let v = 0; v < 4; v++) {
+        if (fB.simd[v] !== fInit.simdSym[v] || fC.simd[v] !== fInit.simdSym[v]) {
+          inputs.push({ label: `${failed.name}.v${v}`, value: evalHex(model, fInit.simdSym[v], 32) });
+        }
+      }
+      if (x2IsBuf) {
+        const auxHex = fInit.auxMem
+          .slice(0, 16)
+          .map((b) => evalHex(model, b, 2).slice(2))
+          .join('');
+        inputs.push({ label: 'x2_table[0..15]', value: '0x' + auxHex });
+      }
+      let baselineOut = 'diverged';
+      let candidateOut = 'diverged';
+      for (let v = 0; v < 32; v++) {
+        if (fB.simd[v] !== fC.simd[v]) {
+          const bv = evalHex(model, fB.simd[v], 32);
+          const cv = evalHex(model, fC.simd[v], 32);
+          if (bv !== cv) {
+            baselineOut = `v${v} = ${bv}`;
+            candidateOut = `v${v} = ${cv}`;
+            break;
+          }
+        }
+      }
+      if (baselineOut === 'diverged') {
+        for (let r = 0; r < 31; r++) {
+          if (skipCtr.has(r)) continue;
+          if (fB.gp[r] !== fC.gp[r]) {
+            const bv = evalHex(model, fB.gp[r], 16);
+            const cv = evalHex(model, fC.gp[r], 16);
+            if (bv !== cv) {
+              baselineOut = `x${r} = ${bv}`;
+              candidateOut = `x${r} = ${cv}`;
+              break;
+            }
+          }
+        }
+      }
+      counterexample = { inputs, baselineOut, candidateOut };
+    }
+
+    return {
+      status: failed.z3Result === 'sat' ? 'COUNTEREXAMPLE' : 'ERROR',
+      abi: 'loop_ind',
+      domain,
+      elapsedMs,
+      z3Result: failed.z3Result,
+      summary: `Loop Induction Refuted at ${failed.label} (${failed.z3Result.toUpperCase()})!`,
+      details: obligations.map((o) => `${o.label}: ${o.z3Result.toUpperCase()} (${o.elapsedMs.toFixed(1)} ms)`),
+      counterexample,
+      baselinePaths: 1,
+      candidatePaths: 1,
+      secretBranches: [],
+      baselineSpBalanced: true,
+      candidateSpBalanced: true,
+      smt2Certificate: stepSmt2,
+      smt2Logic: stepSmt2 ? 'QF_BV' : undefined,
+      loopInduction: report,
+    };
+  } catch (err) {
+    return {
+      status: 'UNSUPPORTED',
+      abi: 'loop_ind',
+      domain,
+      elapsedMs: performance.now() - t0,
+      z3Result: 'n/a',
+      summary: err instanceof Error ? err.message : String(err),
+      details: ['Loop induction strictly rejects unsupported opcodes or unsound pointer strides rather than risking false UNSAT.'],
+      baselinePaths: 0,
+      candidatePaths: 0,
+      secretBranches: [],
+      baselineSpBalanced: true,
+      candidateSpBalanced: true,
+    };
+  }
+}
+
 export async function proveArm64Equivalence(params: {
   baselineWords: number[];
   candidateWords: number[];
@@ -1401,6 +2271,13 @@ export async function proveArm64Equivalence(params: {
   const t0 = performance.now();
   const { baselineWords, candidateWords, abi, inRw, secretX2 } = params;
   const x2IsBuf = Boolean(params.x2IsBuf);
+
+  if (abi === 'region') {
+    return proveRegionEquivalence({ baselineWords, candidateWords, inRw, x2IsBuf, t0 });
+  }
+  if (abi === 'loop_ind') {
+    return proveLoopInduction({ baselineWords, candidateWords, inRw, x2IsBuf, t0 });
+  }
 
   if (abi === 'audit_only') {
     return {

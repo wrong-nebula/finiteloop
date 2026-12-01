@@ -4,6 +4,7 @@ import presetsRaw from './data/presets.json';
 import { TRUST_BOUNDARY } from './data/trustBoundary';
 import { disassembleArm64, parseWordsHex } from './engine/arm64Decoder';
 import { auditArm64Static, type AuditedLine, type StaticAuditSummary } from './engine/ctAudit';
+import { scanStraightLineRegions, type ScannedRegion } from './engine/loopAndRegion';
 import { parseMachOObject, type MachOSymbol, type ParsedMachO } from './engine/macho';
 import { autoPatchMachOWithZ3, type MachOAutoPatchResult } from './engine/machoPatcher';
 import {
@@ -31,6 +32,7 @@ interface Preset {
   abi: ProofAbi;
   inRw: boolean;
   secretX2: boolean;
+  x2IsBuf?: boolean;
   domainLabel: string;
   m1Summary: string;
   baselineLabel: string;
@@ -80,6 +82,9 @@ const PRESET_OPTIONS: Record<string, string> = {
   libsodium_verify32_neon: 'libsodium verify_32 -> NEON — 128B -> 40B, 70x M1',
   secp256k1_scalar_cmov: 'Bitcoin secp256k1 scalar_cmov — 116B -> 40B, 1.73x',
   mbedtls_ct_uint_lt: 'MbedTLS 3.6 ct_uint_lt FEAT_DIT — 36B -> 12B, 2.1x',
+  loop_unroll_rk_table: 'Loop Induction: K=8 vs 2x K=4 + RO x2 Table — O(1) gcd=4',
+  loop_24r_feat_sha3_eor3: 'Loop Induction: 24-Round ARX + eor3.16b — O(1) -33% body',
+  region_keccak_rax1_bcax: 'Region: Keccak theta+chi rax1.2d + bcax.16b — -60% FEAT_SHA3',
 };
 
 function safeParseAndAudit(hexStr: string): {
@@ -100,6 +105,14 @@ function safeParseAndAudit(hexStr: string): {
 function mutateOneInstruction(words: number[]): string {
   if (words.length < 2) return words.map((w) => w.toString(16).padStart(8, '0')).join(' ');
   const copy = words.slice();
+  // Prefer mutating an eor3.16b / bcax.16b (flip bit 21: eor3 <-> bcax) if present
+  const sha3Idx = copy.findIndex(
+    (x) => ((x & 0xffe00000) >>> 0) === 0xce000000 || ((x & 0xffe00000) >>> 0) === 0xce200000,
+  );
+  if (sha3Idx >= 0) {
+    copy[sha3Idx] = (copy[sha3Idx] ^ 0x00200000) >>> 0;
+    return copy.map((x) => x.toString(16).padStart(8, '0')).join(' ');
+  }
   let idx = copy.length - 2;
   const w = copy[idx] >>> 0;
   if (((w & 0xffe00c00) >>> 0) === 0x5a800000 || ((w & 0xffe00c00) >>> 0) === 0x9a800000) {
@@ -154,7 +167,7 @@ export default function App() {
   const [abi, setAbi] = useState<ProofAbi>(activePreset.abi);
   const [inRw, setInRw] = useState<boolean>(activePreset.inRw);
   const [secretX2, setSecretX2] = useState<boolean>(activePreset.secretX2);
-  const [x2IsBuf, setX2IsBuf] = useState<boolean>(false);
+  const [x2IsBuf, setX2IsBuf] = useState<boolean>(Boolean(activePreset.x2IsBuf));
   const [isMutated, setIsMutated] = useState(false);
 
   const [z3Status, setZ3Status] = useState<'loading' | 'ready' | 'solving' | 'error'>('loading');
@@ -232,6 +245,7 @@ export default function App() {
           abi: activePreset.abi,
           inRw: activePreset.inRw,
           secretX2: activePreset.secretX2,
+          x2IsBuf: Boolean(activePreset.x2IsBuf),
         });
       })
       .catch((err) => {
@@ -268,6 +282,7 @@ export default function App() {
       setAbi(preset.abi);
       setInRw(preset.inRw);
       setSecretX2(preset.secretX2);
+      setX2IsBuf(Boolean(preset.x2IsBuf));
       setIsMutated(false);
       setPatchError(null);
       const bp = safeParseAndAudit(preset.baselineWords);
@@ -283,6 +298,7 @@ export default function App() {
         abi: preset.abi,
         inRw: preset.inRw,
         secretX2: preset.secretX2,
+        x2IsBuf: Boolean(preset.x2IsBuf),
       });
     },
     [runProof],
@@ -299,6 +315,7 @@ export default function App() {
       abi,
       inRw,
       secretX2,
+      x2IsBuf,
     });
   };
 
@@ -354,9 +371,10 @@ export default function App() {
         abi: abiToUse,
         inRw,
         secretX2,
+        x2IsBuf,
       });
     },
-    [patchText, baselineHex, abi, inRw, secretX2, runProof],
+    [patchText, baselineHex, abi, inRw, secretX2, x2IsBuf, runProof],
   );
 
   const handleLoadExp70AmsExample = useCallback(() => {
@@ -433,14 +451,14 @@ export default function App() {
   }, [bridge]);
 
   const handleRunBridgeDudect = useCallback(async () => {
-    if (!bridge || abi === 'audit_only') return;
+    if (!bridge || abi === 'audit_only' || abi === 'region') return;
     setBridgeBusy('running native MAP_JIT + dudect on local Apple Silicon...');
     setBridgeError(null);
     try {
       const rec = await runBridgeDudect(bridge, {
         candidateWordsHex: candidateHex,
         baselineWordsHex: baselineHex,
-        abi,
+        abi: abi === 'loop_ind' ? 'mem64' : abi,
         inRw,
         secretX2,
         name: activePreset.id,
@@ -537,6 +555,37 @@ export default function App() {
       abi: nextAbi,
       inRw,
       secretX2,
+      x2IsBuf,
+    });
+  };
+
+  const sendRegionToProver = (sym: MachOSymbol, region: ScannedRegion) => {
+    const baseHex = formatWordsHex(region.words);
+    const firstWin = region.wins[0] ?? null;
+    const candWords = firstWin ? firstWin.optimizedRegionWords : region.words;
+    const candHex = formatWordsHex(candWords);
+    const spanTag = `+0x${region.startByte.toString(16)}..+0x${region.endByte.toString(16)}`;
+    setBaselineLabel(`${sym.name} region #${region.index + 1} [${spanTag}] (${region.words.length}i)`);
+    setCandidateLabel(
+      firstWin
+        ? `${firstWin.passName} (${firstWin.summary})`
+        : `${sym.name} region #${region.index + 1} candidate`,
+    );
+    setBaselineHex(baseHex);
+    setCandidateHex(candHex);
+    setAbi('region');
+    setInRw(false);
+    setSecretX2(false);
+    setX2IsBuf(false);
+    setIsMutated(Boolean(firstWin));
+    setActiveTab('prover');
+    void runProof({
+      bHex: baseHex,
+      cHex: candHex,
+      abi: 'region',
+      inRw: false,
+      secretX2: false,
+      x2IsBuf: false,
     });
   };
 
@@ -567,6 +616,13 @@ export default function App() {
     [parsedObj, selectedSymName],
   );
   const selectedMachOAudit = selectedMachOSym ? machoAudits.get(selectedMachOSym.name) ?? null : null;
+  const selectedMachORegions = useMemo(
+    () =>
+      selectedMachOSym
+        ? scanStraightLineRegions(selectedMachOSym.words, new Set(selectedMachOSym.relocOffsets ?? []))
+        : [],
+    [selectedMachOSym],
+  );
 
   const hasAlert =
     proof?.status === 'COUNTEREXAMPLE' ||
@@ -731,6 +787,27 @@ export default function App() {
                 ? 'Z3-Wasm disproved equivalence across the full bit-vector domain and synthesized a concrete failing input.'
                 : (activePreset.notes ?? activePreset.subtitle).replace(/`/g, '')}
             </p>
+
+            {proof?.loopInduction && (
+              <div className="witness-box">
+                <div className="witness-head">
+                  [loop induction · O(1) symbolic] K={proof.loopInduction.baseTripCount} vs{' '}
+                  {proof.loopInduction.candTripCount} · gcd={proof.loopInduction.gcdGroups} (
+                  {proof.loopInduction.baseStepCopies}× vs {proof.loopInduction.candStepCopies}× macro-step) · ctr w
+                  {proof.loopInduction.baseCtrReg}/w{proof.loopInduction.candCtrReg}
+                  {proof.loopInduction.x2StrideBytes !== null
+                    ? ` · RO x2 stride +${proof.loopInduction.x2StrideBytes}B`
+                    : ''}
+                </div>
+                <div className="witness-grid">
+                  {proof.loopInduction.obligations.map((ob) => (
+                    <div key={ob.name} className="witness-line">
+                      {ob.label}: <strong>{ob.z3Result.toUpperCase()}</strong> ({ob.elapsedMs.toFixed(1)}ms)
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {proof?.counterexample && (
               <div className="witness-box">
@@ -991,18 +1068,22 @@ export default function App() {
                 <option value="mem64">mem64 (x0/x1 64B + sp)</option>
                 <option value="scalar">scalar (x0..x5 -&gt; x0)</option>
                 <option value="neon">neon (v0..v3 -&gt; v0)</option>
+                <option value="loop_ind">loop_ind (O(1) lockstep induction)</option>
+                <option value="region">region (straight-line full state)</option>
                 <option value="audit_only">static-isa-only</option>
               </select>
-              {abi === 'mem64' && (
+              {(abi === 'mem64' || abi === 'loop_ind' || abi === 'region') && (
                 <>
                   <label className="check-mono">
                     <input type="checkbox" checked={inRw} onChange={(e) => setInRw(e.target.checked)} />
                     in_rw
                   </label>
-                  <label className="check-mono">
-                    <input type="checkbox" checked={secretX2} onChange={(e) => setSecretX2(e.target.checked)} />
-                    secret_x2
-                  </label>
+                  {abi === 'mem64' && (
+                    <label className="check-mono">
+                      <input type="checkbox" checked={secretX2} onChange={(e) => setSecretX2(e.target.checked)} />
+                      secret_x2
+                    </label>
+                  )}
                   <label className="check-mono">
                     <input type="checkbox" checked={x2IsBuf} onChange={(e) => setX2IsBuf(e.target.checked)} />
                     x2_is_buf
@@ -1307,6 +1388,58 @@ export default function App() {
                           </button>
                         </div>
                       </div>
+                      {selectedMachORegions.length > 0 && (
+                        <div
+                          style={{
+                            borderBottom: '1px solid var(--rule)',
+                            padding: '8px 12px',
+                            background: 'var(--bg)',
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              marginBottom: 6,
+                              color: 'var(--ink-muted)',
+                            }}
+                          >
+                            <span>
+                              reloc-safe straight-line regions ({selectedMachORegions.length}) ·{' '}
+                              {selectedMachORegions.reduce((acc, r) => acc + r.wins.length, 0)} FEAT_SHA3 win(s)
+                            </span>
+                            <span>
+                              {(selectedMachOSym.relocOffsets?.length ?? 0) > 0
+                                ? `${selectedMachOSym.relocOffsets!.length} reloc(s) fenced`
+                                : 'reloc-free symbol'}
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                            {selectedMachORegions.slice(0, 8).map((reg) => (
+                              <button
+                                key={reg.index}
+                                className={`btn ${reg.wins.length > 0 ? 'btn-primary' : 'btn-ghost'}`}
+                                style={{ fontSize: 11, padding: '2px 7px' }}
+                                title={
+                                  reg.wins.length > 0
+                                    ? reg.wins.map((w) => w.summary).join(' | ')
+                                    : `Open +0x${reg.startByte.toString(16)}..+0x${reg.endByte.toString(16)} in straight-line Region Prover`
+                                }
+                                onClick={() => sendRegionToProver(selectedMachOSym, reg)}
+                              >
+                                R{reg.index + 1} +0x{reg.startByte.toString(16)} ({reg.words.length}i
+                                {reg.wins.length > 0 ? ` · +${reg.wins.length} sha3` : ''}) -&gt; prove
+                              </button>
+                            ))}
+                            {selectedMachORegions.length > 8 && (
+                              <span style={{ color: 'var(--ink-muted)', alignSelf: 'center' }}>
+                                +{selectedMachORegions.length - 8} more
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
                       <div className="disasm-scroll" style={{ maxHeight: 500 }}>
                         {selectedMachOAudit.lines.map((line) => (
                           <AsmLine

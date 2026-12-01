@@ -83,8 +83,8 @@ export function auditArm64Static(insns: DecodedInsn[]): StaticAuditSummary {
 
     if (
       m.startsWith('aese') || m.startsWith('aesd') || m.startsWith('aesmc') || m.startsWith('aesimc') ||
-      m.startsWith('xar') || m.startsWith('eor3') || m.startsWith('pmull') ||
-      (m === 'msr' && ops.includes('dit')) || m.startsWith('tbl')
+      m.startsWith('xar') || m.startsWith('eor3') || m.startsWith('bcax') || m.startsWith('rax1') ||
+      m.startsWith('pmull') || (m === 'msr' && ops.includes('dit')) || m.startsWith('tbl')
     ) {
       hwCryptoOps++;
       badges.push('HW-CRYPTO');

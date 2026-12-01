@@ -15,6 +15,7 @@ export interface MachOSymbol {
   words: number[];
   wordsHex: string;
   relocCount: number;
+  relocOffsets: number[];
   isLeafCandidate: boolean;
 }
 
@@ -182,7 +183,10 @@ export function parseMachOObject(buffer: ArrayBuffer, filename = 'dropped.o'): P
       words.pop();
     }
     size = words.length * 4;
-    const relocCount = relocOffsets.filter((r) => r >= s.offset && r < s.offset + allocatedSize).length;
+    const symRelocs = relocOffsets
+      .filter((r) => r >= s.offset && r < s.offset + allocatedSize)
+      .map((r) => r - s.offset);
+    const relocCount = symRelocs.length;
     const wordsHex = words.map((w) => w.toString(16).padStart(8, '0')).join(' ');
     return {
       name: s.name,
@@ -194,6 +198,7 @@ export function parseMachOObject(buffer: ArrayBuffer, filename = 'dropped.o'): P
       words,
       wordsHex,
       relocCount,
+      relocOffsets: symRelocs,
       isLeafCandidate: relocCount === 0 && size > 0 && size <= 1024,
     };
   });
@@ -373,7 +378,10 @@ function parseElf64Object(buffer: ArrayBuffer, filename = 'dropped.o'): ParsedMa
         words.pop();
       }
       const size = words.length * 4;
-      const relocCount = secRelocs.filter((r) => r >= s.offset && r < s.offset + allocatedSize).length;
+      const symRelocs = secRelocs
+        .filter((r) => r >= s.offset && r < s.offset + allocatedSize)
+        .map((r) => r - s.offset);
+      const relocCount = symRelocs.length;
       const wordsHex = words.map((w) => w.toString(16).padStart(8, '0')).join(' ');
       symbols.push({
         name: s.name,
@@ -385,6 +393,7 @@ function parseElf64Object(buffer: ArrayBuffer, filename = 'dropped.o'): ParsedMa
         words,
         wordsHex,
         relocCount,
+        relocOffsets: symRelocs,
         isLeafCandidate: relocCount === 0 && size > 0 && size <= 1024,
       });
     }

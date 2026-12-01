@@ -547,6 +547,52 @@ export function decodeArm64Word(word: number, offset: number): DecodedInsn {
     return mk('eor3.16b', `v${rd}, v${rn}, v${rm}, v${ra}`);
   }
 
+  // FEAT_SHA3 `bcax.16b vd, vn, vm, va`
+  if (((u & 0xffe08000) >>> 0) === 0xce200000) {
+    const rm = (u >>> 16) & 0x1f;
+    const ra = (u >>> 10) & 0x1f;
+    const rn = (u >>> 5) & 0x1f;
+    const rd = u & 0x1f;
+    return mk('bcax.16b', `v${rd}, v${rn}, v${rm}, v${ra}`);
+  }
+
+  // FEAT_SHA3 `rax1.2d vd, vn, vm`
+  if (((u & 0xffe0fc00) >>> 0) === 0xce608c00) {
+    const rm = (u >>> 16) & 0x1f;
+    const rn = (u >>> 5) & 0x1f;
+    const rd = u & 0x1f;
+    return mk('rax1.2d', `v${rd}, v${rn}, v${rm}`);
+  }
+
+  // NEON 3-same `add` / `sub` (`add.16b/8h/4s/2d`, `sub.16b/8h/4s/2d`)
+  if (((u & 0x9f20fc00) >>> 0) === 0x0e208400) {
+    const q = (u >>> 30) & 1;
+    const uBit = (u >>> 29) & 1;
+    const sz = (u >>> 22) & 3;
+    const rm = (u >>> 16) & 0x1f;
+    const rn = (u >>> 5) & 0x1f;
+    const rd = u & 0x1f;
+    const arr = q ? ['16b', '8h', '4s', '2d'][sz] : ['8b', '4h', '2s', '1d'][sz];
+    return mk(`${uBit ? 'sub' : 'add'}.${arr}`, `v${rd}, v${rn}, v${rm}`);
+  }
+
+  // NEON `sli` shift left & insert (`sli.16b/8h/4s/2d`)
+  if (((u & 0xbf80fc00) >>> 0) === 0x2f005400) {
+    const q = (u >>> 30) & 1;
+    const immh = (u >>> 19) & 0xf;
+    const immb = (u >>> 16) & 7;
+    const rn = (u >>> 5) & 0x1f;
+    const rd = u & 0x1f;
+    const imm7 = (immh << 3) | immb;
+    let arr = '2d';
+    let sh = 0;
+    if (immh >= 8) { arr = '2d'; sh = imm7 - 64; }
+    else if (immh >= 4) { arr = q ? '4s' : '2s'; sh = imm7 - 32; }
+    else if (immh >= 2) { arr = q ? '8h' : '4h'; sh = imm7 - 16; }
+    else { arr = q ? '16b' : '8b'; sh = imm7 - 8; }
+    return mk(`sli.${arr}`, `v${rd}, v${rn}, #${hexImm(sh)}`);
+  }
+
   // FEAT_AES (`aese`, `aesd`, `aesmc`, `aesimc`)
   if ((u & 0xfffffc00) === 0x4e284800) return mk('aese.16b', `v${u & 31}, v${(u >>> 5) & 31}`);
   if ((u & 0xfffffc00) === 0x4e285800) return mk('aesd.16b', `v${u & 31}, v${(u >>> 5) & 31}`);

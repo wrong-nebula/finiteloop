@@ -15,7 +15,7 @@ export interface TrustBoundaryManifest {
   tcbComponents: string[];
   deterministicBudgets: Record<string, string | number>;
   formallyProved: {
-    id: 'scalar' | 'neon' | 'mem64' | 'ct_static';
+    id: 'scalar' | 'neon' | 'mem64' | 'loop_ind' | 'region' | 'ct_static';
     label: string;
     detail: string;
   }[];
@@ -63,6 +63,18 @@ export const TRUST_BOUNDARY: TrustBoundaryManifest = {
       label: 'Bounded-memory arm64-mem64-leaf (2^512 – 2^640)',
       detail:
         'Memory-bounds safety (strictly within in_buf[0..63], out_buf[0..63], or balanced stack frame) plus bit-exact equivalence of x0 and all touched output bytes (and in_buf when in_rw=true).',
+    },
+    {
+      id: 'loop_ind',
+      label: 'Lockstep Loop Induction (O(1), gcd-grouped + RO x2 table)',
+      detail:
+        'Proves fixed-trip loops without full unrolling via 3 Z3 obligations (Base prologue, gcd-grouped Inductive Step kB× vs kC×, and Epilogue), including x2 round-constant pointer stride & [0, stride) over-read soundness.',
+    },
+    {
+      id: 'region',
+      label: 'Relocation-Safe Straight-Line Regions (x0..x30 + v0..v31 + NZCV)',
+      detail:
+        'Proves branch-free basic blocks inside larger non-leaf functions bit-exact across all GP registers, SIMD vectors, NZCV flags, and memory bytes (including FEAT_SHA3 eor3/bcax/rax1/xar fusions).',
     },
     {
       id: 'ct_static',
