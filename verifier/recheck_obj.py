@@ -582,6 +582,30 @@ def _recheck_symbol_regions(
                         orig_dis=dis1[h_start:h_end],
                         opt_dis=dis2[h_start:h_end],
                     )
+                    if (
+                        not zres.get("proved_equiv")
+                        and h_start > 0
+                        and (h_start - 1) not in barriers1
+                        and (h_start - 1) not in barriers2
+                        and h_start not in targets1
+                        and h_start not in targets2
+                        and s1.slot_raw[(h_start - 1) * 4 : h_start * 4]
+                        == s2.slot_raw[(h_start - 1) * 4 : h_start * 4]
+                    ):
+                        # Sound 1-insn backward context extension within the same straight-line basic block
+                        # (required for duplicate-load elimination `ldr; ldr -> ldr; nop` where insn 0 is unchanged).
+                        h_ext = h_start - 1
+                        zres = prove_region_equiv_z3(
+                            s1.slot_raw[h_ext * 4 : h_end * 4],
+                            s2.slot_raw[h_ext * 4 : h_end * 4],
+                            live_out_gprs=live_g,
+                            live_out_vregs=live_v,
+                            live_out_flags=live_f,
+                            timeout_ms=timeout_ms,
+                            return_smt2=True,
+                            orig_dis=dis1[h_ext:h_end],
+                            opt_dis=dis2[h_ext:h_end],
+                        )
                     if not zres.get("proved_equiv"):
                         errors.append(f"region_hunk_{h_idx}_not_proved:{zres.get('status')}")
                         break
@@ -832,9 +856,10 @@ def recheck_object_pair(
                             mem_in_rw = True
                             mem_x2_buf = True
 
-                lp1 = extract_fixed_trip_loop(s1.active_raw) if not mem_x2_buf else None
+                lp1 = extract_fixed_trip_loop(s1.active_raw)
                 lp2 = extract_fixed_trip_loop(s2.active_raw) if lp1 is not None else None
-                if lp1 is not None and lp2 is not None and lp1.trip_count >= 2 and lp1.trip_count == lp2.trip_count:
+                used_loop_induction = False
+                if lp1 is not None and lp2 is not None and (lp1.trip_count >= 2 or lp2.trip_count >= 2):
                     z3_res = prove_mem64_loop_inductive_equiv_z3(
                         s1.active_raw,
                         s2.active_raw,
@@ -842,7 +867,11 @@ def recheck_object_pair(
                         timeout_ms=timeout_ms,
                         return_smt2=True,
                     )
-                else:
+                    if z3_res.get("proved_equiv"):
+                        used_loop_induction = True
+                        if lp2.rk_reg_idx is not None:
+                            mem_x2_buf = True
+                if not used_loop_induction:
                     z3_res = prove_mem64_equiv_z3(
                         s1.active_raw,
                         s2.active_raw,
@@ -871,8 +900,13 @@ def recheck_object_pair(
                     continue
                 sym_errors.append(f"z3_not_proved:{z3_res.get('status')}")
 
+            ct_target_raw = (
+                lp2.one_iter_raw
+                if (abi == "mem64" and "used_loop_induction" in locals() and used_loop_induction and lp2 is not None)
+                else s2.active_raw
+            )
             ct_ok, ct_why = _check_static_ct(
-                s2.active_raw,
+                ct_target_raw,
                 abi,
                 timeout_ms=timeout_ms,
                 in_rw=(mem_in_rw if abi == "mem64" else False),

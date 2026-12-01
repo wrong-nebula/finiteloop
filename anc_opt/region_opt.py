@@ -117,6 +117,21 @@ def _enc_xar(vd: int, vn: int, vm: int, imm6: int) -> bytes:
     return struct.pack("<I", word)
 
 
+def _enc_eor3(vd: int, vn: int, vm: int, va: int) -> bytes:
+    word = 0xCE000000 | ((vm & 0x1F) << 16) | ((va & 0x1F) << 10) | ((vn & 0x1F) << 5) | (vd & 0x1F)
+    return struct.pack("<I", word)
+
+
+def _enc_bcax(vd: int, vn: int, vm: int, va: int) -> bytes:
+    word = 0xCE200000 | ((vm & 0x1F) << 16) | ((va & 0x1F) << 10) | ((vn & 0x1F) << 5) | (vd & 0x1F)
+    return struct.pack("<I", word)
+
+
+def _enc_rax1(vd: int, vn: int, vm: int) -> bytes:
+    word = 0xCE608C00 | ((vm & 0x1F) << 16) | ((vn & 0x1F) << 5) | (vd & 0x1F)
+    return struct.pack("<I", word)
+
+
 def _enc_csneg(rd: int, rn: int, rm: int, cond: str, bits: int = 64) -> bytes:
     sf = 1 if bits == 64 else 0
     cc = ARM64_COND_MAP[cond.lower()]
@@ -272,6 +287,8 @@ def _propose_span_rewrites(
     raw: bytes,
     span_start: int,
     span_end: int,
+    *,
+    enable_sha3: bool = True,
 ) -> list[tuple[int, int, str, bytes, int]]:
     """Return candidate `(start_idx, end_idx, kind, new_bytes, active_insns)` within one safe span."""
     cands: list[tuple[int, int, str, bytes, int]] = []
@@ -328,8 +345,8 @@ def _propose_span_rewrites(
                     i = (j + 1) if j < run_end else j
                     continue
 
-        # ---- Pass 2: FEAT_SHA3 `xar.2d` 3/4-insn -> 1-insn fusion ----
-        m_eor = re.match(r"eor\.16b\s+(v\d+),\s*(v\d+),\s*(v\d+)$", dis[i][1], re.I)
+        # ---- Pass 2: FEAT_SHA3 `xar.2d` / `eor3.16b` fusion ----
+        m_eor = re.match(r"eor\.16b\s+(v\d+),\s*(v\d+),\s*(v\d+)$", dis[i][1], re.I) if enable_sha3 else None
         if m_eor:
             vt, va, vb = [g.lower() for g in m_eor.groups()]
             if i + 2 < span_end:
@@ -365,6 +382,103 @@ def _propose_span_rewrites(
                         vd = m_orr.group(1).lower()
                         enc = _enc_xar(_reg_num(vd), _reg_num(va), _reg_num(vb), r_amt) + (ARM64_NOP * 3)
                         cands.append((i, i + 4, f"region_xar2d_rot{r_amt}", enc, 1))
+                        i += 4
+                        continue
+            # ---- Pass 2b: FEAT_SHA3 `eor3.16b` 2-insn -> 1-insn fusion ----
+            if i + 1 < span_end:
+                m_eor2 = re.match(r"eor\.16b\s+(v\d+),\s*(v\d+),\s*(v\d+)$", dis[i + 1][1], re.I)
+                if m_eor2:
+                    vd, x1, x2 = [g.lower() for g in m_eor2.groups()]
+                    vc: str | None = None
+                    if x1 == vt and x2 != vt:
+                        vc = x2
+                    elif x2 == vt and x1 != vt:
+                        vc = x1
+                    if vc is not None:
+                        enc = _enc_eor3(_reg_num(vd), _reg_num(va), _reg_num(vb), _reg_num(vc)) + ARM64_NOP
+                        cands.append((i, i + 2, "region_eor3_16b", enc, 1))
+                        i += 2
+                        continue
+
+        # ---- Pass 2c: FEAT_SHA3 `bcax.16b` (`bic.16b` + `eor.16b` -> 1-insn Keccak chi) ----
+        m_bic = re.match(r"bic\.16b\s+(v\d+),\s*(v\d+),\s*(v\d+)$", dis[i][1], re.I) if enable_sha3 else None
+        if m_bic and i + 1 < span_end:
+            vt, vb, vc = [g.lower() for g in m_bic.groups()]
+            m_eor2 = re.match(r"eor\.16b\s+(v\d+),\s*(v\d+),\s*(v\d+)$", dis[i + 1][1], re.I)
+            if m_eor2:
+                vd, x1, x2 = [g.lower() for g in m_eor2.groups()]
+                va_bcax: str | None = None
+                if x1 == vt and x2 != vt:
+                    va_bcax = x2
+                elif x2 == vt and x1 != vt:
+                    va_bcax = x1
+                if va_bcax is not None:
+                    enc = _enc_bcax(_reg_num(vd), _reg_num(va_bcax), _reg_num(vb), _reg_num(vc)) + ARM64_NOP
+                    cands.append((i, i + 2, "region_bcax_16b", enc, 1))
+                    i += 2
+                    continue
+
+        # ---- Pass 2d: FEAT_SHA3 `rax1.2d` (`ROL64(vB, 1)` + `eor.16b` -> 1-insn Keccak theta) ----
+        if enable_sha3 and i + 2 < span_end:
+            # 3-insn form: (shl.2d vT, vB, #1; sri.2d vT, vB, #63; eor.16b vD, vA, vT)
+            #           or (ushr.2d vT, vB, #63; sli.2d vT, vB, #1; eor.16b vD, vA, vT)
+            r1 = re.match(r"(shl|ushr)\.2d\s+(v\d+),\s*(v\d+),\s*#(0x[0-9a-f]+|\d+)$", dis[i][1], re.I)
+            r2 = re.match(r"(sri|sli)\.2d\s+(v\d+),\s*(v\d+),\s*#(0x[0-9a-f]+|\d+)$", dis[i + 1][1], re.I)
+            r3 = re.match(r"eor\.16b\s+(v\d+),\s*(v\d+),\s*(v\d+)$", dis[i + 2][1], re.I)
+            if r1 and r2 and r3:
+                k1, vt1, vb1, a1 = r1.group(1).lower(), r1.group(2).lower(), r1.group(3).lower(), int(r1.group(4), 0)
+                k2, vt2, vb2, a2 = r2.group(1).lower(), r2.group(2).lower(), r2.group(3).lower(), int(r2.group(4), 0)
+                is_rol1 = (
+                    vt1 == vt2
+                    and vb1 == vb2
+                    and ((k1 == "shl" and k2 == "sri" and a1 == 1 and a2 == 63) or (k1 == "ushr" and k2 == "sli" and a1 == 63 and a2 == 1))
+                )
+                if is_rol1:
+                    vd, x1, x2 = [g.lower() for g in r3.groups()]
+                    va_rax: str | None = None
+                    if x1 == vt1 and x2 != vt1:
+                        va_rax = x2
+                    elif x2 == vt1 and x1 != vt1:
+                        va_rax = x1
+                    if va_rax is not None:
+                        enc = _enc_rax1(_reg_num(vd), _reg_num(va_rax), _reg_num(vb1)) + (ARM64_NOP * 2)
+                        cands.append((i, i + 3, "region_rax1_2d", enc, 1))
+                        i += 3
+                        continue
+        if enable_sha3 and i + 3 < span_end:
+            # 4-insn form: (shl.2d d1, vB, #1 | add.2d d1, vB, vB) + ushr.2d d2, vB, #63 + orr.16b vt, d1, d2 + eor.16b vD, vA, vt
+            def _parse_rol1_part(text: str) -> tuple[str, str, str] | None:
+                m_sh = re.match(r"(shl|ushr)\.2d\s+(v\d+),\s*(v\d+),\s*#(0x[0-9a-f]+|\d+)$", text, re.I)
+                if m_sh:
+                    op, dst, src, amt = m_sh.group(1).lower(), m_sh.group(2).lower(), m_sh.group(3).lower(), int(m_sh.group(4), 0)
+                    if op == "shl" and amt == 1:
+                        return ("shl1", dst, src)
+                    if op == "ushr" and amt == 63:
+                        return ("ushr63", dst, src)
+                m_add = re.match(r"add\.2d\s+(v\d+),\s*(v\d+),\s*(v\d+)$", text, re.I)
+                if m_add and m_add.group(2).lower() == m_add.group(3).lower():
+                    return ("shl1", m_add.group(1).lower(), m_add.group(2).lower())
+                return None
+
+            p1 = _parse_rol1_part(dis[i][1])
+            p2 = _parse_rol1_part(dis[i + 1][1])
+            m_orr = re.match(r"orr\.16b\s+(v\d+),\s*(v\d+),\s*(v\d+)$", dis[i + 2][1], re.I)
+            m_eor3 = re.match(r"eor\.16b\s+(v\d+),\s*(v\d+),\s*(v\d+)$", dis[i + 3][1], re.I)
+            if p1 and p2 and m_orr and m_eor3:
+                k1, d1, b1 = p1
+                k2, d2, b2 = p2
+                is_rol1_4 = (
+                    b1 == b2
+                    and {k1, k2} == {"shl1", "ushr63"}
+                    and {m_orr.group(2).lower(), m_orr.group(3).lower()} == {d1, d2}
+                )
+                if is_rol1_4:
+                    vt = m_orr.group(1).lower()
+                    vd, x1, x2 = [g.lower() for g in m_eor3.groups()]
+                    va_rax = x2 if (x1 == vt and x2 != vt) else (x1 if (x2 == vt and x1 != vt) else None)
+                    if va_rax is not None:
+                        enc = _enc_rax1(_reg_num(vd), _reg_num(va_rax), _reg_num(b1)) + (ARM64_NOP * 3)
+                        cands.append((i, i + 4, "region_rax1_2d", enc, 1))
                         i += 4
                         continue
 
@@ -422,6 +536,28 @@ def _propose_span_rewrites(
                             cands.append((i, i + 2, "region_ldr_to_ldp", enc, 1))
                             i += 2
                             continue
+                    elif o1 == o2:
+                        # ---- Pass 5: Exact same-slot dead-store or duplicate-load elimination ----
+                        if mnem == "str":
+                            # Second store completely overwrites first store to identical [base, #o1]
+                            second_word = raw[(i + 1) * 4 : (i + 2) * 4]
+                            cands.append((i, i + 2, "region_dead_store_elim", second_word + ARM64_NOP, 1))
+                            i += 2
+                            continue
+                        if mnem == "ldr" and r1 == r2 and r1 != b1:
+                            first_word = raw[i * 4 : (i + 1) * 4]
+                            cands.append((i, i + 2, "region_dup_load_elim", first_word + ARM64_NOP, 1))
+                            i += 2
+                            continue
+
+        # ---- Pass 5b: Redundant 64-bit / 128-bit identity self-move elimination ----
+        m_smov = re.match(r"(?:mov\s+(x\d+),\s*(x\d+)|mov\.16b\s+(v\d+),\s*(v\d+))$", dis[i][1].strip(), re.I)
+        if m_smov:
+            g = [x.lower() for x in m_smov.groups() if x is not None]
+            if len(g) == 2 and g[0] == g[1]:
+                cands.append((i, i + 1, "region_self_mov_elim", ARM64_NOP, 0))
+                i += 1
+                continue
 
         i += 1
 
@@ -433,6 +569,7 @@ def optimize_symbol_regions(
     *,
     timeout_ms: int = 5000,
     max_regions_per_symbol: int = 64,
+    enable_sha3: bool = True,
 ) -> dict[str, Any]:
     """Run reloc-safe, Z3-proved intra-function straight-line region superoptimization on `sym`."""
     if not sym.raw or (len(sym.raw) % 4) != 0 or len(sym.raw) < 8:
@@ -481,7 +618,7 @@ def optimize_symbol_regions(
 
     proposals: list[tuple[int, int, str, bytes, int]] = []
     for sp_s, sp_e in spans:
-        proposals.extend(_propose_span_rewrites(dis, sym.raw, sp_s, sp_e))
+        proposals.extend(_propose_span_rewrites(dis, sym.raw, sp_s, sp_e, enable_sha3=enable_sha3))
 
     if not proposals:
         return {
@@ -591,3 +728,75 @@ def optimize_symbol_regions(
         "region_details": cert_core["regions"],
         "new_raw": new_raw,
     }
+
+
+def bench_mem64_interleaved_gate(
+    orig_raw: bytes,
+    opt_raw: bytes,
+    *,
+    rounds: int = 5,
+    bench_iters: int = 100000,
+    min_speedup: float = 0.98,
+    in_rw: bool = False,
+) -> dict[str, Any]:
+    """Paired alternating (AB/BA) Apple Silicon microbenchmark gate for mem64 symbols.
+
+    Verifies exact runtime output identity across deterministic test vectors and
+    measures median paired `orig_ns / opt_ns` to guard against front-end alignment
+    or decode regressions.
+    """
+    import statistics
+    from verifier.extended_client import ExtendedVerifierPool
+
+    vec = {
+        "in_hex": bytes((i * 17 + 3) & 0xFF for i in range(64)).hex(),
+        "init_out_hex": ("00" * 64),
+        "x2": 0,
+        "x3": 0,
+    }
+    pool = ExtendedVerifierPool(num_workers=1)
+    try:
+        orig_samples: list[float] = []
+        opt_samples: list[float] = []
+        outputs_match = True
+        for r in range(max(1, rounds)):
+            order = ("orig", "opt") if (r % 2 == 0) else ("opt", "orig")
+            outs: dict[str, Any] = {}
+            for tag in order:
+                raw = orig_raw if tag == "orig" else opt_raw
+                res = pool.verify_mem64(
+                    raw.hex(),
+                    [vec],
+                    bench_iters=bench_iters,
+                    return_outputs=(r == 0),
+                    in_rw=in_rw,
+                )
+                if not res.ok:
+                    return {
+                        "passed": False,
+                        "reason": f"jit_exec_failed_{tag}",
+                        "outputs_match": False,
+                    }
+                if tag == "orig":
+                    orig_samples.append(res.ns_per_call)
+                else:
+                    opt_samples.append(res.ns_per_call)
+                if r == 0:
+                    outs[tag] = res.outputs
+            if r == 0 and outs.get("orig") != outs.get("opt"):
+                outputs_match = False
+        orig_med = statistics.median(orig_samples)
+        opt_med = statistics.median(opt_samples)
+        speedup = (orig_med / opt_med) if opt_med > 0 else 1.0
+        return {
+            "passed": bool(outputs_match and speedup >= min_speedup),
+            "outputs_match": outputs_match,
+            "orig_median_ns": round(orig_med, 3),
+            "opt_median_ns": round(opt_med, 3),
+            "speedup": round(speedup, 4),
+            "min_speedup": min_speedup,
+            "rounds": rounds,
+        }
+    finally:
+        pool.close()
+

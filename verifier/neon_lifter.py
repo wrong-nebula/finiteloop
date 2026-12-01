@@ -506,6 +506,16 @@ def _eval_neon_symbolic(
                 v[rd] = v[rn] ^ (v[rm] & ~v[ra])
             continue
 
+        if mnem == "rax1":
+            # ARMv8.2-SHA3 `rax1 vd.2d, vn.2d, vm.2d`: vn ^ ROL64(vm, 1)
+            rd, _, _ = vreg(ops[0])
+            rn, _, _ = vreg(ops[1])
+            rm, _, _ = vreg(ops[2])
+            la = _lanes(v[rn], 2, 64)
+            lb = _lanes(v[rm], 2, 64)
+            v[rd] = _pack([a ^ z3.Concat(z3.Extract(62, 0, b), z3.Extract(63, 63, b)) for a, b in zip(la, lb)])
+            continue
+
         if mnem == "xar":
             # ARMv8.2-SHA3 `xar vd.2d, vn.2d, vm.2d, #imm`: ROR64(vn ^ vm, imm)
             rd, _, _ = vreg(ops[0])

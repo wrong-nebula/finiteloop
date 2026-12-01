@@ -920,6 +920,17 @@ def _eval_mem64_paths(
                     st.v[vd] = st.v[v1] ^ (st.v[v2] & (~st.v[v3]))
                     st.pc += 1
                     continue
+                if mnem == "rax1":
+                    vd, _, _ = _parse_vreg(ops[0])
+                    vn, _, _ = _parse_vreg(ops[1])
+                    vm, _, _ = _parse_vreg(ops[2])
+                    la = _lanes(st.v[vn], 2, 64)
+                    lb = _lanes(st.v[vm], 2, 64)
+                    st.v[vd] = _pack(
+                        [a ^ z3.Concat(z3.Extract(62, 0, b), z3.Extract(63, 63, b)) for a, b in zip(la, lb)]
+                    )
+                    st.pc += 1
+                    continue
                 if mnem == "xar":
                     vd, _, _ = _parse_vreg(ops[0])
                     vn, _, _ = _parse_vreg(ops[1])

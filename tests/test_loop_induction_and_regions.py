@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
 from anc_opt.elf_rewriter import parse_elf_obj
 from anc_opt.macho_rewriter import ARM64_NOP, parse_macho_obj, patch_macho_obj
 from anc_opt.optimizer import optimize_object_file
-from anc_opt.region_opt import optimize_symbol_regions
+from anc_opt.region_opt import bench_mem64_interleaved_gate, optimize_symbol_regions
 from verifier.loop_induction import extract_fixed_trip_loop, prove_mem64_loop_inductive_equiv_z3
 from verifier.recheck_obj import recheck_object_pair
 from verifier.region_lifter import prove_region_equiv_z3
@@ -294,3 +294,288 @@ _mixed_reloc_fn:
     assert rec["verified"] is True, rec
     assert rec["modified_symbols"][0]["regions_verified"] >= 1
     assert rec["modified_symbols"][0]["smt2_cert"]["status"] == "dual_solver_unsat_confirmed"
+
+
+def test_region_opt_sha3_eor3_bcax_rax1_and_dead_store_elim(tmp_path: Path) -> None:
+    """Verify FEAT_SHA3 eor3/bcax/rax1 + dead-store/dup-load/self-mov region fusions & --strict-cert."""
+    asm_s = tmp_path / "sha3_peep.s"
+    orig_o = tmp_path / "sha3_peep.o"
+    opt_o = tmp_path / "sha3_peep.opt.o"
+    asm_s.write_text(
+        """
+.text
+.global _sha3_and_mem_cleanup
+.p2align 2
+_sha3_and_mem_cleanup:
+    stp x29, x30, [sp, #-32]!
+    bl _external_sink
+    // eor3.16b (v5 dead after)
+    eor.16b v5, v0, v1
+    eor.16b v0, v5, v2
+    // bcax.16b (v6 dead after)
+    bic.16b v6, v1, v2
+    eor.16b v1, v3, v6
+    // rax1.2d 4-insn Clang add.2d form (v5, v6 dead after)
+    ushr.2d v5, v1, #63
+    add.2d  v6, v1, v1
+    orr.16b v5, v6, v5
+    eor.16b v2, v0, v5
+    // dead-store, dup-load, self-mov
+    str x9, [sp, #16]
+    str x10, [sp, #16]
+    ldr x11, [sp, #16]
+    ldr x11, [sp, #16]
+    mov x11, x11
+    mov x0, x11
+    ldp x29, x30, [sp], #32
+    ret
+"""
+    )
+    subprocess.run(["/usr/bin/clang", "-arch", "arm64", "-mcpu=apple-m1", "-c", str(asm_s), "-o", str(orig_o)], check=True)
+    sym = parse_macho_obj(orig_o)[0]
+
+    # With enable_sha3=True -> all 6 region patterns fire and prove!
+    r = optimize_symbol_regions(sym, enable_sha3=True)
+    assert r["patched"] is True
+    for expected_tag in (
+        "region_eor3_16b",
+        "region_bcax_16b",
+        "region_rax1_2d",
+        "region_dead_store_elim",
+        "region_dup_load_elim",
+        "region_self_mov_elim",
+    ):
+        assert expected_tag in r["candidate_name"], r["candidate_name"]
+
+    patch_macho_obj(orig_o, opt_o, {sym.name: r["new_raw"]}, allow_reloc_safe=True)
+    rec = recheck_object_pair(orig_o, opt_o, require_ct=True, strict_cert=True, secondary_solver="auto")
+    assert rec["verified"] is True, rec
+    assert rec["modified_symbols"][0]["smt2_cert"]["status"] == "dual_solver_unsat_confirmed"
+
+    # With enable_sha3=False -> SHA3 passes skipped cleanly while dead-store/dup-load/self-mov still fire!
+    r_nosha3 = optimize_symbol_regions(sym, enable_sha3=False)
+    assert r_nosha3["patched"] is True
+    assert "eor3" not in r_nosha3["candidate_name"]
+    assert "bcax" not in r_nosha3["candidate_name"]
+    assert "rax1" not in r_nosha3["candidate_name"]
+    assert "region_dead_store_elim" in r_nosha3["candidate_name"]
+
+
+def test_loop_induction_unroll_mismatch_and_rk_tables(tmp_path: Path) -> None:
+    """Verify gcd-grouped unroll-factor induction, read-only round-constant tables, and adversarial guards."""
+    # 1. Unroll-factor mismatch: K=10 compact vs K=5 (2x unrolled)
+    base_k10 = _asm_macho(
+        tmp_path,
+        "k10",
+        """
+.text
+.global _arx_loop
+.p2align 2
+_arx_loop:
+    ldp x8, x9, [x0]
+    ldp x10, x11, [x0, #16]
+    ldp x12, x13, [x0, #32]
+    ldp x14, x15, [x0, #48]
+    mov w4, #10
+1:
+    add x8, x8, x9
+    eor x10, x10, x8
+    ror x10, x10, #17
+    add x11, x11, x12
+    eor x13, x13, x11
+    ror x13, x13, #23
+    add x14, x14, x15
+    eor x8, x8, x14
+    subs w4, w4, #1
+    b.ne 1b
+    stp x8, x9, [x1]
+    stp x10, x11, [x1, #16]
+    stp x12, x13, [x1, #32]
+    stp x14, x15, [x1, #48]
+    ret
+""",
+    )
+    cand_k5 = _asm_macho(
+        tmp_path,
+        "k5",
+        """
+.text
+.global _arx_loop
+.p2align 2
+_arx_loop:
+    ldp x8, x9, [x0]
+    ldp x10, x11, [x0, #16]
+    ldp x12, x13, [x0, #32]
+    ldp x14, x15, [x0, #48]
+    mov w4, #5
+1:
+    add x8, x8, x9
+    eor x10, x10, x8
+    ror x10, x10, #17
+    add x11, x11, x12
+    eor x13, x13, x11
+    ror x13, x13, #23
+    add x14, x14, x15
+    eor x8, x8, x14
+    add x8, x8, x9
+    eor x10, x10, x8
+    ror x10, x10, #17
+    add x11, x11, x12
+    eor x13, x13, x11
+    ror x13, x13, #23
+    add x14, x14, x15
+    eor x8, x8, x14
+    subs w4, w4, #1
+    b.ne 1b
+    stp x8, x9, [x1]
+    stp x10, x11, [x1, #16]
+    stp x12, x13, [x1, #32]
+    stp x14, x15, [x1, #48]
+    ret
+""",
+    )
+    r_unroll = prove_mem64_loop_inductive_equiv_z3(base_k10, cand_k5, in_rw=False, return_smt2=True)
+    assert r_unroll["proved_equiv"] is True, r_unroll
+    assert r_unroll["induction_gcd"] == 5
+    assert r_unroll["induction_step_base"] == 2
+    assert r_unroll["induction_step_cand"] == 1
+    rep_u = replay_smt2_certificate(r_unroll["smt2"], secondary_solver="auto", strict_cert=True)
+    assert rep_u["independent_solver_confirmed"] is True
+
+    # 2. Read-only round-constant table (x2): 2x-unrolled K=8 (32B/step, larger) -> compact K=16 (16B/step, smaller)
+    #    Patched in-place into Mach-O and verified via clean-room `recheck_object_pair --require-ct --strict-cert`!
+    o_rk_base = tmp_path / "rk_base.o"
+    o_rk_opt = tmp_path / "rk_opt.o"
+    s_rk_base = tmp_path / "rk_base.s"
+    s_rk_base.write_text(
+        """
+.text
+.global _rk_perm
+.p2align 2
+_rk_perm:
+    ldp q0, q1, [x0]
+    ldp q2, q3, [x0, #32]
+    mov w4, #8
+1:
+    ldp q4, q5, [x2], #32
+    eor.16b v0, v0, v4
+    add.4s v1, v1, v0
+    eor.16b v2, v2, v1
+    eor.16b v3, v3, v2
+    eor.16b v0, v0, v5
+    add.4s v1, v1, v0
+    eor.16b v2, v2, v1
+    eor.16b v3, v3, v2
+    subs w4, w4, #1
+    b.ne 1b
+    stp q0, q1, [x1]
+    stp q2, q3, [x1, #32]
+    ret
+"""
+    )
+    compact_rk16 = _asm_macho(
+        tmp_path,
+        "rk_compact16",
+        """
+.text
+.global _rk_perm
+.p2align 2
+_rk_perm:
+    ldp q0, q1, [x0]
+    ldp q2, q3, [x0, #32]
+    mov w4, #16
+1:
+    ldr q4, [x2], #16
+    eor.16b v0, v0, v4
+    add.4s v1, v1, v0
+    eor.16b v2, v2, v1
+    eor.16b v3, v3, v2
+    subs w4, w4, #1
+    b.ne 1b
+    stp q0, q1, [x1]
+    stp q2, q3, [x1, #32]
+    ret
+""",
+    )
+    subprocess.run(["/usr/bin/clang", "-arch", "arm64", "-c", str(s_rk_base), "-o", str(o_rk_base)], check=True)
+    patch_macho_obj(o_rk_base, o_rk_opt, {"_rk_perm": compact_rk16})
+    rec_rk = recheck_object_pair(o_rk_base, o_rk_opt, require_ct=True, strict_cert=True, secondary_solver="auto")
+    assert rec_rk["verified"] is True, rec_rk
+    assert rec_rk["modified_symbols"][0]["smt2_cert"]["status"] == "dual_solver_unsat_confirmed"
+    assert "rk_loop_induction" in rec_rk["modified_symbols"][0]["z3_status"]
+
+    # 3. Adversarial: peeking past iteration stride ([x2, #16] with stride=16) MUST be rejected!
+    bad_overread = _asm_macho(
+        tmp_path,
+        "rk_overread",
+        """
+.text
+.global _rk_perm
+.p2align 2
+_rk_perm:
+    ldp q0, q1, [x0]
+    ldp q2, q3, [x0, #32]
+    mov w4, #16
+1:
+    ldr q4, [x2]
+    ldr q5, [x2, #16]
+    add x2, x2, #16
+    eor.16b v0, v0, v4
+    add.4s v1, v1, v0
+    eor.16b v2, v2, v1
+    eor.16b v3, v3, v2
+    subs w4, w4, #1
+    b.ne 1b
+    stp q0, q1, [x1]
+    stp q2, q3, [x1, #32]
+    ret
+""",
+    )
+    r_bad = prove_mem64_loop_inductive_equiv_z3(parse_macho_obj(o_rk_base)[0].raw, bad_overread, in_rw=False)
+    assert r_bad["proved_equiv"] is False
+    assert "exceeds_stride" in r_bad["status"]
+
+
+def test_bench_mem64_interleaved_gate_smoke(tmp_path: Path) -> None:
+    """Verify M1 paired alternating AB/BA microbenchmark gate detects both wins and semantic mismatches."""
+    orig = _asm_macho(
+        tmp_path,
+        "gate_orig",
+        """
+.text
+.global _gfn
+.p2align 2
+_gfn:
+    ldp q0, q1, [x0]
+    ldp q2, q3, [x0, #32]
+    eor.16b v0, v0, v1
+    eor.16b v0, v0, v2
+    eor.16b v0, v0, v3
+    stp q0, q1, [x1]
+    stp q2, q3, [x1, #32]
+    ret
+""",
+    )
+    bad = _asm_macho(
+        tmp_path,
+        "gate_bad",
+        """
+.text
+.global _gfn
+.p2align 2
+_gfn:
+    ldp q0, q1, [x0]
+    ldp q2, q3, [x0, #32]
+    stp q0, q1, [x1]
+    stp q2, q3, [x1, #32]
+    ret
+""",
+    )
+    g_same = bench_mem64_interleaved_gate(orig, orig, in_rw=False, min_speedup=0.80, rounds=4, bench_iters=1000)
+    assert g_same["outputs_match"] is True
+    assert g_same["passed"] is True
+    assert g_same["speedup"] > 0.8
+
+    g_bad = bench_mem64_interleaved_gate(orig, bad, in_rw=False, min_speedup=0.50, rounds=2, bench_iters=500)
+    assert g_bad["outputs_match"] is False
+    assert g_bad["passed"] is False

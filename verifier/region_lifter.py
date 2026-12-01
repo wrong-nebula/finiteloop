@@ -401,6 +401,32 @@ def _exec_region(
                     res = a | (~b)
                 _set_v(st, vd, res)
                 continue
+            if mnem == "eor3":
+                vd, _, _ = _parse_vreg(ops[0])
+                v1, _, _ = _parse_vreg(ops[1])
+                v2, _, _ = _parse_vreg(ops[2])
+                v3, _, _ = _parse_vreg(ops[3])
+                _set_v(st, vd, st.v[v1] ^ st.v[v2] ^ st.v[v3])
+                continue
+            if mnem == "bcax":
+                vd, _, _ = _parse_vreg(ops[0])
+                v1, _, _ = _parse_vreg(ops[1])
+                v2, _, _ = _parse_vreg(ops[2])
+                v3, _, _ = _parse_vreg(ops[3])
+                _set_v(st, vd, st.v[v1] ^ (st.v[v2] & (~st.v[v3])))
+                continue
+            if mnem == "rax1":
+                vd, _, _ = _parse_vreg(ops[0])
+                vn, _, _ = _parse_vreg(ops[1])
+                vm, _, _ = _parse_vreg(ops[2])
+                la = _lanes(st.v[vn], 2, 64)
+                lb = _lanes(st.v[vm], 2, 64)
+                _set_v(
+                    st,
+                    vd,
+                    _pack([a ^ z3.Concat(z3.Extract(62, 0, b), z3.Extract(63, 63, b)) for a, b in zip(la, lb)]),
+                )
+                continue
             if mnem == "xar":
                 vd, _, _ = _parse_vreg(ops[0])
                 vn, _, _ = _parse_vreg(ops[1])
