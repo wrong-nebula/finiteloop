@@ -1,0 +1,147 @@
+{
+  "schema": "anc-dual-solver-cert-audit-v1",
+  "solvers": {
+    "bitwuzla": "/opt/homebrew/bin/bitwuzla",
+    "cvc5": null,
+    "z3_cli": "/Library/Frameworks/Python.framework/Versions/3.13/bin/z3"
+  },
+  "mac_99_wins": {
+    "scalar_total": 78,
+    "scalar_z3_proved": 78,
+    "scalar_dual_confirmed": 78,
+    "neon_total": 21,
+    "neon_z3_proved": 21,
+    "neon_dual_confirmed": 21,
+    "total": 99,
+    "total_dual_confirmed": 99,
+    "failures": [],
+    "elapsed_s": 3.62
+  },
+  "wave2_crypto_12_wins": {
+    "total": 12,
+    "z3_proved": 12,
+    "dual_confirmed": 12,
+    "failures": [],
+    "elapsed_s": 1.23
+  },
+  "strict_cert_objects": [
+    {
+      "name": "anc_opt_e2e_demo",
+      "returncode": 0,
+      "verified": true,
+      "verdict": "VERIFIED_EQUIV",
+      "modified_symbols": 7,
+      "verified_modified_symbols": 7,
+      "symbols": [
+        {
+          "symbol": "_demo_auth_memcmp32",
+          "abi": "mem64",
+          "verified": true,
+          "cert_status": "dual_solver_unsat_confirmed",
+          "errors": []
+        },
+        {
+          "symbol": "_demo_cswap32",
+          "abi": "mem64",
+          "verified": true,
+          "cert_status": "dual_solver_unsat_confirmed",
+          "errors": []
+        },
+        {
+          "symbol": "_demo_gf256_pmull8",
+          "abi": "mem64",
+          "verified": true,
+          "cert_status": "dual_solver_unsat_confirmed",
+          "errors": []
+        },
+        {
+          "symbol": "_demo_sbox16_apply",
+          "abi": "mem64",
+          "verified": true,
+          "cert_status": "dual_solver_unsat_confirmed",
+          "errors": []
+        },
+        {
+          "symbol": "_demo_sha3_xar",
+          "abi": "neon",
+          "verified": true,
+          "cert_status": "dual_solver_unsat_confirmed",
+          "errors": []
+        },
+        {
+          "symbol": "_demo_u256_add",
+          "abi": "mem64",
+          "verified": true,
+          "cert_status": "dual_solver_unsat_confirmed",
+          "errors": []
+        },
+        {
+          "symbol": "_demo_u256_sub",
+          "abi": "mem64",
+          "verified": true,
+          "cert_status": "dual_solver_unsat_confirmed",
+          "errors": []
+        }
+      ],
+      "elapsed_s": 22.01
+    },
+    {
+      "name": "monocypher",
+      "returncode": 0,
+      "verified": true,
+      "verdict": "VERIFIED_EQUIV",
+      "modified_symbols": 3,
+      "verified_modified_symbols": 3,
+      "symbols": [
+        {
+          "symbol": "_crypto_verify16",
+          "abi": "mem64",
+          "verified": true,
+          "cert_status": "dual_solver_unsat_confirmed",
+          "errors": []
+        },
+        {
+          "symbol": "_crypto_verify32",
+          "abi": "mem64",
+          "verified": true,
+          "cert_status": "dual_solver_unsat_confirmed",
+          "errors": []
+        },
+        {
+          "symbol": "_crypto_verify64",
+          "abi": "mem64",
+          "verified": true,
+          "cert_status": "dual_solver_unsat_confirmed",
+          "errors": []
+        }
+      ],
+      "elapsed_s": 9.14
+    },
+    {
+      "name": "tweetnacl",
+      "returncode": 0,
+      "verified": true,
+      "verdict": "VERIFIED_EQUIV",
+      "modified_symbols": 2,
+      "verified_modified_symbols": 2,
+      "symbols": [
+        {
+          "symbol": "_crypto_verify_16_tweet",
+          "abi": "mem64",
+          "verified": true,
+          "cert_status": "dual_solver_unsat_confirmed",
+          "errors": []
+        },
+        {
+          "symbol": "_crypto_verify_32_tweet",
+          "abi": "mem64",
+          "verified": true,
+          "cert_status": "dual_solver_unsat_confirmed",
+          "errors": []
+        }
+      ],
+      "elapsed_s": 4.12
+    }
+  ],
+  "all_dual_certified": true
+}

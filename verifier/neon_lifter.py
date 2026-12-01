@@ -228,11 +228,34 @@ def _eval_neon_symbolic(
     v_in: list[Any],
     uninit_tag: str = "u",
     ret_regs: tuple[int, ...] = (0,),
+    fp_axioms: dict[str, Any] | None = None,
+    fp_bv_cache: dict[tuple[int, int], Any] | None = None,
 ) -> Any:
     """Symbolically execute a straight-line NEON leaf function in Z3, returning `v[0]` or a tuple of `v[r]`."""
     dis = disassemble_arm64(raw)
     if not dis:
         raise ValueError("Failed to disassemble NEON bytes")
+
+    def _fp_to_bv(fp: Any, w: int) -> Any:
+        qnan = 0x7FC00000 if w == 32 else 0x7FF8000000000000
+        if fp_axioms is None:
+            return z3.If(z3.fpIsNaN(fp), _bv(qnan, w), z3.fpToIEEEBV(fp))
+        # Pure standard SMT-LIB2 v2.6 QF_BVFP encoding (accepted by Z3, Bitwuzla, & cvc5):
+        # For non-NaN IEEE-754 values, `((_ to_fp eb sb) r) = fp` (structural sort equality)
+        # uniquely determines every bit of `r`, including +0.0 vs -0.0; NaNs canonicalize to ARM64 QNaN.
+        # Simplify pure Extract(Concat(...)) wrappers first so semantically identical FP terms
+        # in baseline & candidate share the same witness variable by congruence.
+        fp_s = z3.simplify(fp)
+        key = (fp_s.get_id(), w)
+        if fp_bv_cache is not None and key in fp_bv_cache:
+            return fp_bv_cache[key]
+        name = f"fpbv_{len(fp_axioms)}"
+        r = z3.BitVec(name, w)
+        fp_axioms[name] = z3.Implies(z3.Not(z3.fpIsNaN(fp_s)), z3.fpBVToFP(r, _fp_sort(w)) == fp_s)
+        res = z3.If(z3.fpIsNaN(fp_s), _bv(qnan, w), r)
+        if fp_bv_cache is not None:
+            fp_bv_cache[key] = res
+        return res
 
     n_in = len(v_in)
     v = [v_in[i] if i < n_in else z3.BitVec(f"{uninit_tag}_v{i}", 128) for i in range(32)]
@@ -1002,9 +1025,15 @@ def prove_neon_equiv_z3(
         return {"available": True, "proved_equiv": False, "status": f"not_pure_neon:{why1},{why2}"}
 
     v_in = [z3.BitVec(f"v{i}", 128) for i in range(n_input_regs)]
+    fp_axioms: dict[str, Any] = {}
+    fp_bv_cache: dict[tuple[int, int], Any] = {}
     try:
-        out_base = _eval_neon_symbolic(baseline_raw, v_in, uninit_tag="base", ret_regs=ret_regs)
-        out_cand = _eval_neon_symbolic(candidate_raw, v_in, uninit_tag="cand", ret_regs=ret_regs)
+        out_base = _eval_neon_symbolic(
+            baseline_raw, v_in, uninit_tag="base", ret_regs=ret_regs, fp_axioms=fp_axioms, fp_bv_cache=fp_bv_cache
+        )
+        out_cand = _eval_neon_symbolic(
+            candidate_raw, v_in, uninit_tag="cand", ret_regs=ret_regs, fp_axioms=fp_axioms, fp_bv_cache=fp_bv_cache
+        )
     except Exception as exc:
         return {"available": True, "proved_equiv": False, "status": f"unsupported_neon:{exc}"}
 
@@ -1016,15 +1045,53 @@ def prove_neon_equiv_z3(
     else:
         ob_cmp, oc_cmp = ob_t, oc_t
 
+    # Simplify pure bitvector lane projections (`Extract(Concat(...))`) so dead-lane FP witnesses
+    # are pruned out of the cone of influence before emitting QF_BVFP axioms.
+    ob_simp = tuple(z3.simplify(e) for e in ob_cmp)
+    oc_simp = tuple(z3.simplify(e) for e in oc_cmp)
+
+    def _collect_fpbv_names(roots: list[Any]) -> set[str]:
+        seen_ids: set[int] = set()
+        found: set[str] = set()
+        stack = list(roots)
+        while stack:
+            node = stack.pop()
+            nid = node.get_id()
+            if nid in seen_ids:
+                continue
+            seen_ids.add(nid)
+            if z3.is_const(node) and node.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+                nm = node.decl().name()
+                if nm in fp_axioms:
+                    found.add(nm)
+            else:
+                stack.extend(node.children())
+        return found
+
+    live_fp_names: set[str] = set()
+    if fp_axioms:
+        # Only need axioms for symbols referenced in outputs that actually differ syntactically
+        live_roots = [e for b, c in zip(ob_simp, oc_simp) if not b.eq(c) for e in (b, c)]
+        frontier = _collect_fpbv_names(live_roots)
+        while frontier:
+            live_fp_names.update(frontier)
+            nxt: set[str] = set()
+            for nm in frontier:
+                nxt.update(_collect_fpbv_names([fp_axioms[nm]]))
+            frontier = nxt - live_fp_names
+
     solver = z3.Solver()
     solver.set("timeout", int(timeout_ms))
     if rlimit and rlimit > 0:
         solver.set("rlimit", int(rlimit))
-    solver.add(z3.Or(*[b != c for b, c in zip(ob_cmp, oc_cmp)]))
+    for nm in sorted(live_fp_names):
+        solver.add(fp_axioms[nm])
+    diffs = [b != c for b, c in zip(ob_simp, oc_simp)]
+    solver.add(diffs[0] if len(diffs) == 1 else z3.Or(*diffs))
     smt2_cert: str | None = None
     if return_smt2:
         body = solver.to_smt2()
-        logic = "QF_FPBV" if ("FloatingPoint" in body or "fp." in body) else "QF_BV"
+        logic = "QF_BVFP" if ("FloatingPoint" in body or "fp." in body) else "QF_BV"
         smt2_cert = f"(set-logic {logic})\n" + body
     chk = solver.check()
     if chk == z3.unsat:

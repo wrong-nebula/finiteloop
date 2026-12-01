@@ -77,30 +77,38 @@ Plus **8/8 live standalone Apple Clang `-O2` & `-O3` C/NEON reproducers** (`pyth
 
 ---
 
-## Round 8 (`exp70`) Surgical `PATCH` Repair & Empirical Ablation (`runs/round8_exp70/exp70_report.json`)
+## Round 8 (`exp70`) & Round 8.5 (`exp71`) Surgical `PATCH` Repair (`runs/round8_exp70/exp70_report.json`, `runs/round8_5_exp71/exp71_report.json`)
 
 Warm-merged from `exp52` (`Qwen2.5-Coder-0.5B`, LoRA `r=64, alpha=128`) on Colab NVIDIA L4 (`bf16`), verified by Z3 SMT (`2^384` scalar / `2^512` mem64):
 
-| Checkpoint | `val_patch_240` (`pass@1 → pass@8`) | `onpolicy_exp52_333` (`pass@1 → pass@8`) | `upstream_crypto_9` (`pass@8`) | Key Finding |
-|---|---:|---:|---:|---|
-| **`exp70` Stage 1 Surgical `PATCH` SFT** | **`51.25%` (`123`) → `77.50%` (`186`)** | `0.30%` (`1`) → `0.30%` (`1`) | **`11.11%` (`1/9`)** | Zero-shot Z3-proved `AppleMediaServices` superopt (`PATCH 2 3 / 1a9f3000 / END`); `63` Dark-Memory items (`p8 & !p1`) |
-| **`exp70` Stage 2 Untriaged GRPO (75 steps)** | `44.17%` (`106`) → `67.92%` (`163`) | `0.30%` (`1`) → `0.30%` (`1`) | `0.00%` (`0/9`) | Untriaged pool had `frac_reward_zero_std = 0.4–0.8`, collapsing entropy (`0.097 → 0.018`) |
+| Checkpoint | `val_patch_240` (`pass@1 → pass@8`) | `onpolicy_exp52_333` (`pass@1 → pass@8`) | `upstream_crypto_9` (`pass@8`) | Valid `PATCH` Syntax | Key Finding |
+|---|---:|---:|---:|---:|---|
+| **`exp70` Stage 1 Surgical `PATCH` SFT** *(shipped)* | **`51.25%` (`123`) → `77.50%` (`186`)** | `0.30%` (`1`) → `0.30%` (`1`) | **`11.11%` (`1/9`)** | `99.9%` | Zero-shot Z3-proved `AppleMediaServices` superopt (`PATCH 2 3 / 1a9f3000 / END`); `63` Dark-Memory items (`p8 & !p1`) |
+| **`exp70` Stage 2 Untriaged GRPO (75 steps)** | `44.17%` (`106`) → `67.92%` (`163`) | `0.30%` (`1`) → `0.30%` (`1`) | `0.00%` (`0/9`) | `48.1%` | Untriaged pool had `frac_reward_zero_std = 0.4–0.8`, collapsing entropy (`0.097 → 0.018`) & syntax |
+| **`exp71` Stage 1 `NullSpace` SFT (`λ=0.15`, multi-scale `PATCH 0 N`)** | `49.17%` (`118`) → `73.75%` (`177`) | **`0.60%` (`2`) → `0.90%` (`3`)** | `0.00%` (`0/9`) | `99.9%` | 3× higher `onpolicy_exp52` rescue; `mean_energy = 0.9474`, but `anchor_compile_100` shifted output head to `PATCH` (`valid_hex: 100 → 1`) without raw-hex replay |
+| **`exp71` Stage 2 Dark-Memory Triaged GRPO (75 steps)** | `36.67%` (`88`) → `67.08%` (`161`) | `0.30%` (`1`) → `0.60%` (`2`) | `0.00%` (`0/9`) | **`100.0%`** | Live Dark-Memory triage (`640` screened → `245` `0<k<6` selected, `48.59%` zero-variance waste eliminated) fixed `exp70` syntax collapse (`48.1% → 100.0%`) |
 
-**Takeaways directly applied in Round 8.5 (`exp71`):**
-1. Shipped `exp70` Stage 1 SFT as exact stacked rank-96 MLX adapter (`mlx_adapters/exp70_r8_surgical_patch_sft`, `max_err = 2.5e-5`).
-2. `exp71` replaces untriaged GRPO with **live on-policy Dark-Memory triage** (`0 < k < 6` Z3 passes), protects `exp52` compilation with **`NullSpaceSFTTrainer`** (`λ = 0.15` across 48 `o_proj`/`down_proj` layers), and adds **4–20 word midblock & full-rewrite `PATCH 0 N`** training data (`data/round8_5_exp71/`, `4,700` zero-leakage rows).
+**Architectural Takeaways:**
+1. **`exp70` Stage 1 SFT stays shipped** as our exact stacked rank-96 MLX adapter (`mlx_adapters/exp70_r8_surgical_patch_sft`, `max_err = 2.5e-5`) because it wins both `val_patch_240` (`77.50%` vs `73.75%`) and `upstream_crypto_9` (`1/9` vs `0/9`).
+2. **Adapter specialization is validated:** NullSpace spectral regularization alone (`λ=0.15`) preserves internal projection energy (`0.9474`) without preventing format-head drift (`hex` → `PATCH`) when SFT is 100% `PATCH`-only. Keeping `exp52` (`x86_to_arm64`) and `exp70` (`surgical_patch`) as separate specialized LoRAs avoids catastrophic interference cleanly.
+3. **Dark-Memory triage eliminates RL syntax collapse:** Filtering `640` candidates down to the `245` (`38.3%`) with `0 < k < 6` live Z3 passes eliminated `48.59%` zero-variance steps (`91` `SOLVED_ALL` + `220` `STRICTLY_ABSENT`) and lifted post-GRPO valid `PATCH` syntax from `48.1%` (`exp70`) to **`100.0%`** (`exp71`).
 
 ---
 
-## Soundness, Alignment-Debiased M1, & Clean-Room Unmodified Library Audits
+## Soundness, Dual-Solver Certification, Alignment-Debiased M1, & Clean-Room Unmodified Library Audits
 
-### 1. Lifter-vs-M1 Hardware Differential Soundness Audit (`eval/fuzz_lifter_soundness.py`, `runs/lifter_soundness_full.json`)
-Differential consistency fuzzing comparing our Python Z3 lifters (`verifier/arm64_lifter.py`, `verifier/neon_lifter.py`, `verifier/mem_lifter.py`) and browser TypeScript Z3-Wasm lifter (`studio/src/engine/z3Prover.ts`) directly against native Apple Silicon M1 (`MAP_JIT`) execution:
+### 1. Lifter-vs-M1 Hardware Differential Soundness & Dual-Solver Certification (`eval/fuzz_lifter_soundness.py`, `eval/audit_dual_solver_certs.py`)
+Differential consistency fuzzing comparing our Python Z3 lifters (`verifier/arm64_lifter.py`, `verifier/neon_lifter.py`, `verifier/mem_lifter.py`) and browser TypeScript Z3-Wasm lifter (`studio/src/engine/z3Prover.ts`) directly against native Apple Silicon M1 (`MAP_JIT`) execution, plus **independent dual-solver SMT-LIB2 replay (`Z3 + Bitwuzla 0.11.0`, `runs/dual_solver_cert_audit.json`)**:
 - **Scalar ARM64 (`verifier/arm64_lifter.py`):** `4,580` random & adversarial programs × `24` test vectors = **`109,920` checks — `0` crashes, `0` mismatches** (after fixing 5 discovered fail-open bugs: FEAT_MTE `op1=0b011`, `SP`/`WSP` in `addsub_imm`/`addsub_ext`/`logic_imm`, `x18..x30` callee-saved clobbers, and 32-bit `rev64`/bitfield/`extr` bounds).
 - **128-Bit NEON (`verifier/neon_lifter.py`):** `121` instruction templates × `32` vector states = **`3,872` checks — `0` crashes, `0` mismatches**.
 - **Bounded Memory (`verifier/mem_lifter.py`):** `13` kernel templates × `16` buffer states = **`208` checks — `0` crashes, `0` mismatches** (`ldursh` fails closed cleanly).
 - **Studio Browser Prover (`studio/src/engine/z3Prover.ts`):** `24/24` Node + Z3-Wasm regression checks passing (`eval/check_studio_soundness.mjs`), locking in all 9 fixed unallocated-encoding / bitmask / carry-flag decoder bugs.
-- **Clean-Room Standalone Re-Checker (`./anc verify-obj-equiv`, `verifier/recheck_obj.py`):** Hard TCB split (zero `anc_opt`/`cryptogate`/`mlx_compiler`/`mlx` imports), checks byte-for-byte invariance outside modified slots, exports pure standard SMT-LIB2 (`QF_BV`/`QF_ABV` with zero Z3-proprietary extensions), replays via external `z3 -smt2` (and fails closed under `--strict-cert` unless `bitwuzla` or `cvc5` confirms `unsat`), and embeds `assumptions_and_departures` (`SPEC_LIMITS.md`, `verifier/trust_boundary.py`).
+- **Independent Dual-Solver `--strict-cert` Audit (`Z3 + Bitwuzla 0.11.0`, `runs/dual_solver_cert_audit.json`):** **`123/123` (`100.0%`)** independently confirmed `UNSAT` by non-Z3 solver `bitwuzla 0.11.0`:
+  - `99/99` macOS & Apple Clang superopt wins (`78/78` scalar `QF_BV` + `21/21` NEON `QF_BV`/`QF_BVFP`, `3.62s` total)
+  - `12/12` Wave-2 upstream cryptography wins (`libsodium`, `secp256k1`, `Mbed-TLS`, `1.23s` total)
+  - `12/12` clean-room Mach-O `.o` symbols under `./anc verify-obj-equiv --strict-cert` (`7/7` E2E crypto demo with `--require-ct`, `3/3` unmodified `Monocypher`, `2/2` unmodified `TweetNaCl`)
+  - *Bugs caught & eliminated by real Bitwuzla replay:* unary `(or x)` (forbidden by SMT-LIB2 v2.6) and Z3-proprietary `fp.to_ieee_bv` / `QF_FPBV` (replaced with pure standard `QF_BVFP` `((_ to_fp eb sb) r) = fp` witness axioms + dead-lane cone-of-influence pruning).
+- **Clean-Room Standalone Re-Checker (`./anc verify-obj-equiv`, `verifier/recheck_obj.py`):** Hard TCB split (zero `anc_opt`/`cryptogate`/`mlx_compiler`/`mlx` imports), checks byte-for-byte invariance outside modified slots, exports pure standard SMT-LIB2 v2.6 (`QF_BV`/`QF_ABV`/`QF_BVFP`), replays via external `bitwuzla` / `cvc5` / `z3 -smt2`, and embeds `assumptions_and_departures` (`SPEC_LIMITS.md`, `verifier/trust_boundary.py`).
 
 ### 2. 16-Alignment Debiased M1 Benchmark & `secp256k1` Store-to-Load Forwarding Audit (`eval/audit_alignment_m1.py`, `runs/alignment_audit_m1.json`)
 To eliminate Apple M1 32B/64B fetch-block alignment artifacts (Mytkowicz et al., ASPLOS '09), every Wave-2 win was re-measured across all **16 entry-point alignments** (`0, 4, 8, ..., 60` bytes inside a 64B `.p2align 6` line) with 95% bootstrap CIs, plus an aliased single-buffer vs 16-buffer disjoint-ring check for `secp256k1` (`runs/third_party_cc_audit.json`):

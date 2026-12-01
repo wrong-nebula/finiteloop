@@ -1524,6 +1524,16 @@ def prove_mem64_equiv_z3(
             "cand_paths": len(res_c["paths"]),
         }
 
+    def _smt_and(items: list[Any]) -> Any:
+        if not items:
+            return z3.BoolVal(True)
+        return items[0] if len(items) == 1 else z3.And(*items)
+
+    def _smt_or(items: list[Any]) -> Any:
+        if not items:
+            return z3.BoolVal(False)
+        return items[0] if len(items) == 1 else z3.Or(*items)
+
     # 1. Prove memory bounds safety for candidate across all paths
     s_bnd = z3.Solver()
     s_bnd.set("timeout", int(timeout_ms))
@@ -1532,11 +1542,11 @@ def prove_mem64_equiv_z3(
     bad_bnd_clauses = []
     for p in res_c["paths"]:
         if p.bounds_conds:
-            bad_bnd_clauses.append(z3.And(*p.path_conds, z3.Not(z3.And(*p.bounds_conds))))
+            bad_bnd_clauses.append(_smt_and([*p.path_conds, z3.Not(_smt_and(list(p.bounds_conds)))]))
     bounds_proved = True
     smt2_bounds: str | None = None
     if bad_bnd_clauses:
-        s_bnd.add(z3.Or(*bad_bnd_clauses))
+        s_bnd.add(_smt_or(bad_bnd_clauses))
         if return_smt2:
             b_body = s_bnd.to_smt2()
             b_logic = "QF_ABV" if "Array" in b_body else "QF_BV"
@@ -1567,9 +1577,9 @@ def prove_mem64_equiv_z3(
             if in_rw and ib is not None:
                 ic = _extract_in_bytes(pc)
                 diff_clauses.extend(a != b for a, b in zip(ib, ic))
-            pair_mismatches.append(z3.And(*pb.path_conds, *pc.path_conds, z3.Or(*diff_clauses)))
+            pair_mismatches.append(_smt_and([*pb.path_conds, *pc.path_conds, _smt_or(diff_clauses)]))
 
-    solver.add(z3.Or(*pair_mismatches))
+    solver.add(_smt_or(pair_mismatches))
     smt2_equiv: str | None = None
     if return_smt2:
         e_body = solver.to_smt2()
@@ -1665,8 +1675,9 @@ def prove_branched_scalar_equiv_z3(
     pair_mismatches = []
     for pb in res_b["paths"]:
         for pc in res_c["paths"]:
-            pair_mismatches.append(z3.And(*pb.path_conds, *pc.path_conds, pb.x[0] != pc.x[0]))
-    solver.add(z3.Or(*pair_mismatches))
+            terms = [*pb.path_conds, *pc.path_conds, pb.x[0] != pc.x[0]]
+            pair_mismatches.append(terms[0] if len(terms) == 1 else z3.And(*terms))
+    solver.add(pair_mismatches[0] if len(pair_mismatches) == 1 else z3.Or(*pair_mismatches))
     smt2_equiv: str | None = None
     if return_smt2:
         body = solver.to_smt2()

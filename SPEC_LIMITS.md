@@ -41,10 +41,10 @@ Clean-room verification (`./anc verify-obj-equiv orig.o opt.o`) executes `verifi
 3. **Bounded Loop Unrolling (`max_steps = 1024`, `max_paths = 128`):**
    - Loops or control-flow graphs exceeding these limits fail closed (`bounded_unroll_truncated`); they are never assumed equivalent.
 4. **IEEE-754 NaN Payload Canonicalization (NEON FP lanes):**
-   - In floating-point NEON proofs (`QF_FPBV`), Z3's `fpToIEEEBV` maps NaN to canonical quiet NaN (`0x7fc00000` / `0x7ff8000000000000`); silicon NaN payload bit-identity is not guaranteed when inputs contain signaling or non-canonical NaNs.
+   - In floating-point NEON proofs (`QF_BVFP`), non-NaN lanes are encoded via standard SMT-LIB2 v2.6 `((_ to_fp eb sb) r) = fp` witness axioms (portable across Z3, Bitwuzla, and cvc5), while NaN lanes canonicalize to ARM64 quiet NaN (`0x7fc00000` / `0x7ff8000000000000`); silicon NaN payload bit-identity is not guaranteed when inputs contain signaling or non-canonical NaNs.
 5. **Mach-O In-Place Rewriting Scope:**
    - Only relocation-free leaf functions in `__TEXT,__text` whose verified replacement fits within the original symbol's allocated byte slot are rewritten in-place. Functions with Mach-O relocations, external `bl` calls, or unsupported instructions fail closed and are left untouched.
 6. **Hardware Lifter Fidelity:**
-   - Lifter semantics (`arm64_lifter.py`, `neon_lifter.py`, `mem_lifter.py`, `studio/src/engine/z3Prover.ts`) are validated by a 110,000+ execution differential consistency suite against native Apple Silicon M1 (`MAP_JIT`, `eval/fuzz_lifter_soundness.py`) rather than formally derived from ARM ASL in Lean 4 / Coq.
+   - Lifter semantics (`arm64_lifter.py`, `neon_lifter.py`, `mem_lifter.py`, `studio/src/engine/z3Prover.ts`) are validated by a 114,000-execution differential consistency suite against native Apple Silicon M1 (`MAP_JIT`, `eval/fuzz_lifter_soundness.py`) rather than formally derived from ARM ASL in Lean 4 / Coq.
 7. **Single-Solver vs. Dual-Solver Replay:**
-   - By default, UNSAT proofs are checked by Z3. Passing `--emit-smt2 <dir>` exports portable `QF_BV`/`QF_ABV` `.smt2` certificates with SHA-256 digests; passing `--strict-cert` requires an independent second solver (`bitwuzla` or `cvc5`) to confirm `unsat`.
+   - By default, UNSAT proofs are checked by Z3. Passing `--emit-smt2 <dir>` exports portable SMT-LIB2 v2.6 (`QF_BV`/`QF_ABV`/`QF_BVFP`) certificates with SHA-256 digests; passing `--strict-cert` requires an independent second solver (`bitwuzla` or `cvc5`) to confirm `unsat` (`123/123` catalog & crypto object proofs confirmed by `bitwuzla 0.11.0`).

@@ -112,6 +112,19 @@ def test_scalar_lifter_rlimit_and_smt2_certificate_replay(tmp_path: Path) -> Non
         assert strict_rep["ok"] is False
         assert strict_rep["status"] == "strict_cert_missing_independent_solver"
 
+    # NEON QF_BVFP regression: must emit pure standard SMT-LIB2 v2.6 (no Z3-only `fp.to_ieee_bv` or unary `(or x)`)
+    from verifier.neon_lifter import prove_neon_equiv_z3
+
+    # `_CGRectGetMinX`: dead-lane `mov.d v2[1], v3[0]` before `fminnm.2d v1, v2, v1; fadd d0, d0, d1; ret`
+    fp_base = bytes.fromhex("6204186e01e4006f41c4e14e0028611ec0035fd6")
+    fp_cand = bytes.fromhex("01e4006f41c4e14e0028611ec0035fd6")
+    fp_res = prove_neon_equiv_z3(fp_base, fp_cand, timeout_ms=4000, return_smt2=True)
+    assert fp_res["proved_equiv"] is True
+    assert "fp.to_ieee_bv" not in fp_res["smt2"]
+    if avail.get("bitwuzla") or avail.get("cvc5"):
+        fp_rep = replay_smt2_certificate(fp_res["smt2"], secondary_solver="auto", strict_cert=True)
+        assert fp_rep["ok"] is True and fp_rep["independent_solver_confirmed"] is True
+
     # Cross-check live on Apple Silicon M1 MAP_JIT
     pool = ARM64VerifierPool(num_workers=1)
     try:

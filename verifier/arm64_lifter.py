@@ -908,7 +908,8 @@ def prove_arm64_equiv_z3(
             solver.set("timeout", int(timeout_ms))
             if rlimit and rlimit > 0:
                 solver.set("rlimit", int(rlimit))
-            solver.add(z3.Or(*[b != c for b, c in zip(eb_tuple, ec_tuple)]))
+            diffs = [b != c for b, c in zip(eb_tuple, ec_tuple)]
+            solver.add(diffs[0] if len(diffs) == 1 else z3.Or(*diffs))
             smt2_cert: str | None = None
             if return_smt2:
                 smt2_cert = "(set-logic QF_BV)\n" + solver.to_smt2()
