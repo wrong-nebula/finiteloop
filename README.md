@@ -83,4 +83,4 @@ pytest -q tests/test_anc.py tests/test_canaries.py
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Held-out evaluation results, training rounds, superopt catalogs, and upstream crypto audits.
 - [`studio/README.md`](studio/README.md) — FiniteLoop Studio setup and static deployment guide.
 - [`AGENTS.md`](AGENTS.md) — Agent CLI (`--json`) and MCP server guide.
-- [`LLVM_BUG_REPORTS.md`](LLVM_BUG_REPORTS.md) — Standalone reproducers and Z3 proofs for upstream compiler/crypto findings.
+- [`LLVM_BUG_REPORTS.md`](LLVM_BUG_REPORTS.md) & [`docs/llvm_reports/`](docs/llvm_reports/README.md) — Standalone C reproducers and dual-solver Z3 + Bitwuzla `.smt2` certificates for upstream LLVM/Clang & crypto findings.
