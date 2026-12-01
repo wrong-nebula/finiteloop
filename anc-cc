@@ -76,7 +76,7 @@ def main() -> int:
         return rc
 
     obj = _find_compile_obj_output(argv)
-    if obj is None:
+    if obj is None or obj.name.startswith("conftest"):
         return 0
 
     try:
@@ -84,6 +84,10 @@ def main() -> int:
 
         run_dudect = os.environ.get("ANC_CC_DUDECT") == "1"
         use_neural = os.environ.get("ANC_CC_NEURAL") == "1"
+        backup_orig = os.environ.get("ANC_CC_BACKUP_ORIG") == "1"
+        orig_backup = Path(f"{obj}.orig.o") if backup_orig else None
+        if orig_backup is not None:
+            shutil.copy2(obj, orig_backup)
         manifest_p = Path(f"{obj}.anc-proof.json") if os.environ.get("ANC_CC_MANIFEST") == "1" else None
         rep = optimize_object_file(
             obj,
@@ -93,6 +97,8 @@ def main() -> int:
             neural=use_neural,
             manifest_out=manifest_p,
         )
+        if orig_backup is not None and rep["summary"]["patched_symbols"] == 0:
+            orig_backup.unlink(missing_ok=True)
         if os.environ.get("ANC_CC_VERBOSE") == "1":
             s = rep["summary"]
             sys.stderr.write(

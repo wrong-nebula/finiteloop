@@ -1,0 +1,222 @@
+{
+  "schema": "finiteloop-upstream-full-builds-v1",
+  "all_tests_passed": true,
+  "all_strict_certs_verified": true,
+  "total_objects_compiled": 209,
+  "total_symbols_patched": 10,
+  "total_bytes_saved": 1272,
+  "projects": [
+    {
+      "project": "Monocypher",
+      "repo": "https://monocypher.org/download/monocypher-4.0.2.tar.gz",
+      "ref": "4.0.2",
+      "commit": "release-4.0.2",
+      "build_cmd": "make CC=./anc-cc CFLAGS='-O2 -Wall -Wextra -std=c99' static-library",
+      "test_cmd": "make CC=./anc-cc CFLAGS='-O2 -Wall -Wextra -std=c99' test",
+      "build_rc": 0,
+      "test_rc": 0,
+      "test_passed": true,
+      "test_tail": [
+        "\telligator inverse (overlapping i/o)",
+        "\telligator x25519",
+        "\telligator key pair",
+        "\telligator key pair (overlapping i/o)",
+        "Curve25519 conversions:",
+        "\tX25519 <-> EdDSA",
+        "",
+        "All tests OK!"
+      ],
+      "objects_compiled": 4,
+      "objects_patched": 1,
+      "symbols_patched": 7,
+      "bytes_saved": 1132,
+      "cleanroom_strict_cert_verified": true,
+      "patched_objects": [
+        {
+          "object": "lib/monocypher.o",
+          "verified": true,
+          "verdict": "VERIFIED_EQUIV",
+          "modified_symbols": [
+            {
+              "symbol": "_crypto_aead_init_djb",
+              "abi": "mem64",
+              "orig_bytes": 328,
+              "opt_bytes": 28,
+              "verified": true,
+              "ct_static": true,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "_crypto_aead_init_ietf",
+              "abi": "mem64",
+              "orig_bytes": 336,
+              "opt_bytes": 36,
+              "verified": true,
+              "ct_static": true,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "_crypto_eddsa_trim_scalar",
+              "abi": "mem64",
+              "orig_bytes": 280,
+              "opt_bytes": 32,
+              "verified": true,
+              "ct_static": true,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "_crypto_verify16",
+              "abi": "mem64",
+              "orig_bytes": 44,
+              "opt_bytes": 32,
+              "verified": true,
+              "ct_static": true,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "_crypto_verify32",
+              "abi": "mem64",
+              "orig_bytes": 56,
+              "opt_bytes": 40,
+              "verified": true,
+              "ct_static": true,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "_crypto_verify64",
+              "abi": "mem64",
+              "orig_bytes": 80,
+              "opt_bytes": 64,
+              "verified": true,
+              "ct_static": true,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "_fe_cswap",
+              "abi": "mem64",
+              "orig_bytes": 332,
+              "opt_bytes": 92,
+              "verified": true,
+              "ct_static": true,
+              "cert_status": "dual_solver_unsat_confirmed"
+            }
+          ]
+        }
+      ],
+      "elapsed_s": 31.7
+    },
+    {
+      "project": "tiny-AES-c",
+      "repo": "https://github.com/kokke/tiny-AES-c",
+      "ref": "master",
+      "commit": "23856752fbd139da0b8ca6e471a13d5bcc99a08d",
+      "build_cmd": "make CC=./anc-cc LD=./anc-cc LDFLAGS=-O2 test.elf (AES-128/192/256)",
+      "test_cmd": "./test.elf (AES-128, AES-192, AES-256 NIST FIPS-197 vectors)",
+      "build_rc": 0,
+      "test_rc": 0,
+      "test_passed": true,
+      "test_tail": [
+        "AES128: 7b0c785e27e8ad3f8223207104725dd4",
+        "AES192: 3355eb8444018a6638cc78be03256d810000004000000000",
+        "AES256: 9c12043f678e821a15ac41a54acb0f7800000040000000004500fb56585772dc"
+      ],
+      "objects_compiled": 2,
+      "objects_patched": 0,
+      "symbols_patched": 0,
+      "bytes_saved": 0,
+      "cleanroom_strict_cert_verified": true,
+      "patched_objects": [],
+      "elapsed_s": 4.14
+    },
+    {
+      "project": "libsodium",
+      "repo": "https://github.com/jedisct1/libsodium",
+      "ref": "1.0.20-RELEASE",
+      "commit": "9511c982fb1d046470a8b42aa36556cdb7da15de",
+      "build_cmd": "./configure CC=./anc-cc CFLAGS=-O2 --disable-shared && make -j2",
+      "test_cmd": "make -j2 check",
+      "build_rc": 0,
+      "test_rc": 0,
+      "test_passed": true,
+      "test_tail": [
+        "PASS: pwhash_scrypt",
+        "PASS: siphashx24",
+        "PASS: xchacha20",
+        "# TOTAL: 80",
+        "# PASS:  80",
+        "# XFAIL: 0",
+        "# FAIL:  0",
+        "# XPASS: 0"
+      ],
+      "objects_compiled": 195,
+      "objects_patched": 1,
+      "symbols_patched": 3,
+      "bytes_saved": 140,
+      "cleanroom_strict_cert_verified": true,
+      "patched_objects": [
+        {
+          "object": "src/libsodium/crypto_verify/libsodium_la-verify.o",
+          "verified": true,
+          "verdict": "VERIFIED_EQUIV",
+          "modified_symbols": [
+            {
+              "symbol": "_crypto_verify_16",
+              "abi": "mem64",
+              "orig_bytes": 92,
+              "opt_bytes": 32,
+              "verified": true,
+              "ct_static": true,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "_crypto_verify_32",
+              "abi": "mem64",
+              "orig_bytes": 92,
+              "opt_bytes": 40,
+              "verified": true,
+              "ct_static": true,
+              "cert_status": "dual_solver_unsat_confirmed"
+            },
+            {
+              "symbol": "_crypto_verify_64",
+              "abi": "mem64",
+              "orig_bytes": 92,
+              "opt_bytes": 64,
+              "verified": true,
+              "ct_static": true,
+              "cert_status": "dual_solver_unsat_confirmed"
+            }
+          ]
+        }
+      ],
+      "elapsed_s": 123.96
+    },
+    {
+      "project": "bitcoin-core/secp256k1",
+      "repo": "https://github.com/bitcoin-core/secp256k1",
+      "ref": "v0.5.1",
+      "commit": "642c885b6102725e25623738529895a95addc4f4",
+      "build_cmd": "./configure CC=./anc-cc CFLAGS=-O2 --disable-shared && make -j2",
+      "test_cmd": "make check",
+      "build_rc": 0,
+      "test_rc": 0,
+      "test_passed": true,
+      "test_tail": [
+        "PASS: noverify_tests",
+        "PASS: tests",
+        "# TOTAL: 2",
+        "# PASS:  2",
+        "# XFAIL: 0",
+        "# FAIL:  0",
+        "# XPASS: 0"
+      ],
+      "objects_compiled": 8,
+      "objects_patched": 0,
+      "symbols_patched": 0,
+      "bytes_saved": 0,
+      "cleanroom_strict_cert_verified": true,
+      "patched_objects": [],
+      "elapsed_s": 185.18
+    }
+  ]
+}
