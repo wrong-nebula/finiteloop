@@ -50,7 +50,10 @@ try:
 except ImportError:
     from mcp.server.mcpserver import MCPServer as FastMCP  # noqa: E402
 
-from autoresearch.prepare_eval import decode_candidate_bytes, format_prompt  # noqa: E402
+from mlx_compiler.anc_cli import (  # noqa: E402
+    decode_candidate_bytes,
+    format_prompt,
+)
 from mlx_compiler.anc_cli import (  # noqa: E402
     ADAPTERS,
     BASE_MLX_REPO,
