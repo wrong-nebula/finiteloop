@@ -204,7 +204,10 @@ def test_lifter_and_z3_formal_equiv() -> None:
     assert ver["winner"]["bytes"] == 8
     assert ver["winner"]["bytes"] <= ver["baseline_clang"]["bytes"]
     assert ver["baseline_clang"]["formal_proof"]["proved_equiv"] is True
-    assert ver["baseline_clang"]["formal_proof"]["status"] == "proved_equiv_all_2_384"
+    assert ver["baseline_clang"]["formal_proof"]["status"] in ("proved_equiv_all_2_384", "identical_bytes")
+    # Also directly prove non-identical encodings (`add x0, x0, x1; ret` vs `add x0, x1, x0; ret`) via Z3
+    p_comm = anc_prove_equiv("8b010000 d65f03c0", "8b000020 d65f03c0")
+    assert p_comm["proved_equiv"] is True and p_comm["status"] == "proved_equiv_all_2_384"
 
     # 3. Synthesize exact single-point counterexample for a subtle 1-input bug (`x0 == 9`)
     # `cmp x0, #9; cset x0, eq (csinc x0, xzr, xzr, ne); ret` vs `mov x0, #0; ret`
