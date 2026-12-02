@@ -1026,5 +1026,23 @@
     "candidateWords": "ce618c03 ce220c04",
     "notes": "Proves a non-leaf straight-line basic block bit-exact across every GP register, SIMD register, and NZCV flag: collapses ushr.2d #63 + sli.2d #1 + eor.16b into rax1.2d and bic.16b + eor.16b into bcax.16b.",
     "expected": "PROVED"
+  },
+  {
+    "id": "rustc_o2_vec_csel_ldr_32",
+    "category": "LLVM/RUSTC CT REPAIR",
+    "title": "rustc 1.93 -O2 ldr q0,[csel] \u2192 40B NEON bsl.16b (-60%)",
+    "subtitle": "Repairs branchless 128-bit secret-address loads emitted by LLVM SelectionDAG SimplifySelectOps in rustc -O2 & Apple Clang -O2",
+    "abi": "mem64",
+    "inRw": true,
+    "secretX2": true,
+    "x2IsBuf": false,
+    "domainLabel": "2^576 (2\u00d732B buffers + secret 64-bit choice x2)",
+    "m1Summary": "M1 PSTATE.DIT=1 dudect t=+5.62 \u2192 +0.86 (CT PASS) \u00b7 100B \u2192 40B (-60%) \u00b7 Z3+Bitwuzla UNSAT",
+    "baselineLabel": "rustc 1.93.1 -O2 ct_cmov_xor32 (100B, ldr q0/q1,[csel] leak)",
+    "candidateLabel": "ANC-OPT NEON ldp/bsl/stp (40B, 2-safety CT proved)",
+    "baselineWords": "91008008 91008029 eb09001f fa483022 54000143 91004008 91004029 7200005f 9a81000a 3dc00140 9a890108 3dc00101 ad000400 d65f03c0 d2800008 8b080009 8b08002a 7200005f 9a8a012a 3940014a 3900012a 91000508 f100811f 54ffff01 d65f03c0",
+    "candidateWords": "12000048 4b0803e8 4e010d04 ad400400 ad400c22 6e601c44 4e010d05 6e611c65 ad001404 d65f03c0",
+    "notes": "Real upstream LLVM AArch64 SelectionDAG bug (InstCombine #15 -> LoopVectorize #93 -> aarch64-isel #159) affecting both rustc 1.93.1 -O2 and Apple Clang -O2: lowers textbook XOR-mask cmov into branchless `csel` + `ldr q0,[x10]` / `ldr q1,[x8]` secret-address loads (M1 dudect t=+5.62 even under PSTATE.DIT=1). Auto-repaired by `anc-opt` to 40B branchless NEON `bsl.16b` (dudect t=+0.86).",
+    "expected": "PROVED"
   }
 ]

@@ -202,6 +202,46 @@ const EXTRA_ABI_CASES = [
     ],
     expect: 'COUNTEREXAMPLE',
   },
+  {
+    name: 'rustc_o2_vec_csel_ldr_32_proved_and_flags_leak',
+    abi: 'mem64',
+    inRw: true,
+    secretX2: true,
+    x2IsBuf: false,
+    base: [
+      0x91008008, 0x91008029, 0xeb09001f, 0xfa483022, 0x54000143,
+      0x91004008, 0x91004029, 0x7200005f, 0x9a81000a, 0x3dc00140,
+      0x9a890108, 0x3dc00101, 0xad000400, 0xd65f03c0, 0xd2800008,
+      0x8b080009, 0x8b08002a, 0x7200005f, 0x9a8a012a, 0x3940014a,
+      0x3900012a, 0x91000508, 0xf100811f, 0x54ffff01, 0xd65f03c0,
+    ],
+    cand: [
+      0x12000048, 0x4b0803e8, 0x4e010d04, 0xad400400, 0xad400c22,
+      0x6e601c44, 0x4e010d05, 0x6e611c65, 0xad001404, 0xd65f03c0,
+    ],
+    expect: 'PROVED',
+    expectBaselineLeaks: 2,
+    expectCandidateLeaks: 0,
+  },
+  {
+    name: 'rustc_o2_vec_csel_ldr_32_mutated_counterexample',
+    abi: 'mem64',
+    inRw: true,
+    secretX2: true,
+    x2IsBuf: false,
+    base: [
+      0x91008008, 0x91008029, 0xeb09001f, 0xfa483022, 0x54000143,
+      0x91004008, 0x91004029, 0x7200005f, 0x9a81000a, 0x3dc00140,
+      0x9a890108, 0x3dc00101, 0xad000400, 0xd65f03c0, 0xd2800008,
+      0x8b080009, 0x8b08002a, 0x7200005f, 0x9a8a012a, 0x3940014a,
+      0x3900012a, 0x91000508, 0xf100811f, 0x54ffff01, 0xd65f03c0,
+    ],
+    cand: [
+      0x12000048, 0x4b0803e8, 0x4e010d04, 0xad400400, 0xad400c22,
+      0x6e621c04, 0x4e010d05, 0x6e611c65, 0xad001404, 0xd65f03c0, // swapped bsl operands!
+    ],
+    expect: 'COUNTEREXAMPLE',
+  },
 ];
 
 let failures = 0;
@@ -246,12 +286,28 @@ for (const tc of EXTRA_ABI_CASES) {
     candidateWords: tc.cand,
     abi: tc.abi,
     inRw: tc.inRw,
-    secretX2: false,
+    secretX2: Boolean(tc.secretX2),
     x2IsBuf: tc.x2IsBuf,
   });
   if (res.status !== tc.expect) {
     errors.push({ name: tc.name, expect: tc.expect, got: res.status, summary: res.summary });
     failures++;
+  } else if (typeof tc.expectBaselineLeaks === 'number' || typeof tc.expectCandidateLeaks === 'number') {
+    const baseLeaks = (res.secretBranches || []).filter((b) => b.side === 'baseline').length;
+    const candLeaks = (res.secretBranches || []).filter((b) => b.side === 'candidate').length;
+    if (
+      (typeof tc.expectBaselineLeaks === 'number' && baseLeaks !== tc.expectBaselineLeaks) ||
+      (typeof tc.expectCandidateLeaks === 'number' && candLeaks !== tc.expectCandidateLeaks)
+    ) {
+      errors.push({
+        name: tc.name,
+        expectBaselineLeaks: tc.expectBaselineLeaks,
+        gotBaselineLeaks: baseLeaks,
+        expectCandidateLeaks: tc.expectCandidateLeaks,
+        gotCandidateLeaks: candLeaks,
+      });
+      failures++;
+    }
   }
 }
 

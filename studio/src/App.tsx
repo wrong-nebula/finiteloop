@@ -135,10 +135,14 @@ function mutateOneInstruction(words: number[]): string {
 
 function formatLineFlags(line: AuditedLine, isFormalSecretBranch: boolean): string {
   const tags: string[] = [];
-  if (isFormalSecretBranch) tags.push('[! secret-br]');
+  if (isFormalSecretBranch) {
+    const isLoad = line.mnemonic.toLowerCase().startsWith('ldr');
+    tags.push(isLoad ? '[! secret-addr]' : '[! secret-br]');
+  }
   for (const b of line.badges) {
     if (b === 'SECRET-BRANCH' && !isFormalSecretBranch) tags.push('[! br]');
     else if (b === 'SECRET-TABLE') tags.push('[! s-box]');
+    else if (b === 'SECRET-ADDR' && !isFormalSecretBranch) tags.push('[! csel-ldr]');
     else if (b === 'VAR-TIME-DIV') tags.push('[! div]');
     else if (b === 'STACK-SPILL') tags.push('stack');
     else if (b === 'WIDEN-BLOAT') tags.push('widen');

@@ -615,6 +615,31 @@ def make_bridge_handler(state: AncBridgeState):
                                 max_steps=256,
                                 max_paths=32,
                             )
+                        elif not s.has_relocs:
+                            from anc_opt.csel_load_repair import ARM64_NOP_BYTES, repair_csel_load_symbol
+
+                            csel_rw = repair_csel_load_symbol(
+                                s.active_raw,
+                                slot_bytes=s.slot_bytes,
+                                alias_mode=alias_mode,
+                                timeout_ms=6000,
+                                strict_cert=strict_cert,
+                                policy_preset=policy_preset,
+                            )
+                            if csel_rw.get("repaired") and csel_rw.get("raw"):
+                                new_raw = csel_rw["raw"]
+                                pad_nops = ARM64_NOP_BYTES * ((s.slot_bytes - len(new_raw)) // 4)
+                                buf[s.file_off : s.file_off + s.slot_bytes] = new_raw + pad_nops
+                                patched_here = 1
+                                total_diamonds += 1
+                                after = prove_cfg_relational_ct_z3(
+                                    new_raw,
+                                    policy=pol,
+                                    reloc_offsets=[],
+                                    timeout_ms=4000,
+                                    max_steps=256,
+                                    max_paths=32,
+                                )
                     sym_reports.append({
                         "symbol": s.name,
                         "bytes": len(s.active_raw),

@@ -255,6 +255,65 @@ def _optimize_mem64_symbol(
             jit_matches.append((cand_name, cand_raw))
 
     if not jit_matches:
+        if repair_ct and not x2_is_buf:
+            dis_full = disassemble_with_addrs(sym.raw)
+            from anc_opt.csel_load_repair import detect_csel_load_sites, repair_csel_load_symbol
+
+            has_csel_ldr = bool(detect_csel_load_sites(dis_full))
+            has_x2_branch = any(
+                insn.split(None, 1)[0].lower() in ("tbz", "tbnz", "cbz", "cbnz")
+                and ("w2" in insn.lower() or "x2" in insn.lower())
+                for _, insn in dis_full
+            )
+            if has_csel_ldr or has_x2_branch:
+                rep = repair_csel_load_symbol(
+                    sym.raw,
+                    slot_bytes=sym.slot_bytes,
+                    alias_mode=alias_mode,
+                    timeout_ms=timeout_ms,
+                )
+                if rep.get("repaired") and rep.get("raw"):
+                    cand_raw = rep["raw"]
+                    cand_name = str(rep["strategy"])
+                    cert = audit_kernel(
+                        cand_raw,
+                        abi="mem64",
+                        ref_raw=sym.raw,
+                        name=f"{sym.name}->{cand_name}",
+                        run_dudect=run_dudect,
+                        dudect_rounds=dudect_rounds,
+                        timeout_ms=timeout_ms,
+                        secret_x2=True,
+                        in_rw=bool(rep.get("in_rw", in_rw)),
+                        x2_is_buf=False,
+                        alias_mode=alias_mode,
+                        ext_pool=ext_pool,
+                    )
+                    if cert["certified"]:
+                        size_delta = len(cand_raw) - len(sym.raw)
+                        return {
+                            "symbol": sym.name,
+                            "abi": "mem64",
+                            "in_rw": bool(rep.get("in_rw", in_rw)),
+                            "x2_is_buf": False,
+                            "status": "patched",
+                            "patched": True,
+                            "reason": "ct_leak_repaired",
+                            "candidate_name": cand_name,
+                            "orig_bytes": len(sym.raw),
+                            "new_bytes": len(cand_raw),
+                            "size_delta_bytes": size_delta,
+                            "size_delta_pct": round(100.0 * size_delta / len(sym.raw), 1),
+                            "orig_ct_static": False,
+                            "orig_violations": [str(rep.get("before_status") or "ct_leak_found")],
+                            "new_verdict": cert["verdict"],
+                            "speedup_x": cert["layers"]["layer2_silicon_dudect"].get("speedup_x"),
+                            "welch_t": cert["layers"]["layer2_silicon_dudect"].get("welch_t"),
+                            "z3_status": cert["layers"]["layer3_z3_equiv"].get("status"),
+                            "proof_method": "relational_ct_csel_load_repair",
+                            "certificate_sha256": cert["certificate_sha256"],
+                            "new_raw": cand_raw,
+                        }
         return {
             "symbol": sym.name,
             "abi": "mem64",

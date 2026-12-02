@@ -144,6 +144,7 @@ interface SymState {
   auxReadOffsets: Set<number>;
   pathCond: Z3Bool;
   concreteGp: (bigint | null)[];
+  conditionalGp: ({ cond: Z3Bool; t: bigint; f: bigint } | null)[];
   concreteFlags: { N: boolean; Z: boolean; C: boolean; V: boolean } | null;
 }
 
@@ -198,6 +199,7 @@ function cloneState(s: SymState, nextPc: number, pathCond: Z3Bool): SymState {
     auxReadOffsets: new Set(s.auxReadOffsets),
     pathCond,
     concreteGp: s.concreteGp.slice(),
+    conditionalGp: s.conditionalGp.slice(),
     concreteFlags: s.concreteFlags ? { ...s.concreteFlags } : null,
   };
 }
@@ -244,6 +246,7 @@ class Arm64Z3Lifter {
 
   writeGp(s: SymState, idx: number, val: BV, is64: boolean, spFor31 = false, concrete: bigint | null = null): void {
     if (idx === 31 && !spFor31) return;
+    s.conditionalGp[idx] = null;
     if (is64) {
       s.gp[idx] = val;
       s.concreteGp[idx] = concrete !== null ? mask64(concrete) : null;
@@ -509,7 +512,7 @@ class Arm64Z3Lifter {
         }
 
         // Execute non-branch instruction
-        await this.stepInstruction(s, u);
+        await this.stepInstruction(s, u, secretBranches, seenBranchOffsets);
         s.pc += 4;
       }
     }
@@ -520,7 +523,12 @@ class Arm64Z3Lifter {
     return { paths: finished, secretBranches };
   }
 
-  async stepInstruction(s: SymState, u: number): Promise<void> {
+  async stepInstruction(
+    s: SymState,
+    u: number,
+    secretBranches?: { offset: number; word: number; cond: Z3Bool; pathCond: Z3Bool }[],
+    seenBranchOffsets?: Set<number>,
+  ): Promise<void> {
     // 1. Add/Sub immediate (`add`, `adds`, `sub`, `subs`, `cmp`, `cmn`) — bit 23 must be 0 (bit 23=1 is MTE ADDG/SUBG)
     if ((u & 0x1f800000) === 0x11000000) {
       const is64 = (u >>> 31) === 1;
@@ -853,7 +861,16 @@ class Arm64Z3Lifter {
       if (op === 1) b = b.not();
       if (op2 === 1) b = b.add(this.bvVal(1n, bits));
       const res = this.ctx.If(condHolds, a, b);
-      this.writeGp(s, rd, res, is64, false, null);
+      const ca = is64 && op === 0 && op2 === 0 ? this.readConcreteGp(s, rn, false) : null;
+      const cb = is64 && op === 0 && op2 === 0 ? this.readConcreteGp(s, rm, false) : null;
+      if (ca !== null && cb !== null && ca === cb) {
+        this.writeGp(s, rd, res, is64, false, ca);
+      } else {
+        this.writeGp(s, rd, res, is64, false, null);
+        if (ca !== null && cb !== null && rd !== 31) {
+          s.conditionalGp[rd] = { cond: condHolds, t: ca, f: cb };
+        }
+      }
       return;
     }
 
@@ -950,32 +967,62 @@ class Arm64Z3Lifter {
       const rn = (u >>> 5) & 0x1f;
       const rt = u & 0x1f;
       const base = this.readConcreteGp(s, rn, true);
-      if (base === null) throw new Error(`Symbolic base pointer in ldr/str at 0x${s.pc.toString(16)}`);
+      const condBase = base === null && rn !== 31 ? s.conditionalGp[rn] : null;
+      if (base === null && condBase === null) {
+        throw new Error(`Symbolic base pointer in ldr/str at 0x${s.pc.toString(16)}`);
+      }
       if (isSimd) {
         const isLoad = (opc & 1) === 1;
         const is128 = (opc & 2) !== 0 && size === 0;
         const nBytes = is128 ? 16 : 1 << size;
-        const addr = base + BigInt(imm12 * nBytes);
+        const off = BigInt(imm12 * nBytes);
         if (isLoad) {
-          const v = this.loadBytes(s, addr, nBytes);
+          let v: BV;
+          if (base !== null) {
+            v = this.loadBytes(s, base + off, nBytes);
+          } else {
+            const cp = condBase!;
+            if (secretBranches && seenBranchOffsets && !seenBranchOffsets.has(s.pc)) {
+              seenBranchOffsets.add(s.pc);
+              secretBranches.push({ offset: s.pc, word: u, cond: cp.cond, pathCond: s.pathCond });
+            }
+            const vt = this.loadBytes(s, cp.t + off, nBytes);
+            const vf = this.loadBytes(s, cp.f + off, nBytes);
+            v = this.ctx.If(cp.cond, vt, vf);
+          }
           s.simd[rt] = nBytes === 16 ? v : v.zeroExt(128 - nBytes * 8);
         } else {
+          if (base === null) throw new Error(`Symbolic base pointer in SIMD str at 0x${s.pc.toString(16)}`);
           const v = nBytes === 16 ? s.simd[rt] : s.simd[rt].extract(nBytes * 8 - 1, 0);
-          this.storeBytes(s, addr, v, nBytes);
+          this.storeBytes(s, base + off, v, nBytes);
         }
       } else {
         const nBytes = 1 << size;
-        const addr = base + BigInt(imm12 * nBytes);
+        const off = BigInt(imm12 * nBytes);
         const isLoad = opc !== 0;
         if (isLoad) {
-          const raw = this.loadBytes(s, addr, nBytes);
+          let raw: BV;
+          let cLoad: bigint | null = null;
+          if (base !== null) {
+            const addr = base + off;
+            raw = this.loadBytes(s, addr, nBytes);
+            cLoad = this.loadConcreteStack(s, addr, nBytes);
+          } else {
+            const cp = condBase!;
+            if (secretBranches && seenBranchOffsets && !seenBranchOffsets.has(s.pc)) {
+              seenBranchOffsets.add(s.pc);
+              secretBranches.push({ offset: s.pc, word: u, cond: cp.cond, pathCond: s.pathCond });
+            }
+            const vt = this.loadBytes(s, cp.t + off, nBytes);
+            const vf = this.loadBytes(s, cp.f + off, nBytes);
+            raw = this.ctx.If(cp.cond, vt, vf);
+          }
           const is64 = size === 3 || opc === 2;
           const targetBits = is64 ? 64 : 32;
           const signed = opc >= 2;
           const ext = nBytes * 8 < targetBits
             ? (signed ? raw.signExt(targetBits - nBytes * 8) : raw.zeroExt(targetBits - nBytes * 8))
             : raw;
-          let cLoad = this.loadConcreteStack(s, addr, nBytes);
           if (cLoad !== null && signed && nBytes * 8 < targetBits) {
             const signBit = 1n << BigInt(nBytes * 8 - 1);
             if ((cLoad & signBit) !== 0n) {
@@ -985,6 +1032,8 @@ class Arm64Z3Lifter {
           }
           this.writeGp(s, rt, ext, is64, false, cLoad);
         } else {
+          if (base === null) throw new Error(`Symbolic base pointer in str at 0x${s.pc.toString(16)}`);
+          const addr = base + off;
           const val = this.readGp(s, rt, size === 3);
           const slice = nBytes * 8 < val.size() ? val.extract(nBytes * 8 - 1, 0) : val;
           const cStore = this.readConcreteGp(s, rt, false);
@@ -1476,6 +1525,7 @@ function makeInitialState(
     auxReadOffsets: new Set(),
     pathCond: ctx.Bool.val(true),
     concreteGp,
+    conditionalGp: Array.from({ length: 32 }, () => null),
     concreteFlags: null,
   };
 }
@@ -1562,6 +1612,7 @@ function makeFullSymbolicState(
     auxReadOffsets: new Set(),
     pathCond: ctx.Bool.val(true),
     concreteGp,
+    conditionalGp: Array.from({ length: 32 }, () => null),
     concreteFlags: null,
   };
   return { state, gpSym, simdSym, inMem, outMem, auxMem };
@@ -2476,7 +2527,7 @@ export async function proveArm64Equivalence(params: {
         z3Result: 'unsat',
         summary:
           secretFindings.length > 0
-            ? `Functionally Equivalent (UNSAT), but Secret Branch Leak Found!`
+            ? `Functionally Equivalent (UNSAT), but Secret Timing Leak Found!`
             : `Formally Proved Bit-Exact Equivalent & Branch-CT (UNSAT)`,
         details,
         baselinePaths: baseLift.paths.length,

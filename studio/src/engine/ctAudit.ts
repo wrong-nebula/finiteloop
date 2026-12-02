@@ -7,6 +7,7 @@ import type { DecodedInsn } from './arm64Decoder';
 export type BadgeKind =
   | 'SECRET-BRANCH'
   | 'SECRET-TABLE'
+  | 'SECRET-ADDR'
   | 'VAR-TIME-DIV'
   | 'STACK-SPILL'
   | 'HW-CRYPTO'
@@ -37,7 +38,7 @@ export function auditArm64Static(insns: DecodedInsn[]): StaticAuditSummary {
   let stackOps = 0;
   let hwCryptoOps = 0;
 
-  const lines: AuditedLine[] = insns.map((ins) => {
+  const lines: AuditedLine[] = insns.map((ins, idx) => {
     const m = ins.mnemonic.toLowerCase();
     const ops = ins.operands.toLowerCase();
     const badges: BadgeKind[] = [];
@@ -59,6 +60,22 @@ export function auditArm64Static(insns: DecodedInsn[]): StaticAuditSummary {
       badges.push('SECRET-TABLE');
       severity = 'critical';
       tooltip = 'Register-indexed memory load: classic Bernstein cache-timing leak if index depends on secret key or plaintext (e.g. AES S-box).';
+    }
+
+    if (
+      idx > 0 &&
+      (m === 'ldrb' || m === 'ldrh' || m === 'ldr' || m === 'ldrsb' || m === 'ldrsh' || m === 'ldrsw')
+    ) {
+      const prev = insns[idx - 1];
+      if (prev.mnemonic.toLowerCase() === 'csel') {
+        const dstReg = prev.operands.toLowerCase().split(',')[0]?.trim();
+        if (dstReg && /^x\d+$/.test(dstReg) && (ops.includes(`[${dstReg}]`) || ops.includes(`[${dstReg},`))) {
+          tableLoads++;
+          badges.push('SECRET-ADDR');
+          severity = 'critical';
+          tooltip = 'Branchless secret-address load (`csel` pointer -> `ldr`): LLVM SimplifySelectOps hoists loads into pointer select, leaking choice through cache/DIT timing.';
+        }
+      }
     }
 
     if (m === 'udiv' || m === 'sdiv' || m === 'fdiv' || m === 'fsqrt') {
