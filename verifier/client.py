@@ -330,10 +330,25 @@ class _Worker:
             self.proc = None
 
 
+def ensure_scalar_verifier_built(bin_path: Path = VERIFIER_BIN) -> Path:
+    src_path = bin_path.with_suffix(".c")
+    if (not bin_path.exists() or (src_path.exists() and bin_path.stat().st_mtime < src_path.stat().st_mtime)) and src_path.exists():
+        from verifier.toolchain import find_clang, toolchain_env
+
+        tmp_bin = bin_path.parent / f".{bin_path.name}.{os.getpid()}.tmp"
+        subprocess.check_call(
+            [find_clang(), "-O2", "-arch", "arm64", "-lm", str(src_path), "-o", str(tmp_bin)],
+            env=toolchain_env(),
+        )
+        os.replace(tmp_bin, bin_path)
+    return bin_path
+
+
 class ARM64VerifierPool:
     """Thread-safe pool of native Apple Silicon ARM64 JIT verifier workers."""
 
     def __init__(self, num_workers: int | None = None, bin_path: Path = VERIFIER_BIN):
+        bin_path = ensure_scalar_verifier_built(bin_path)
         if not bin_path.exists():
             raise FileNotFoundError(
                 f"Compiled verifier not found at {bin_path}. Compile it with:\n"

@@ -194,8 +194,25 @@ class _NeonWorker:
             self.proc = None
 
 
+def ensure_neon_verifier_built(bin_path: Path = NEON_VERIFIER_BIN) -> Path:
+    import os
+
+    src_path = bin_path.with_suffix(".c")
+    if (not bin_path.exists() or (src_path.exists() and bin_path.stat().st_mtime < src_path.stat().st_mtime)) and src_path.exists():
+        from verifier.toolchain import find_clang, toolchain_env
+
+        tmp_bin = bin_path.parent / f".{bin_path.name}.{os.getpid()}.tmp"
+        subprocess.check_call(
+            [find_clang(), "-O2", "-arch", "arm64", "-lm", str(src_path), "-o", str(tmp_bin)],
+            env=toolchain_env(),
+        )
+        os.replace(tmp_bin, bin_path)
+    return bin_path
+
+
 class NeonVerifierPool:
     def __init__(self, num_workers: int = 1, bin_path: Path = NEON_VERIFIER_BIN):
+        bin_path = ensure_neon_verifier_built(bin_path)
         self.workers = [_NeonWorker(bin_path) for _ in range(max(1, num_workers))]
         self._rr = 0
         self._lock = threading.Lock()
