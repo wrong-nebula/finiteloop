@@ -34,3 +34,12 @@ With `dst` hot in L1D and `src` evicted (modeling a Flush+Reload / Prime+Probe c
 | Stock `rustc 1.93.1 -C opt-level=s` (`44B`) | `1` (ON) | `34.28 ns` | `37.13 ns` | `+2.85 ns` | **`+8.05`** | **LEAK EVEN WITH `DIT=1`** |
 | Repaired branchless CT (`48B`) | `0` (OFF) | `39.67 ns` | `39.27 ns` | `-0.41 ns` | **`-0.75`** | **CT PASS** |
 | Repaired branchless CT (`48B`) | `1` (ON) | `33.32 ns` | `33.45 ns` | `+0.14 ns` | **`+0.33`** | **CT PASS** |
+
+## Scope Across Optimization Levels (`eval/hunt_upstream_ct_leaks.py`)
+Auditing the XOR-mask idiom `a ^ (m & (a ^ b))` (`_subtle_cmov_u8x32_xor_raw`, without `core::hint::black_box`) across all 5 `rustc 1.93.1` optimization levels shows the leak is **not** limited to `-Os`:
+- `-C opt-level=1`: `csel x10, x9, x10, eq` -> `ldrb w10, [x10]` (`mem_addr` leak)
+- `-C opt-level=2` (**default `cargo build --release`**): `csel x10, x0, x1, eq` -> `ldr q0, [x10]` + `csel x8, x8, x9, eq` -> `ldr q1, [x8]` (**128-bit NEON vectorized `mem_addr` leak**)
+- `-C opt-level=3`: `tbz w2, #0x0, 0x104` (**secret-dependent control-flow branch**)
+- `-C opt-level=s` / `-C opt-level=z`: `csel x10, x9, x10, eq` -> `ldrb w10, [x10]` (`mem_addr` leak)
+- With `core::hint::black_box` (`_subtle_cmov_u8x32_bb`): **proved 2-safety CT across all 5 optimization levels** (`ldp q1, q2, [x0]; ldp q3, q4, [x1]; bit.16b; bsl.16b; stp`).
+

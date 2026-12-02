@@ -230,9 +230,10 @@ def _eval_neon_symbolic(
     ret_regs: tuple[int, ...] = (0,),
     fp_axioms: dict[str, Any] | None = None,
     fp_bv_cache: dict[tuple[int, int], Any] | None = None,
+    dis_override: list[str] | None = None,
 ) -> Any:
     """Symbolically execute a straight-line NEON leaf function in Z3, returning `v[0]` or a tuple of `v[r]`."""
-    dis = disassemble_arm64(raw)
+    dis = dis_override if dis_override is not None else disassemble_arm64(raw)
     if not dis:
         raise ValueError("Failed to disassemble NEON bytes")
 

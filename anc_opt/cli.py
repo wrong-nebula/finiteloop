@@ -28,6 +28,12 @@ def main(argv: list[str] | None = None, prog: str = "anc-opt") -> int:
     parser.add_argument("--neural", action="store_true", help="Enable offline MLX neural scalar superopt (`exp52`, 256 MiB Metal cap) for unseen leaf functions")
     parser.add_argument("--neural-n", type=int, default=4, help="Best-of-N MLX samples per symbol when --neural is enabled (capped at <= 8)")
     parser.add_argument("--timeout-ms", type=int, default=6000)
+    parser.add_argument(
+        "--alias-mode",
+        choices=["partitions", "same_or_disjoint", "any", "disjoint"],
+        default="partitions",
+        help="Pointer aliasing regime for mem64 Z3 proofs (default: partitions — fail-safe for C x0==x1 aliasing)",
+    )
     parser.add_argument("--manifest", type=Path, default=None, help="Write deterministic SHA-256 proof manifest JSON to path")
     parser.add_argument("--json", action="store_true", help="Print strict JSON manifest to stdout")
     args = parser.parse_args(argv)
@@ -42,6 +48,7 @@ def main(argv: list[str] | None = None, prog: str = "anc-opt") -> int:
         timeout_ms=args.timeout_ms,
         neural=args.neural,
         neural_n=max(1, min(int(args.neural_n), 8)),
+        alias_mode=args.alias_mode,
         manifest_out=args.manifest,
     )
 

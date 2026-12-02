@@ -165,6 +165,7 @@ def audit_kernel(
     x2_is_buf: bool = False,
     timeout_ms: int = 8000,
     bench_iters: int = 2000,
+    alias_mode: str = "partitions",
 ) -> dict[str, Any]:
     """Run full 3-layer CryptoGate certification on an ARM64 machine-code kernel.
 
@@ -370,6 +371,7 @@ def audit_kernel(
                         x3_fixed=x3_fixed,
                         in_rw=in_rw,
                         x2_is_buf=x2_is_buf,
+                        alias_mode=alias_mode,
                     )
             layer3.update(zr)
 

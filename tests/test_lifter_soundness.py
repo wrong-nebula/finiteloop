@@ -215,8 +215,6 @@ def test_cleanroom_recheck_obj_isolation_and_tamper_detection(tmp_path: Path) ->
             str(orig_o),
             str(opt_o),
             "--require-ct",
-            "--alias-mode",
-            "disjoint",
             "--emit-smt2",
             str(smt_dir),
             "--json",
@@ -229,7 +227,7 @@ def test_cleanroom_recheck_obj_isolation_and_tamper_detection(tmp_path: Path) ->
     rep = json.loads(chk_p.stdout)
     assert rep["verified"] is True
     assert rep["verdict"] == "VERIFIED_EQUIV"
-    assert rep["summary"]["modified_symbols"] == rep["summary"]["verified_modified_symbols"] >= 6
+    assert rep["summary"]["modified_symbols"] == rep["summary"]["verified_modified_symbols"] >= 4
     assert rep["assumptions_and_departures"]["schema"] == "anc-trust-boundary-v1"
     assert list(smt_dir.glob("*.smt2")), "Expected .smt2 proof certificates to be exported"
 
@@ -412,8 +410,6 @@ def test_elf64_aarch64_anccc_and_cleanroom_recheck(tmp_path: Path) -> None:
             str(orig_o),
             str(opt_o),
             "--require-ct",
-            "--alias-mode",
-            "disjoint",
             "--json",
         ]
         solvers = detect_available_solvers()

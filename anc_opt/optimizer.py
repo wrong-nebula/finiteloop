@@ -203,6 +203,7 @@ def _optimize_mem64_symbol(
     timeout_ms: int,
     ext_pool: ExtendedVerifierPool,
     vecs: list[dict[str, Any]],
+    alias_mode: str = "partitions",
 ) -> dict[str, Any]:
     # 1. Fast M1 MAP_JIT baseline check (~0.4ms) BEFORE expensive Z3 symbolic execution!
     #    Probe strict RO `in_buf` (`in_rw=False, x2_is_buf=False`) first; if baseline traps
@@ -287,6 +288,7 @@ def _optimize_mem64_symbol(
             secret_x2=sec_x2,
             in_rw=in_rw,
             x2_is_buf=x2_is_buf,
+            alias_mode=alias_mode,
         )
         if not cert["certified"]:
             continue
@@ -646,6 +648,7 @@ def optimize_object_file(
     neural: bool = False,
     neural_n: int = 4,
     enable_regions: bool = True,
+    alias_mode: str = "partitions",
     manifest_out: Path | str | None = None,
 ) -> dict[str, Any]:
     """Scan, formally superoptimize + CT-harden, and rewrite an ARM64 Mach-O or ELF64 `.o` object file."""
@@ -694,6 +697,7 @@ def optimize_object_file(
                     timeout_ms=timeout_ms,
                     ext_pool=ext_pool,
                     vecs=vecs,
+                    alias_mode=alias_mode,
                 )
             elif abi == "branched_scalar":
                 r = _optimize_branched_scalar_symbol(
