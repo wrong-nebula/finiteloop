@@ -95,6 +95,19 @@ def test_detect_csel_load_sites_matches_and_ignores_clean():
     assert isites[0]["rd_ptr"] == "x10" and isites[0]["load_rt"] == "q0" and isites[0]["adjacent"] is False
     assert isites[1]["rd_ptr"] == "x8" and isites[1]["load_rt"] == "q1" and isites[1]["adjacent"] is False
 
+    # Hoisted Clang 18 -Os csel -> add offset -> ldrb pattern
+    hoisted = [
+        (0x00, "tst\tw2, #0x1"),
+        (0x04, "csel\tx9, x0, x1, eq"),
+        (0x08, "mov\tx8, xzr"),
+        (0x0C, "add\tx10, x9, x8"),
+        (0x10, "ldrb\tw10, [x10]"),
+        (0x14, "ret"),
+    ]
+    hsites = detect_csel_load_sites(hoisted)
+    assert len(hsites) == 1
+    assert hsites[0]["rd_ptr"] == "x9" and hsites[0]["load_rt"] == "w10" and hsites[0]["adjacent"] is False
+
 
 @pytest.mark.parametrize("opt_flag", ["-O2", "-O3", "-Os"])
 def test_elf64_optimize_object_file_repairs_csel_load_and_tbz(opt_flag: str):

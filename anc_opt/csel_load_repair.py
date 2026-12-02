@@ -140,12 +140,13 @@ def _prove_ct_cached(raw: bytes, policy_preset: str, timeout_ms: int) -> dict[st
 # 1. Pattern Detection & Structural Classification
 # ---------------------------------------------------------------------------
 
-def detect_csel_load_sites(dis: list[tuple[int, str]], *, max_gap: int = 6) -> list[dict[str, Any]]:
-    """Find `csel xD, xA, xB, cc` feeding `ldr* rT, [xD]` within `max_gap` instructions.
+def detect_csel_load_sites(dis: list[tuple[int, str]], *, max_gap: int = 10) -> list[dict[str, Any]]:
+    """Find `csel xD, xA, xB, cc` feeding `ldr* rT, [xD]` (directly or via `add`/`mov` offset).
 
-    Handles both strictly adjacent pairs (Apple Silicon scheduler) and instruction-scheduled
-    interleaved pairs (Linux AArch64 / Cortex-A55/A76 scheduler, e.g.
-    `csel x10, x0, x1, eq; csel x8, x8, x9, eq; ldr q0, [x10]; ldr q1, [x8]`).
+    Handles:
+      - Strictly adjacent pairs (Apple Silicon scheduler: `csel x10, x0, x1, eq; ldr q0, [x10]`),
+      - Instruction-scheduled interleaved pairs (Linux AArch64: `csel x10; csel x8; ldr q0, [x10]`),
+      - Hoisted loop-invariant pointer selects (Clang 18 `-Os`: `csel x9, x0, x1, eq; mov x8, #0; add x10, x9, x8; ldrb w10, [x10]`).
     """
     sites: list[dict[str, Any]] = []
     for i in range(len(dis) - 1):
@@ -162,8 +163,7 @@ def detect_csel_load_sites(dis: list[tuple[int, str]], *, max_gap: int = 6) -> l
         cc = ops0[3].strip().lower()
         if not re.match(r"^x\d+$", rd_sel):
             continue
-        rd_idx = int(rd_sel[1:])
-        rd_pat = re.compile(rf"\b[xw]{rd_idx}\b")
+        tainted: set[str] = {rd_sel}
 
         for j in range(i + 1, min(len(dis), i + 1 + max_gap)):
             addr1, insn1 = dis[j]
@@ -177,13 +177,14 @@ def detect_csel_load_sites(dis: list[tuple[int, str]], *, max_gap: int = 6) -> l
             if mnem1 in _LOAD_MNEMS and len(ops1) == 2:
                 rt_ld = ops1[0].strip().lower()
                 mem_op = ops1[1].strip().lower()
-                exact_zero_off = (mem_op == f"[{rd_sel}]")
-                if exact_zero_off or mem_op.startswith(f"[{rd_sel},"):
+                hit_reg = next((r for r in tainted if mem_op == f"[{r}]" or mem_op.startswith(f"[{r},")), None)
+                if hit_reg is not None:
+                    exact_direct = (j == i + 1 and hit_reg == rd_sel and mem_op == f"[{rd_sel}]")
                     sites.append(
                         {
                             "idx": i,
                             "load_idx": j,
-                            "adjacent": (j == i + 1 and exact_zero_off),
+                            "adjacent": exact_direct,
                             "csel_addr": addr0,
                             "load_addr": addr1,
                             "rd_ptr": rd_sel,
@@ -196,9 +197,20 @@ def detect_csel_load_sites(dis: list[tuple[int, str]], *, max_gap: int = 6) -> l
                         }
                     )
                     break
-            # Stop if rd_sel is overwritten before being dereferenced
-            if not mnem1.startswith("st") and ops1 and rd_pat.fullmatch(ops1[0].strip().lower()):
-                break
+            # Propagate or kill tainted pointer registers through add/sub/mov
+            if not mnem1.startswith("st") and ops1:
+                dst = ops1[0].strip().lower()
+                dst_x = f"x{dst[1:]}" if re.match(r"^[xw]\d+$", dst) else None
+                if dst_x is not None:
+                    src_ops = [o.strip().lower() for o in ops1[1:]]
+                    if mnem1 in ("add", "sub", "mov") and any(
+                        re.search(rf"\b{r}\b", s) for r in tainted for s in src_ops
+                    ):
+                        tainted.add(dst_x)
+                    else:
+                        tainted.discard(dst_x)
+                        if not tainted:
+                            break
     return sites
 
 
