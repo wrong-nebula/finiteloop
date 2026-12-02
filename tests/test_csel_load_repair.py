@@ -136,10 +136,29 @@ void elf_ct_cswap32(uint64_t *a, uint64_t *b, uint64_t cond) {
             ],
             check=True,
         )
+        from anc_opt.elf_rewriter import parse_elf_obj
+
+        pol = CTPolicy.from_preset("abi_secret_all_args")
+        leaks_before = [
+            s.name
+            for s in parse_elf_obj(o_in)
+            if not prove_cfg_relational_ct_z3(s.raw, policy=pol, timeout_ms=4000, max_steps=512, max_paths=32).get(
+                "ct_proved"
+            )
+        ]
+
         m = optimize_object_file(str(o_in), str(o_out), repair_ct=True, alias_mode="partitions")
         assert m["object_format"] == "elf64"
         assert o_out.exists()
-        assert m["summary"]["ct_leaks_repaired"] >= 2, f"expected >=2 ELF64 CT repairs at {opt_flag}: {m['summary']}"
+        if opt_flag in ("-O2", "-O3"):
+            assert m["summary"]["ct_leaks_repaired"] >= 2, (
+                f"expected >=2 ELF64 CT repairs at {opt_flag}: {m['summary']}"
+            )
+        else:
+            assert m["summary"]["ct_leaks_repaired"] >= len(leaks_before), (
+                f"expected all {len(leaks_before)} leaking ELF64 symbols repaired at {opt_flag}: "
+                f"leaks_before={leaks_before}, summary={m['summary']}"
+            )
 
         rc = recheck_object_pair(str(o_in), str(o_out), require_ct=True, alias_mode="partitions")
         assert rc["verdict"] == "VERIFIED_EQUIV", f"ELF64 recheck failed at {opt_flag}: {rc}"

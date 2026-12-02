@@ -177,12 +177,13 @@ def detect_csel_load_sites(dis: list[tuple[int, str]], *, max_gap: int = 6) -> l
             if mnem1 in _LOAD_MNEMS and len(ops1) == 2:
                 rt_ld = ops1[0].strip().lower()
                 mem_op = ops1[1].strip().lower()
-                if mem_op == f"[{rd_sel}]":
+                exact_zero_off = (mem_op == f"[{rd_sel}]")
+                if exact_zero_off or mem_op.startswith(f"[{rd_sel},"):
                     sites.append(
                         {
                             "idx": i,
                             "load_idx": j,
-                            "adjacent": (j == i + 1),
+                            "adjacent": (j == i + 1 and exact_zero_off),
                             "csel_addr": addr0,
                             "load_addr": addr1,
                             "rd_ptr": rd_sel,
