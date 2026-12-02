@@ -46,6 +46,27 @@ export interface BridgeOptObjResult {
   scope: string;
 }
 
+export interface BridgeRelationalCTRepairResult {
+  outputFilename: string;
+  outputSha256: string;
+  outputBytes: Uint8Array;
+  diamondsPatched: number;
+  strictCert: boolean;
+  aliasMode: string;
+  recheckVerdict: string;
+  recheckVerified: boolean;
+  elapsedMs: number;
+  symbols: Array<{
+    symbol: string;
+    bytes: number;
+    before_status: string;
+    before_ct_proved: boolean;
+    diamonds_patched: number;
+    after_status: string;
+    after_ct_proved: boolean;
+  }>;
+}
+
 function makeRequestId(prefix: string): string {
   const rand = Math.random().toString(16).slice(2, 10);
   return `${prefix}-${Date.now().toString(36)}-${rand}`;
@@ -198,5 +219,57 @@ export async function runBridgeOptMachO(
     patchedSymbols: Number(manifest.summary?.patched_symbols ?? 0),
     savedBytes: Number(manifest.summary?.active_code_bytes_saved ?? 0),
     scope: String(manifest.attestation?.scope ?? 'apple-silicon-map-jit-dudect-z3'),
+  };
+}
+
+export async function runBridgeRelationalCTRepair(
+  bridge: BridgeHandshakeInfo,
+  filename: string,
+  rawBytes: Uint8Array,
+  opts?: { symbol?: string; policyPreset?: string; aliasMode?: string; strictCert?: boolean },
+): Promise<BridgeRelationalCTRepairResult> {
+  if (rawBytes.length > bridge.max_frame_bytes) {
+    throw new Error(`Object (${rawBytes.length}B) exceeds bridge frame cap (${bridge.max_frame_bytes}B)`);
+  }
+  const declaredSha = await sha256Hex(rawBytes);
+  const reqId = makeRequestId('relct');
+  const res = await fetch(`${bridge.url}/relational-ct-repair`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-ANC-Protocol': bridge.protocol_version,
+      'X-ANC-Catalog-SHA256': bridge.catalog_sha256,
+      'X-ANC-Request-ID': reqId,
+    },
+    body: JSON.stringify({
+      filename,
+      declared_sha256: declaredSha,
+      payload_b64: bytesToBase64(rawBytes),
+      symbol: opts?.symbol ?? null,
+      policy_preset: opts?.policyPreset ?? 'abi_secret_all_args',
+      alias_mode: opts?.aliasMode ?? 'same_or_disjoint',
+      strict_cert: opts?.strictCert ?? true,
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error ?? `Bridge relational-ct-repair failed (${res.status})`);
+  }
+  const outBytes = base64ToBytes(String(data.output_b64));
+  const actualSha = await sha256Hex(outBytes);
+  if (actualSha !== String(data.output_sha256)) {
+    throw new Error('Bridge returned corrupted .ct.o (SHA-256 mismatch)');
+  }
+  return {
+    outputFilename: String(data.output_filename ?? `${filename}.ct.o`),
+    outputSha256: actualSha,
+    outputBytes: outBytes,
+    diamondsPatched: Number(data.diamonds_patched ?? 0),
+    strictCert: Boolean(data.strict_cert),
+    aliasMode: String(data.alias_mode ?? 'same_or_disjoint'),
+    recheckVerdict: String(data.recheck_verdict ?? 'UNKNOWN'),
+    recheckVerified: Boolean(data.recheck_verified),
+    elapsedMs: Number(data.elapsed_ms ?? 0),
+    symbols: Array.isArray(data.symbols) ? data.symbols : [],
   };
 }

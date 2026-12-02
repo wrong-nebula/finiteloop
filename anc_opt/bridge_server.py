@@ -45,10 +45,13 @@ from anc_opt.bridge_protocol import (
     compute_bridge_catalog_sha256,
     verify_framed_object_payload,
 )
+from anc_opt.diamond_ct import rewrite_symbol_sese_diamonds_ct
 from anc_opt.optimizer import optimize_object_file
 from cryptogate.engine import _detect_chip, audit_kernel
+from verifier.recheck_obj import parse_obj_cleanroom, recheck_object_pair
+from verifier.relational_ct import CTPolicy, prove_cfg_relational_ct_z3
 
-BRIDGE_METHODS = ["compile", "dudect", "handshake", "opt_obj"]
+BRIDGE_METHODS = ["compile", "dudect", "handshake", "opt_obj", "relational_ct_repair"]
 MAX_BRIDGE_MLX_N = 4  # Strict Mac resource hygiene cap
 
 
@@ -222,6 +225,8 @@ def make_bridge_handler(state: AncBridgeState):
                     resp = self._handle_opt_obj(body)
                 elif path == "/compile":
                     resp = self._handle_compile(body)
+                elif path == "/relational-ct-repair":
+                    resp = self._handle_relational_ct_repair(body)
                 else:
                     if req_id:
                         with state.lock:
@@ -364,6 +369,109 @@ def make_bridge_handler(state: AncBridgeState):
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
                 "result": res,
             }
+
+        def _handle_relational_ct_repair(self, body: dict[str, Any]) -> dict[str, Any]:
+            import shutil
+
+            frame, ferr, fcat = verify_framed_object_payload(
+                filename=str(body.get("filename") or ""),
+                payload_b64=str(body.get("payload_b64") or ""),
+                declared_sha256=str(body.get("declared_sha256") or ""),
+                max_frame_bytes=state.handshake.max_frame_bytes,
+            )
+            if frame is None:
+                return {"ok": False, "outcome": "error", "error_category": fcat, "error": ferr}
+
+            policy_preset = str(body.get("policy_preset") or "abi_secret_all_args")
+            alias_mode = str(body.get("alias_mode") or "same_or_disjoint")
+            target_sym = body.get("symbol")
+            strict_cert = bool(body.get("strict_cert", True)) and bool(shutil.which("bitwuzla"))
+            t0 = time.perf_counter()
+
+            with tempfile.TemporaryDirectory(prefix="anc_bridge_ct_") as td:
+                in_p = Path(td) / frame.filename
+                out_name = frame.filename[:-2] + ".ct.o" if frame.filename.endswith(".o") else frame.filename + ".ct.o"
+                out_p = Path(td) / out_name
+                in_p.write_bytes(frame.raw_bytes)
+
+                _, orig_bytes, syms = parse_obj_cleanroom(in_p)
+                pol = CTPolicy.from_preset(policy_preset)
+                buf = bytearray(orig_bytes)
+                sym_reports: list[dict[str, Any]] = []
+                total_diamonds = 0
+
+                for s in syms:
+                    if target_sym and s.name != str(target_sym):
+                        continue
+                    rel_offs = [r - s.text_off for r in s.reloc_offsets]
+                    before = prove_cfg_relational_ct_z3(
+                        s.active_raw,
+                        policy=pol,
+                        reloc_offsets=rel_offs,
+                        timeout_ms=4000,
+                        max_steps=256,
+                        max_paths=32,
+                    )
+                    patched_here = 0
+                    after = before
+                    if str(before.get("status", "")).startswith("ct_leak_found"):
+                        rw = rewrite_symbol_sese_diamonds_ct(
+                            s.active_raw,
+                            reloc_offsets=rel_offs,
+                            strict_cert=strict_cert,
+                            timeout_ms=4000,
+                        )
+                        if rw.get("patch_count", 0) > 0:
+                            new_raw = rw["raw"]
+                            buf[s.file_off : s.file_off + len(new_raw)] = new_raw
+                            patched_here = int(rw["patch_count"])
+                            total_diamonds += patched_here
+                            after = prove_cfg_relational_ct_z3(
+                                new_raw,
+                                policy=pol,
+                                reloc_offsets=rel_offs,
+                                timeout_ms=4000,
+                                max_steps=256,
+                                max_paths=32,
+                            )
+                    sym_reports.append({
+                        "symbol": s.name,
+                        "bytes": len(s.active_raw),
+                        "before_status": before.get("status"),
+                        "before_ct_proved": bool(before.get("ct_proved")),
+                        "before_leak": before.get("leak_witness"),
+                        "diamonds_patched": patched_here,
+                        "after_status": after.get("status"),
+                        "after_ct_proved": bool(after.get("ct_proved")),
+                    })
+
+                out_bytes = bytes(buf)
+                out_p.write_bytes(out_bytes)
+                recheck = None
+                if total_diamonds > 0:
+                    recheck = recheck_object_pair(
+                        in_p,
+                        out_p,
+                        require_ct=True,
+                        strict_cert=strict_cert,
+                        alias_mode=alias_mode,
+                        timeout_ms=8000,
+                    )
+                out_sha = hashlib.sha256(out_bytes).hexdigest()
+                return {
+                    "ok": True,
+                    "outcome": "ok",
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "output_filename": out_name,
+                    "output_sha256": out_sha,
+                    "output_b64": base64.b64encode(out_bytes).decode("ascii"),
+                    "diamonds_patched": total_diamonds,
+                    "strict_cert": strict_cert,
+                    "alias_mode": alias_mode,
+                    "symbols": sym_reports,
+                    "recheck_verdict": recheck["verdict"] if recheck else "NO_PATCH_NEEDED",
+                    "recheck_verified": bool(recheck["verified"]) if recheck else True,
+                }
 
     return BridgeHandler
 
