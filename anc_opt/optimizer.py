@@ -214,15 +214,9 @@ def _optimize_mem64_symbol(
     if ext_pool is None:
         if repair_ct:
             dis_full = disassemble_with_addrs(sym.raw)
-            from anc_opt.csel_load_repair import detect_csel_load_sites, repair_csel_load_symbol
+            from anc_opt.csel_load_repair import repair_csel_load_symbol, should_attempt_ct_repair
 
-            has_csel_ldr = bool(detect_csel_load_sites(dis_full))
-            has_x2_branch = any(
-                insn.split(None, 1)[0].lower() in ("tbz", "tbnz", "cbz", "cbnz")
-                and ("w2" in insn.lower() or "x2" in insn.lower())
-                for _, insn in dis_full
-            )
-            if has_csel_ldr or has_x2_branch:
+            if should_attempt_ct_repair(dis_full, len(sym.raw)):
                 rep = repair_csel_load_symbol(
                     sym.raw,
                     slot_bytes=sym.slot_bytes,
@@ -316,15 +310,9 @@ def _optimize_mem64_symbol(
     if not jit_matches:
         if repair_ct and not x2_is_buf:
             dis_full = disassemble_with_addrs(sym.raw)
-            from anc_opt.csel_load_repair import detect_csel_load_sites, repair_csel_load_symbol
+            from anc_opt.csel_load_repair import repair_csel_load_symbol, should_attempt_ct_repair
 
-            has_csel_ldr = bool(detect_csel_load_sites(dis_full))
-            has_x2_branch = any(
-                insn.split(None, 1)[0].lower() in ("tbz", "tbnz", "cbz", "cbnz")
-                and ("w2" in insn.lower() or "x2" in insn.lower())
-                for _, insn in dis_full
-            )
-            if has_csel_ldr or has_x2_branch:
+            if should_attempt_ct_repair(dis_full, len(sym.raw)):
                 rep = repair_csel_load_symbol(
                     sym.raw,
                     slot_bytes=sym.slot_bytes,

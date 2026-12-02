@@ -214,6 +214,33 @@ def detect_csel_load_sites(dis: list[tuple[int, str]], *, max_gap: int = 10) -> 
     return sites
 
 
+def should_attempt_ct_repair(dis: list[tuple[int, str]], raw_len: int) -> bool:
+    """Fast syntactic pre-trigger for `repair_csel_load_symbol`.
+
+    Returns True if the function has a `csel -> ldr` pattern, a branch on `w2`/`x2`,
+    any conditional-select on a 64-bit register, or (for compact <=96B loops) loads
+    through a computed scratch pointer register while using `w2`/`x2` (catching
+    Clang 18 `-Os` hoisted selects or bitwise pointer selection).
+    """
+    if detect_csel_load_sites(dis):
+        return True
+    uses_x2 = False
+    has_computed_ptr_load = False
+    for _, insn in dis:
+        low = insn.lower()
+        parts = low.split(None, 1)
+        mnem = parts[0]
+        if mnem in ("tbz", "tbnz", "cbz", "cbnz") and ("w2" in low or "x2" in low):
+            return True
+        if mnem in ("csel", "csinv", "csinc", "csneg") and len(parts) > 1 and parts[1].lstrip().startswith("x"):
+            return True
+        if re.search(r"\b[xw]2\b", low):
+            uses_x2 = True
+        if mnem in _LOAD_MNEMS and len(parts) > 1 and re.search(r"\[x(?:[89]|1[0-7])", parts[1]):
+            has_computed_ptr_load = True
+    return bool(raw_len <= 96 and uses_x2 and has_computed_ptr_load)
+
+
 def _looks_like_cswap(dis: list[tuple[int, str]]) -> bool:
     """Fast structural heuristic: returns True if baseline stores through x1 (or a reg currently derived from x1)."""
     x1_regs = {"x1"}

@@ -1,0 +1,859 @@
+"""TCB-isolated Z3 `QF_BV` formal verifier for Apple Neural Engine (M1 H13 / M2 H14G) MAC numerics.
+
+Grounded in silicon reverse-engineering of Apple Silicon ANE arithmetic
+(Bryngelson et al. 2026 for M1 H13; Naranjo / `123-code/Apple-Neural-Engine` for M2 H14G):
+
+  - **M1 (`H13`) MAC**: `fp16 * fp16` products rounded to `fp16` (RNE, denormals flushed to 0),
+    summed left-to-right in 4-lane tiles with a 12-bit alignment window (shifts >= 12 drop out),
+    accumulated in wide `fp32`, final RNE to `fp16`, bias added in `fp16` at the end.
+    Signature probes:
+      * `4096 + 1024 * 1` -> `5116.0` (exact IEEE/M2 = `5120.0`)
+      * `[B, -B, 1, 0] * 16` with `B = 4096` -> `4.0` (exact IEEE/M2 = `16.0`)
+  - **M2 (`H14G`) MAC**: exact `fp16 * fp16` products rounded onto a `2^-16` fixed-point grid
+    (ties away from zero; denormals preserved; `Ea + Eb < -16` dropped), accumulated sequentially
+    in a 32-bit signed integer (`|acc| >= 2^31` => sticky `+-Inf`, `(+Inf)+(-Inf) -> +0`),
+    bias enters the accumulator BEFORE products, final conversion to `fp16` rounds ties away
+    from zero (`2048 + 1 -> 2050`), NaN preserves sign as `+-Inf`, `0 * Inf -> +0`.
+
+Why this matters for FiniteLoop (`verifier/`):
+  - Enables formal `QF_BV` SMT proofs (exportable to standalone `.smt2` certificates for `z3`
+    and `bitwuzla`) of **Ozaki-scheme / lattice-crypto exact integer dot products** on M2 ANE
+    (proving zero sticky overflow and bit-exact integer equality over all inputs, OR synthesizing
+    minimal concrete counterexamples when bounds overflow or lose precision past `2048`).
+  - Synthesizes concrete M1-vs-M2-vs-IEEE754 divergence & sticky-cancellation witnesses.
+
+Strictly TCB-isolated: stdlib + `z3` only (zero imports from `anc_opt`, `cryptogate`, `mlx_compiler`).
+"""
+
+from __future__ import annotations
+
+import math
+import struct
+from typing import Any
+
+import z3
+
+M2_GRID_BITS = 16
+M2_LIMIT = 1 << 31  # 2^15 in 2^-16 units (= 32768.0)
+M2_MAX_SHIFT = 20
+
+# Accumulator state encodings (matches `rtl/core/m2_accum.sv`)
+ST_FIN = 0
+ST_POS_INF = 1
+ST_NEG_INF = 2
+ST_ZERO = 3
+
+
+# ---------------------------------------------------------------------------
+# 1. Exact IEEE-754 fp16 Bit-Level Helpers
+# ---------------------------------------------------------------------------
+
+def f32_to_fp16_u16(x: float) -> int:
+    """Convert Python float to IEEE-754 binary16 bit pattern (`uint16`, RNE)."""
+    if math.isnan(x):
+        return 0x7E00
+    if math.isinf(x):
+        return 0xFC00 if x < 0 else 0x7C00
+    try:
+        return struct.unpack("<H", struct.pack("<e", float(x)))[0]
+    except OverflowError:
+        return 0xFC00 if x < 0 else 0x7C00
+
+
+def fp16_u16_to_float(u: int) -> float:
+    """Convert raw `uint16` IEEE-754 binary16 bit pattern to Python float."""
+    return float(struct.unpack("<e", struct.pack("<H", u & 0xFFFF))[0])
+
+
+def int_to_fp16_u16(n: int) -> int:
+    """Exact conversion of a representable integer (`|n| <= 2048`, or exact fp16 integer) to `uint16`."""
+    u = f32_to_fp16_u16(float(n))
+    if int(fp16_u16_to_float(u)) != n:
+        raise ValueError(f"Integer {n} is not exactly representable in IEEE-754 binary16")
+    return u
+
+
+def _decode_fp16_m2(u: int) -> tuple[str, int, int, int]:
+    """Decode `uint16` fp16 per M2 ANE rules (`oracle/m2_mac.py` semantics).
+
+    Returns `(kind, sign, mantissa_11b, exp_unbiased_lsb)` where value = `(-1)^sign * m * 2^e`.
+    NaN preserves its sign bit and acts as signed `inf`.
+    """
+    u &= 0xFFFF
+    sign = (u >> 15) & 1
+    exp = (u >> 10) & 0x1F
+    frac = u & 0x3FF
+    if exp == 0x1F:
+        return ("inf", sign, 0, 0)  # Both Inf and NaN map to signed inf on M2
+    if exp == 0:
+        if frac == 0:
+            return ("zero", sign, 0, 0)
+        return ("fin", sign, frac, -24)  # Denormal: frac * 2^-24
+    return ("fin", sign, (1 << 10) | frac, exp - 25)  # Normal: (1024 + frac) * 2^(exp - 25)
+
+
+# ---------------------------------------------------------------------------
+# 2. Bit-Exact Concrete Oracles (M2 H14G & M1 H13)
+# ---------------------------------------------------------------------------
+
+def m2_product_units_concrete(x_u16: int, w_u16: int) -> tuple[int, bool, bool]:
+    """Compute M2 ANE `fp16 * fp16` product in signed `2^-16` fixed-point units.
+
+    Returns `(units_signed, is_inf, inf_neg)`.
+    """
+    kx, sx, mx, ex = _decode_fp16_m2(x_u16)
+    kw, sw, mw, ew = _decode_fp16_m2(w_u16)
+    psign = sx ^ sw
+    if kx == "zero" or kw == "zero":
+        # M2 rule: `0 * Inf -> +0`
+        return (0, False, False)
+    if kx == "inf" or kw == "inf":
+        return (0, True, bool(psign))
+
+    raw_prod = mx * mw  # up to 2047 * 2047 = 4,190,209 (22 bits)
+    r = -(ex + ew + M2_GRID_BITS)  # right-shift onto 2^-16 grid
+    if r > M2_MAX_SHIFT:
+        return (0, False, False)
+    if r > 0:
+        # Round ties away from zero
+        mag = (raw_prod + (1 << (r - 1))) >> r
+    elif r < 0:
+        shift_l = -r
+        if shift_l >= 32:
+            return (0, True, bool(psign))
+        mag = raw_prod << shift_l
+    else:
+        mag = raw_prod
+
+    if mag >= M2_LIMIT:
+        return (0, True, bool(psign))
+    return (-mag if psign else mag, False, False)
+
+
+def m2_units_to_fp16_concrete(acc: int, st: int) -> int:
+    """Convert M2 32-bit signed accumulator (`2^-16` units) + state to `uint16` fp16 (ties away)."""
+    if st == ST_POS_INF:
+        return 0x7C00
+    if st == ST_NEG_INF:
+        return 0xFC00
+    if st == ST_ZERO or acc == 0:
+        return 0x0000
+
+    sign = 1 if acc < 0 else 0
+    mag = -acc if acc < 0 else acc
+    if mag >= M2_LIMIT:
+        return 0xFC00 if sign else 0x7C00
+
+    msb = mag.bit_length() - 1  # 0..30; value = mag * 2^-16
+    if msb < 2:
+        # Subnormal output: fp16 subnormal LSB is 2^-24 = 2^-8 units; wait: mag in {1,2,3}
+        # represents 1*2^-16 = 256*2^-24 (already subnormal? 2^-14 = 4*2^-16!).
+        # For msb in {0, 1}: mag in {1, 2, 3} -> value = mag * 2^-16 = (mag << 8) * 2^-24.
+        return (sign << 15) | (mag << 8)
+
+    # Normal fp16: unbiased exponent e = msb - 16, biased exp = e + 15 = msb - 1
+    biased_exp = msb - 1
+    if msb <= 10:
+        sig = mag << (10 - msb)
+    else:
+        sh = msb - 10
+        # Round ties away from zero
+        sig = (mag + (1 << (sh - 1))) >> sh
+        if sig >= (1 << 11):
+            sig >>= 1
+            biased_exp += 1
+
+    if biased_exp >= 31:
+        return 0xFC00 if sign else 0x7C00
+    return (sign << 15) | (biased_exp << 10) | (sig & 0x3FF)
+
+
+def m2_ane_dot_concrete(
+    xs_u16: list[int],
+    ws_u16: list[int],
+    *,
+    bias_u16: int = 0x0000,
+) -> dict[str, Any]:
+    """Bit-exact Apple M2 (`H14G`) ANE dot product oracle."""
+    if len(xs_u16) != len(ws_u16):
+        raise ValueError("xs_u16 and ws_u16 must have identical length")
+
+    acc = 0
+    st = ST_FIN
+    overflowed = False
+
+    def _accum(val: int, is_inf: bool, inf_neg: bool) -> None:
+        nonlocal acc, st, overflowed
+        if st == ST_ZERO:
+            return
+        if is_inf:
+            overflowed = True
+            if st == ST_FIN:
+                st = ST_NEG_INF if inf_neg else ST_POS_INF
+            elif (st == ST_POS_INF and inf_neg) or (st == ST_NEG_INF and not inf_neg):
+                st = ST_ZERO
+            return
+        if st != ST_FIN:
+            return
+        acc += val
+        if acc >= M2_LIMIT:
+            st = ST_POS_INF
+            overflowed = True
+            acc = 0
+        elif acc <= -M2_LIMIT:
+            st = ST_NEG_INF
+            overflowed = True
+            acc = 0
+
+    # Bias enters M2 accumulator BEFORE products (as bias_u16 * 1.0)
+    if (bias_u16 & 0x7FFF) != 0:
+        bv, bi, bn = m2_product_units_concrete(bias_u16, 0x3C00)
+        _accum(bv, bi, bn)
+
+    for xu, wu in zip(xs_u16, ws_u16):
+        pv, pi, pn = m2_product_units_concrete(xu, wu)
+        _accum(pv, pi, pn)
+
+    out_u16 = m2_units_to_fp16_concrete(acc, st)
+    return {
+        "out_u16": out_u16,
+        "out_float": fp16_u16_to_float(out_u16),
+        "acc_units": acc,
+        "state": st,
+        "overflowed": overflowed,
+    }
+
+
+def _fp16_ftz_float(u: int) -> float:
+    """M1 ANE input decode: flushes fp16 denormals to 0; NaN -> +Inf."""
+    u &= 0xFFFF
+    exp = (u >> 10) & 0x1F
+    frac = u & 0x3FF
+    if exp == 0:
+        return 0.0
+    if exp == 0x1F:
+        if frac != 0:
+            return float("inf")
+        return float("-inf") if (u >> 15) else float("inf")
+    return fp16_u16_to_float(u)
+
+
+def _m1_12bit_add(acc: float, term: float) -> float:
+    """M1 4-lane left-to-right tile reduction with 12-bit alignment window (shifts >= 12 drop)."""
+    if math.isnan(acc) or math.isnan(term):
+        return float("inf")
+    if math.isinf(acc) or math.isinf(term):
+        res = acc + term
+        return float("inf") if math.isnan(res) else res
+    if acc == 0.0:
+        return term
+    if term == 0.0:
+        return acc
+    _, e_acc = math.frexp(abs(acc))
+    _, e_term = math.frexp(abs(term))
+    if e_acc >= e_term:
+        if (e_acc - e_term) >= 12:
+            return acc
+    else:
+        if (e_term - e_acc) >= 12:
+            return term
+    return float(struct.unpack("<f", struct.pack("<f", acc + term))[0])
+
+
+def m1_ane_dot_concrete(
+    xs_u16: list[int],
+    ws_u16: list[int],
+    *,
+    bias_u16: int = 0x0000,
+) -> dict[str, Any]:
+    """Apple M1 (`H13`) ANE 4-lane 12-bit-window MAC oracle (Bryngelson et al. 2026)."""
+    if len(xs_u16) != len(ws_u16):
+        raise ValueError("xs_u16 and ws_u16 must have identical length")
+
+    # 1. Products rounded to fp16 (RNE) with FTZ inputs
+    prods: list[float] = []
+    for xu, wu in zip(xs_u16, ws_u16):
+        fx = _fp16_ftz_float(xu)
+        fw = _fp16_ftz_float(wu)
+        p = fx * fw
+        if math.isnan(p):
+            prods.append(float("inf"))
+        else:
+            pu = f32_to_fp16_u16(p)
+            prods.append(_fp16_ftz_float(pu))
+
+    # 2. 4-lane left-to-right tiles with 12-bit alignment window, summed in wide fp32
+    wide_acc = 0.0
+    for i in range(0, len(prods), 4):
+        tile = 0.0
+        for p in prods[i : i + 4]:
+            tile = _m1_12bit_add(tile, p)
+        wide_acc = float(struct.unpack("<f", struct.pack("<f", wide_acc + tile))[0])
+
+    # 3. Round to fp16 (RNE), then add bias in fp16 at the end
+    out_u16 = f32_to_fp16_u16(wide_acc)
+    if (bias_u16 & 0x7FFF) != 0:
+        b = _fp16_ftz_float(bias_u16)
+        out_u16 = f32_to_fp16_u16(fp16_u16_to_float(out_u16) + b)
+    return {
+        "out_u16": out_u16,
+        "out_float": fp16_u16_to_float(out_u16),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Symbolic Z3 `QF_BV` Bit-Vector Model of M2 (`H14G`) ANE MAC Pipeline
+# ---------------------------------------------------------------------------
+
+def _z3_decode_fp16_m2(u: z3.BitVecRef) -> tuple[z3.BoolRef, z3.BoolRef, z3.BoolRef, z3.BitVecRef, z3.BitVecRef]:
+    """Symbolic Z3 decode of 16-bit fp16 into `(is_zero, is_inf, sign_neg, mant_11b, eff_exp_s8)`."""
+    sign_neg = z3.Extract(15, 15, u) == z3.BitVecVal(1, 1)
+    exp = z3.Extract(14, 10, u)  # 5 bits
+    frac = z3.Extract(9, 0, u)   # 10 bits
+    is_inf = exp == z3.BitVecVal(0x1F, 5)
+    is_sub = exp == z3.BitVecVal(0, 5)
+    is_zero = z3.And(is_sub, frac == z3.BitVecVal(0, 10))
+    mant = z3.If(
+        is_sub,
+        z3.ZeroExt(1, frac),
+        z3.Concat(z3.BitVecVal(1, 1), frac),
+    )  # 11 bits
+    eff_exp = z3.If(
+        is_sub,
+        z3.BitVecVal(-24, 8),
+        z3.ZeroExt(3, exp) - z3.BitVecVal(25, 8),
+    )  # signed 8-bit: range [-24, +5]
+    return is_zero, is_inf, sign_neg, mant, eff_exp
+
+
+def z3_m2_product_units(
+    x_u16: z3.BitVecRef,
+    w_u16: z3.BitVecRef,
+) -> tuple[z3.BitVecRef, z3.BoolRef, z3.BoolRef]:
+    """Symbolic Z3 `QF_BV` model of `rtl/core/m2_prod.sv`.
+
+    Returns `(units_s35, is_inf, inf_neg)` where `units_s35` is signed 35-bit (`2^-16` units).
+    """
+    xz, xi, xs, xm, xe = _z3_decode_fp16_m2(x_u16)
+    wz, wi, ws, wm, we = _z3_decode_fp16_m2(w_u16)
+    psign = z3.Xor(xs, ws)
+    either_zero = z3.Or(xz, wz)
+    either_inf = z3.And(z3.Not(either_zero), z3.Or(xi, wi))
+
+    # Exact 11x11 -> 22-bit unsigned product (compact QF_BV CNF!), then extend to 36 bits for shift
+    raw_prod22 = z3.ZeroExt(11, xm) * z3.ZeroExt(11, wm)  # 22-bit unsigned
+    raw_prod = z3.ZeroExt(14, raw_prod22)  # 36-bit unsigned
+    # r = -(xe + we + 16), signed 8-bit in range [-26, +32]
+    r = -(xe + we + z3.BitVecVal(M2_GRID_BITS, 8))
+
+    # Case split on r:
+    #   r > 20 -> 0 (dropped)
+    #   1 <= r <= 20 -> (raw_prod + 2^(r-1)) >> r  (ties away from zero)
+    #   r == 0 -> raw_prod
+    #   r < 0 -> raw_prod << (-r) (overflows if >= 2^31)
+    r36 = z3.SignExt(28, r)
+    pos_r_mag = z3.LShR(raw_prod + (z3.BitVecVal(1, 36) << (r36 - z3.BitVecVal(1, 36))), r36)
+    neg_r = -r36
+    neg_r_huge = neg_r >= z3.BitVecVal(31, 36)
+    # Also check if left-shift overflows 31 bits before truncating to 36 bits:
+    # raw_prod22 << neg_r >= 2^31 iff neg_r >= 31 OR (raw_prod << neg_r) >= 2^31 (safe for neg_r <= 13 since 22+13=35 < 36)
+    neg_r_ovf_shift = neg_r >= z3.BitVecVal(14, 36)
+    neg_r_mag = raw_prod << z3.If(neg_r_ovf_shift, z3.BitVecVal(14, 36), neg_r)
+
+    mag36 = z3.If(
+        z3.Or(either_zero, either_inf, r > z3.BitVecVal(M2_MAX_SHIFT, 8)),
+        z3.BitVecVal(0, 36),
+        z3.If(
+            r > z3.BitVecVal(0, 8),
+            pos_r_mag,
+            z3.If(r == z3.BitVecVal(0, 8), raw_prod, neg_r_mag),
+        ),
+    )
+
+    mag_overflow = z3.And(
+        z3.Not(either_zero),
+        z3.Not(either_inf),
+        z3.Or(
+            z3.And(r < z3.BitVecVal(0, 8), z3.Or(neg_r_huge, z3.And(neg_r_ovf_shift, raw_prod22 != z3.BitVecVal(0, 22)))),
+            z3.UGE(mag36, z3.BitVecVal(M2_LIMIT, 36)),
+        ),
+    )
+    out_inf = z3.Or(either_inf, mag_overflow)
+    mag35 = z3.Extract(34, 0, z3.If(out_inf, z3.BitVecVal(0, 36), mag36))
+    units_s35 = z3.If(psign, -mag35, mag35)
+    return units_s35, out_inf, psign
+
+
+def z3_m2_accum_step(
+    acc_s35: z3.BitVecRef,
+    st_bv2: z3.BitVecRef,
+    prod_s35: z3.BitVecRef,
+    p_inf: z3.BoolRef,
+    p_neg: z3.BoolRef,
+) -> tuple[z3.BitVecRef, z3.BitVecRef, z3.BoolRef]:
+    """Symbolic Z3 `QF_BV` model of one accumulation step in `rtl/core/m2_accum.sv`."""
+    st_fin = z3.BitVecVal(ST_FIN, 2)
+    st_pinf = z3.BitVecVal(ST_POS_INF, 2)
+    st_ninf = z3.BitVecVal(ST_NEG_INF, 2)
+    st_zero = z3.BitVecVal(ST_ZERO, 2)
+
+    lim_pos = z3.BitVecVal(M2_LIMIT, 35)
+    lim_neg = z3.BitVecVal(-M2_LIMIT, 35)
+
+    sum_s35 = acc_s35 + prod_s35
+    ovf_pos = sum_s35 >= lim_pos
+    ovf_neg = sum_s35 <= lim_neg
+
+    # Next state logic matching `m2_accum.sv`:
+    # - ST_ZERO is absorbing
+    # - Finite + Inf -> signed Inf; opposite-sign Inf -> ST_ZERO
+    # - Finite + Finite -> sticky +-Inf if |sum| >= 2^31
+    next_st_on_inf = z3.If(
+        st_bv2 == st_zero,
+        st_zero,
+        z3.If(
+            st_bv2 == st_fin,
+            z3.If(p_neg, st_ninf, st_pinf),
+            z3.If(
+                z3.Or(
+                    z3.And(st_bv2 == st_pinf, p_neg),
+                    z3.And(st_bv2 == st_ninf, z3.Not(p_neg)),
+                ),
+                st_zero,
+                st_bv2,
+            ),
+        ),
+    )
+
+    next_st_on_fin = z3.If(
+        st_bv2 != st_fin,
+        st_bv2,
+        z3.If(ovf_pos, st_pinf, z3.If(ovf_neg, st_ninf, st_fin)),
+    )
+
+    next_st = z3.If(p_inf, next_st_on_inf, next_st_on_fin)
+    next_acc = z3.If(next_st == st_fin, sum_s35, z3.BitVecVal(0, 35))
+    step_overflowed = z3.Or(p_inf, z3.And(st_bv2 == st_fin, z3.Or(ovf_pos, ovf_neg)))
+    return next_acc, next_st, step_overflowed
+
+
+def z3_m2_units_to_fp16(acc_s35: z3.BitVecRef, st_bv2: z3.BitVecRef) -> z3.BitVecRef:
+    """Symbolic Z3 `QF_BV` model of `rtl/core/m2_to_fp16.sv` (ties away from zero)."""
+    st_pinf = z3.BitVecVal(ST_POS_INF, 2)
+    st_ninf = z3.BitVecVal(ST_NEG_INF, 2)
+    st_zero = z3.BitVecVal(ST_ZERO, 2)
+
+    is_neg = acc_s35 < z3.BitVecVal(0, 35)
+    mag = z3.If(is_neg, -acc_s35, acc_s35)  # unsigned in [0, 2^31 - 1]
+    sign1 = z3.If(is_neg, z3.BitVecVal(1, 1), z3.BitVecVal(0, 1))
+
+    # Priority encoder for MSB position in 0..30
+    def _encode_msb(k: int) -> z3.BitVecRef:
+        if k < 2:
+            # Subnormal output: mag in {1, 2, 3} -> frac = mag << 8, exp = 0
+            frac10 = z3.Extract(9, 0, mag << z3.BitVecVal(8, 35))
+            return z3.Concat(sign1, z3.BitVecVal(0, 5), frac10)
+        biased_exp = k - 1
+        if k <= 10:
+            sig12 = z3.Extract(11, 0, mag << z3.BitVecVal(10 - k, 35))
+        else:
+            sh = k - 10
+            rounded = z3.LShR(mag + z3.BitVecVal(1 << (sh - 1), 35), z3.BitVecVal(sh, 35))
+            sig12 = z3.Extract(11, 0, rounded)
+        carried = z3.Extract(11, 11, sig12) == z3.BitVecVal(1, 1)
+        exp_fin = z3.If(carried, z3.BitVecVal(biased_exp + 1, 6), z3.BitVecVal(biased_exp, 6))
+        frac_fin = z3.If(carried, z3.Extract(10, 1, sig12), z3.Extract(9, 0, sig12))
+        inf_out = z3.If(is_neg, z3.BitVecVal(0xFC00, 16), z3.BitVecVal(0x7C00, 16))
+        return z3.If(
+            z3.UGE(exp_fin, z3.BitVecVal(31, 6)),
+            inf_out,
+            z3.Concat(sign1, z3.Extract(4, 0, exp_fin), frac_fin),
+        )
+
+    fin_out: z3.BitVecRef = z3.BitVecVal(0x0000, 16)
+    for k in range(0, 31):
+        bit_k = z3.Extract(k, k, mag) == z3.BitVecVal(1, 1)
+        fin_out = z3.If(bit_k, _encode_msb(k), fin_out)
+
+    return z3.If(
+        st_bv2 == st_pinf,
+        z3.BitVecVal(0x7C00, 16),
+        z3.If(
+            st_bv2 == st_ninf,
+            z3.BitVecVal(0xFC00, 16),
+            z3.If(z3.Or(st_bv2 == st_zero, acc_s35 == z3.BitVecVal(0, 35)), z3.BitVecVal(0x0000, 16), fin_out),
+        ),
+    )
+
+
+def z3_m2_ane_dot(
+    xs_u16: list[z3.BitVecRef],
+    ws_u16: list[z3.BitVecRef],
+    *,
+    bias_u16: z3.BitVecRef | None = None,
+) -> tuple[z3.BitVecRef, z3.BitVecRef, z3.BitVecRef, z3.BoolRef]:
+    """Symbolic Z3 `QF_BV` M2 ANE dot product.
+
+    Returns `(out_fp16_u16, acc_s35, st_bv2, any_overflow)`.
+    """
+    acc = z3.BitVecVal(0, 35)
+    st = z3.BitVecVal(ST_FIN, 2)
+    any_ovf: z3.BoolRef = z3.BoolVal(False)
+
+    if bias_u16 is not None:
+        bp, bi, bn = z3_m2_product_units(bias_u16, z3.BitVecVal(0x3C00, 16))
+        acc, st, ovf = z3_m2_accum_step(acc, st, bp, bi, bn)
+        any_ovf = z3.Or(any_ovf, ovf)
+
+    for xu, wu in zip(xs_u16, ws_u16):
+        pv, pi, pn = z3_m2_product_units(xu, wu)
+        acc, st, ovf = z3_m2_accum_step(acc, st, pv, pi, pn)
+        any_ovf = z3.Or(any_ovf, ovf)
+
+    out_u16 = z3_m2_units_to_fp16(acc, st)
+    return out_u16, acc, st, any_ovf
+
+
+# ---------------------------------------------------------------------------
+# 4. Formal Verification Queries (Ozaki Exactness & Sticky-Overflow Synthesis)
+# ---------------------------------------------------------------------------
+
+def _z3_int_to_fp16_exact(n_s16: z3.BitVecRef) -> z3.BitVecRef:
+    """Symbolic Z3 exact encoding of signed integer `n` with `|n| <= 2048` into IEEE-754 fp16."""
+    is_neg = n_s16 < z3.BitVecVal(0, 16)
+    mag = z3.If(is_neg, -n_s16, n_s16)
+    sign1 = z3.If(is_neg, z3.BitVecVal(1, 1), z3.BitVecVal(0, 1))
+    out: z3.BitVecRef = z3.BitVecVal(0x0000, 16)
+    # For |n| in 1..2048: msb k is in 0..11, biased exp = k + 15
+    for k in range(0, 12):
+        bit_k = z3.Extract(k, k, mag) == z3.BitVecVal(1, 1)
+        if k <= 10:
+            frac = z3.Extract(9, 0, mag << z3.BitVecVal(10 - k, 16))
+        else:
+            frac = z3.Extract(10, 1, mag)  # k == 11 (2048) -> exact 0
+        enc = z3.Concat(sign1, z3.BitVecVal(k + 15, 5), frac)
+        out = z3.If(bit_k, enc, out)
+    return out
+
+
+def prove_m2_integer_product_lemma_z3(
+    max_abs_x: int,
+    max_abs_w: int,
+    *,
+    timeout_ms: int = 8000,
+    return_smt2: bool = False,
+) -> dict[str, Any]:
+    """Lemma 1 (bit-level): For ALL integers `|x| <= max_abs_x, |w| <= max_abs_w`, prove that
+    the full M2 `fp16` encode -> `m2_prod.sv` barrel-shifter pipeline equals exact `(x * w) << 16`
+    (with `is_inf` iff `|x * w| >= 32768`)."""
+    s = z3.SolverFor("QF_BV")
+    s.set("timeout", int(timeout_ms))
+
+    op_bits = max(2, max(max_abs_x, max_abs_w).bit_length() + 1)
+    prod_bits = min(35, op_bits * 2)
+    xi_n = z3.BitVec("x", op_bits)
+    wi_n = z3.BitVec("w", op_bits)
+    s.add(xi_n >= -max_abs_x, xi_n <= max_abs_x)
+    s.add(wi_n >= -max_abs_w, wi_n <= max_abs_w)
+
+    xi = z3.SignExt(16 - op_bits, xi_n) if op_bits < 16 else xi_n
+    wi = z3.SignExt(16 - op_bits, wi_n) if op_bits < 16 else wi_n
+    xu = _z3_int_to_fp16_exact(xi)
+    wu = _z3_int_to_fp16_exact(wi)
+    units_s35, is_inf, inf_neg = z3_m2_product_units(xu, wu)
+
+    p_narrow = z3.SignExt(prod_bits - op_bits, xi_n) * z3.SignExt(prod_bits - op_bits, wi_n)
+    exact_prod = z3.SignExt(35 - prod_bits, p_narrow) if prod_bits < 35 else p_narrow
+    max_p = max_abs_x * max_abs_w
+    exact_ovf = z3.Or(exact_prod >= z3.BitVecVal(32768, 35), exact_prod <= z3.BitVecVal(-32768, 35))
+    exact_units = exact_prod << z3.BitVecVal(M2_GRID_BITS, 35)
+    exact_neg = exact_prod < z3.BitVecVal(0, 35)
+
+    lemma = z3.And(
+        exact_prod >= z3.BitVecVal(-max_p, 35),
+        exact_prod <= z3.BitVecVal(max_p, 35),
+        is_inf == exact_ovf,
+        z3.Implies(exact_ovf, inf_neg == exact_neg),
+        z3.Implies(z3.Not(exact_ovf), units_s35 == exact_units),
+    )
+    s.add(z3.Not(lemma))
+    smt2 = "(set-logic QF_BV)\n" + s.to_smt2() + "\n" if return_smt2 else None
+    chk = s.check()
+    return {
+        "proved": chk == z3.unsat,
+        "status": "proved_m2_int_product_lemma" if chk == z3.unsat else str(chk),
+        "smt2": smt2,
+    }
+
+
+def prove_m2_output_exactness_lemma_z3(
+    max_abs_sum: int = 2048,
+    *,
+    timeout_ms: int = 8000,
+    return_smt2: bool = False,
+) -> dict[str, Any]:
+    """Lemma 3 (bit-level): For ALL integers `|m| <= max_abs_sum` (<= 2048), prove that
+    `m2_to_fp16(m << 16, ST_FIN)` round-trips back to exact `m << 16` with zero rounding loss."""
+    s = z3.SolverFor("QF_BV")
+    s.set("timeout", int(timeout_ms))
+
+    m = z3.BitVec("m", 35)
+    s.add(m >= -max_abs_sum, m <= max_abs_sum)
+    exact_units = m << z3.BitVecVal(M2_GRID_BITS, 35)
+    out_fp16 = z3_m2_units_to_fp16(exact_units, z3.BitVecVal(ST_FIN, 2))
+    rt_units, rt_inf, _ = z3_m2_product_units(out_fp16, z3.BitVecVal(0x3C00, 16))
+
+    s.add(z3.Not(z3.And(z3.Not(rt_inf), rt_units == exact_units)))
+    smt2 = "(set-logic QF_BV)\n" + s.to_smt2() + "\n" if return_smt2 else None
+    chk = s.check()
+    return {
+        "proved": chk == z3.unsat,
+        "status": "proved_m2_output_exactness_lemma" if chk == z3.unsat else str(chk),
+        "max_abs_sum": max_abs_sum,
+        "smt2": smt2,
+    }
+
+
+def prove_m2_ane_exact_integer_dot_z3(
+    k: int,
+    max_abs_x: int,
+    max_abs_w: int,
+    *,
+    timeout_ms: int = 10000,
+    return_smt2: bool = False,
+) -> dict[str, Any]:
+    """Formally prove (or refute with a counterexample) that M2 ANE computes an **exact,
+    overflow-free integer dot product** for ALL integer vectors `(x, w)` of length `k`
+    with `|x_i| <= max_abs_x` and `|w_i| <= max_abs_w`.
+
+    Uses sound 3-lemma compositional decomposition:
+      - Lemma 1: proves `m2_prod(fp16(x), fp16(w)) == (x*w) << 16` over full bit-level `m2_prod.sv`.
+      - Lemma 3 (when `k * max_abs_x * max_abs_w <= 2048`): proves `m2_to_fp16(m << 16)` is
+        exact for all `|m| <= 2048` over full bit-level `m2_to_fp16.sv`.
+      - Lemma 2: proves over all `k` lanes through `m2_accum.sv` that:
+          (a) Zero intermediate sticky overflow (`|running_sum| < 32768`) at every step, AND
+          (b) Final `fp16` output represents the EXACT mathematical integer `sum(x_i * w_i)`
+              (catches fp16 rounding loss past `2048`, e.g., `2049 -> 2050`!).
+    """
+    if k < 1 or max_abs_x < 0 or max_abs_w < 0 or max_abs_x > 2048 or max_abs_w > 2048:
+        raise ValueError("k >= 1 and 0 <= max_abs_x, max_abs_w <= 2048 required")
+
+    # Lemma 1: verify exact integer product through full bit-level fp16 -> m2_prod pipeline
+    lem1 = prove_m2_integer_product_lemma_z3(max_abs_x, max_abs_w, timeout_ms=min(timeout_ms, 5000))
+    if not lem1["proved"]:
+        return {
+            "proved_exact": False,
+            "status": f"lemma1_failed:{lem1['status']}",
+            "k": k,
+            "max_abs_x": max_abs_x,
+            "max_abs_w": max_abs_w,
+        }
+
+    # Lemma 3: verify exact fp16 output for all |m| <= 2048
+    lem3 = prove_m2_output_exactness_lemma_z3(2048, timeout_ms=min(timeout_ms, 5000))
+    if not lem3["proved"]:
+        return {
+            "proved_exact": False,
+            "status": f"lemma3_failed:{lem3['status']}",
+            "k": k,
+            "max_abs_x": max_abs_x,
+            "max_abs_w": max_abs_w,
+        }
+
+    max_p = max_abs_x * max_abs_w
+
+    # Fast O(1) Inductive Invariant Proof in QF_BV when `k * max_p <= 2048` (works for ANY k, e.g. k=8, 32, 256!):
+    # Proves that for ANY prior running sum `|acc| <= (k - 1) * max_p` and ANY lane product `|p| <= max_p`
+    # (guaranteed by Lemma 1), `z3_m2_accum_step` NEVER overflows, preserves `st == ST_FIN`, equals
+    # exact `(acc + p) << 16`, and stays within `[-2048, +2048]` (which Lemma 3 proves is fp16-exact!).
+    if k * max_p <= 2048:
+        s = z3.SolverFor("QF_BV")
+        s.set("timeout", int(timeout_ms))
+        acc_prev = z3.BitVec("acc_prev", 35)
+        p_lane = z3.BitVec("p_lane", 35)
+        prev_bound = (k - 1) * max_p
+        s.add(acc_prev >= z3.BitVecVal(-prev_bound, 35), acc_prev <= z3.BitVecVal(prev_bound, 35))
+        s.add(p_lane >= z3.BitVecVal(-max_p, 35), p_lane <= z3.BitVecVal(max_p, 35))
+
+        next_acc, next_st, ovf = z3_m2_accum_step(
+            acc_prev << z3.BitVecVal(M2_GRID_BITS, 35),
+            z3.BitVecVal(ST_FIN, 2),
+            p_lane << z3.BitVecVal(M2_GRID_BITS, 35),
+            z3.BoolVal(False),
+            p_lane < z3.BitVecVal(0, 35),
+        )
+        next_sum = acc_prev + p_lane
+        exact_next_units = next_sum << z3.BitVecVal(M2_GRID_BITS, 35)
+        step_ok = z3.And(
+            z3.Not(ovf),
+            next_st == z3.BitVecVal(ST_FIN, 2),
+            next_acc == exact_next_units,
+            next_sum >= z3.BitVecVal(-2048, 35),
+            next_sum <= z3.BitVecVal(2048, 35),
+        )
+        s.add(z3.Not(step_ok))
+        smt2 = "(set-logic QF_BV)\n" + s.to_smt2() + "\n" if return_smt2 else None
+        chk = s.check()
+        if chk == z3.unsat:
+            return {
+                "proved_exact": True,
+                "status": "proved_m2_ane_exact_integer_dot",
+                "proof_method": "3_lemma_inductive_qfbv",
+                "lemma1_status": lem1["status"],
+                "lemma3_status": lem3["status"],
+                "k": k,
+                "max_abs_x": max_abs_x,
+                "max_abs_w": max_abs_w,
+                "smt2": smt2,
+            }
+        return {
+            "proved_exact": False,
+            "status": f"inductive_step_{chk}",
+            "k": k,
+            "max_abs_x": max_abs_x,
+            "max_abs_w": max_abs_w,
+            "smt2": smt2,
+        }
+
+    # Beyond `k * max_p > 2048`: unroll k lanes and synthesize an exact rounding / overflow counterexample!
+    s = z3.SolverFor("QF_BV")
+    s.set("timeout", int(timeout_ms))
+
+    op_bits = max(2, max(max_abs_x, max_abs_w).bit_length() + 1)
+    prod_bits = min(35, op_bits * 2)
+
+    xs_int = [z3.BitVec(f"x_{i}", op_bits) for i in range(k)]
+    ws_int = [z3.BitVec(f"w_{i}", op_bits) for i in range(k)]
+    for xi in xs_int:
+        s.add(xi >= -max_abs_x, xi <= max_abs_x)
+    for wi in ws_int:
+        s.add(wi >= -max_abs_w, wi <= max_abs_w)
+
+    acc = z3.BitVecVal(0, 35)
+    st = z3.BitVecVal(ST_FIN, 2)
+    any_ovf: z3.BoolRef = z3.BoolVal(False)
+    math_sum = z3.BitVecVal(0, 35)
+
+    for xi, wi in zip(xs_int, ws_int):
+        p_narrow = z3.SignExt(prod_bits - op_bits, xi) * z3.SignExt(prod_bits - op_bits, wi)
+        prod = z3.SignExt(35 - prod_bits, p_narrow) if prod_bits < 35 else p_narrow
+        math_sum = math_sum + prod
+        p_ovf = z3.Or(prod >= z3.BitVecVal(32768, 35), prod <= z3.BitVecVal(-32768, 35))
+        p_neg = prod < z3.BitVecVal(0, 35)
+        p_units = z3.If(p_ovf, z3.BitVecVal(0, 35), prod << z3.BitVecVal(M2_GRID_BITS, 35))
+        acc, st, ovf = z3_m2_accum_step(acc, st, p_units, p_ovf, p_neg)
+        any_ovf = z3.Or(any_ovf, ovf)
+
+    exact_units = math_sum << z3.BitVecVal(M2_GRID_BITS, 35)
+    out_fp16 = z3_m2_units_to_fp16(acc, st)
+    out_units, out_inf, _ = z3_m2_product_units(out_fp16, z3.BitVecVal(0x3C00, 16))
+    all_exact = z3.And(
+        z3.Not(any_ovf),
+        st == z3.BitVecVal(ST_FIN, 2),
+        acc == exact_units,
+        z3.Not(out_inf),
+        out_units == exact_units,
+    )
+    s.add(z3.Not(all_exact))
+
+    smt2 = "(set-logic QF_BV)\n" + s.to_smt2() + "\n" if return_smt2 else None
+
+    chk = s.check()
+    if chk == z3.unsat:
+        return {
+            "proved_exact": True,
+            "status": "proved_m2_ane_exact_integer_dot",
+            "lemma1_status": lem1["status"],
+            "lemma3_status": lem3["status"],
+            "k": k,
+            "max_abs_x": max_abs_x,
+            "max_abs_w": max_abs_w,
+            "smt2": smt2,
+        }
+    if chk == z3.sat:
+        m = s.model()
+        xv = [m.eval(xi, model_completion=True).as_signed_long() for xi in xs_int]
+        wv = [m.eval(wi, model_completion=True).as_signed_long() for wi in ws_int]
+        exact = sum(a * b for a, b in zip(xv, wv))
+        conc = m2_ane_dot_concrete([int_to_fp16_u16(a) for a in xv], [int_to_fp16_u16(b) for b in wv])
+        return {
+            "proved_exact": False,
+            "status": "counterexample_found",
+            "lemma1_status": lem1["status"],
+            "lemma3_status": lem3["status"],
+            "k": k,
+            "max_abs_x": max_abs_x,
+            "max_abs_w": max_abs_w,
+            "counterexample": {
+                "x": xv,
+                "w": wv,
+                "exact_math_sum": exact,
+                "m2_ane_float": conc["out_float"],
+                "m2_ane_u16": f"0x{conc['out_u16']:04x}",
+                "m2_overflowed": conc["overflowed"],
+            },
+            "smt2": smt2,
+        }
+    return {
+        "proved_exact": False,
+        "status": "z3_timeout",
+        "k": k,
+        "max_abs_x": max_abs_x,
+        "max_abs_w": max_abs_w,
+        "smt2": smt2,
+    }
+
+
+def find_m2_sticky_cancellation_bug_z3(
+    k: int = 4,
+    *,
+    timeout_ms: int = 8000,
+    return_smt2: bool = False,
+) -> dict[str, Any]:
+    """Synthesize a concrete integer vector where exact mathematical dot product == 0,
+    yet Apple M2 ANE returns `+Inf` due to sticky `>= 2^15` intermediate overflow."""
+    s = z3.SolverFor("QF_BV")
+    s.set("timeout", int(timeout_ms))
+
+    xs_int = [z3.BitVec(f"x_{i}", 16) for i in range(k)]
+    ws_int = [z3.BitVec(f"w_{i}", 16) for i in range(k)]
+    for xi in xs_int:
+        s.add(xi >= -256, xi <= 256)
+    for wi in ws_int:
+        s.add(wi >= -256, wi <= 256)
+
+    acc = z3.BitVecVal(0, 35)
+    st = z3.BitVecVal(ST_FIN, 2)
+    math_sum = z3.BitVecVal(0, 35)
+    for xi, wi in zip(xs_int, ws_int):
+        prod = z3.SignExt(19, xi) * z3.SignExt(19, wi)
+        math_sum = math_sum + prod
+        # Require each individual product itself to be finite (|x_i * w_i| < 32768)
+        # so the overflow comes strictly from RUNNING ACCUMULATION, not a single lane!
+        s.add(prod > z3.BitVecVal(-32768, 35), prod < z3.BitVecVal(32768, 35))
+        acc, st, _ = z3_m2_accum_step(acc, st, prod << z3.BitVecVal(M2_GRID_BITS, 35), z3.BoolVal(False), prod < z3.BitVecVal(0, 35))
+
+    out_fp16 = z3_m2_units_to_fp16(acc, st)
+    s.add(math_sum == z3.BitVecVal(0, 35))
+    s.add(st == z3.BitVecVal(ST_POS_INF, 2))
+    s.add(out_fp16 == z3.BitVecVal(0x7C00, 16))
+
+    smt2 = "(set-logic QF_BV)\n" + s.to_smt2() + "\n" if return_smt2 else None
+    chk = s.check()
+    if chk != z3.sat:
+        return {"found": False, "status": str(chk), "smt2": smt2}
+
+    m = s.model()
+    xv = [m.eval(xi, model_completion=True).as_signed_long() for xi in xs_int]
+    wv = [m.eval(wi, model_completion=True).as_signed_long() for wi in ws_int]
+    conc = m2_ane_dot_concrete([int_to_fp16_u16(a) for a in xv], [int_to_fp16_u16(b) for b in wv])
+    return {
+        "found": True,
+        "status": "sticky_cancellation_witness_found",
+        "x": xv,
+        "w": wv,
+        "exact_math_sum": sum(a * b for a, b in zip(xv, wv)),
+        "m2_ane_out": conc["out_float"],
+        "m2_ane_u16": f"0x{conc['out_u16']:04x}",
+        "smt2": smt2,
+    }
