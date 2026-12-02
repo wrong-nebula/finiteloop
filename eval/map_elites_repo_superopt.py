@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from anc_opt.lower_bounds import compute_scalar_leaf_lower_bound
+from eval.spec_eval_router import UCB1ProposerScheduler
 from mlx_compiler.arm64_asm_encoder import canonicalize_arm64_asm, encode_arm64_asm
 from verifier.arm64_lifter import lift_arm64_to_c, prove_arm64_equiv_z3
 from verifier.client import is_constant_time_arm64, is_pure_register_leaf_arm64
@@ -192,9 +194,15 @@ def main() -> int:
     t0 = time.perf_counter()
     cands_tested = 0
     z3_calls = 0
+    pruned_by_lower_bound = 0
+    scheduler = UCB1ProposerScheduler(["structured_peephole", "deletion_mutation"])
 
     for r in eligible:
         orig_raw = bytes.fromhex(r["arm64_hex"])
+        lb = compute_scalar_leaf_lower_bound(orig_raw, timeout_ms=400)
+        if lb.is_provably_optimal:
+            pruned_by_lower_bound += 1
+            continue
         orig_fp = _fp(oracle, orig_raw)
         if orig_fp is None:
             continue
@@ -203,12 +211,14 @@ def main() -> int:
         best_lines = lines
         best_smt2: str | None = None
 
-        # Multi-generation MAP-Elites hill-climb (up to 3 rounds of shrinking)
+        # Multi-generation MAP-Elites hill-climb (up to 3 rounds of shrinking) with UCB1 arm tracking
         for _gen in range(3):
+            arm = scheduler.select()
+            t_arm = time.perf_counter()
             improved = False
             muts = _generate_mutations(best_lines, rng)
             for mut in sorted(muts, key=len):
-                if len(mut) * 4 >= len(best_raw):
+                if len(mut) * 4 >= len(best_raw) or len(mut) < lb.min_insns_lb:
                     continue
                 enc = encode_arm64_asm("\n".join(mut), require_ret=True)
                 if not enc.ok or len(enc.raw) >= len(best_raw):
@@ -225,6 +235,7 @@ def main() -> int:
                     best_smt2 = zres.get("smt2")
                     improved = True
                     break
+            scheduler.update(arm, 1.0 if improved else 0.0, cost_s=time.perf_counter() - t_arm)
             if not improved:
                 break
 
@@ -249,11 +260,13 @@ def main() -> int:
     dt = time.perf_counter() - t0
     report = {
         "eligible_leaves_scanned": len(eligible),
+        "pruned_by_lower_bound": pruned_by_lower_bound,
         "candidates_m1_filtered": cands_tested,
         "z3_proof_queries": z3_calls,
         "proved_wins_over_clang": len(elites),
         "bitwuzla_certified_wins": sum(1 for e in elites if e["bitwuzla_ok"]),
         "total_bytes_saved": sum(e["bytes_saved"] for e in elites),
+        "ucb1_scheduler": scheduler.summary(),
         "elapsed_s": round(dt, 2),
         "elites": elites,
     }
