@@ -17,6 +17,7 @@ Part B: Formally certifies a tiled 4-bit Ozaki ML-KEM (`k=256, q=3329, radix=16,
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import subprocess
 import sys
@@ -84,6 +85,8 @@ def _compile_conv1x1(
 
     mlmodel = ct.convert(
         prog,
+        inputs=[ct.TensorType(name="x", shape=(1, cin, h, w), dtype=np.float16)],
+        outputs=[ct.TensorType(name="conv_op", dtype=np.float16)],
         minimum_deployment_target=ct.target.macOS14,
         compute_precision=ct.precision.FLOAT16,
         compute_units=compute_unit,
@@ -215,6 +218,53 @@ def _slice_array_balanced(arr: np.ndarray, radix: int, num_slices: int) -> np.nd
     return out
 
 
+def _load_neon_recombine_lib() -> tuple[Any, str] | tuple[None, None]:
+    """Compile and load `scripts/ozaki_recombine_neon.c` on Apple Silicon ARM64."""
+    c_src = Path(__file__).resolve().parent / "ozaki_recombine_neon.c"
+    if not c_src.exists() or sys.platform != "darwin":
+        return None, None
+    td = tempfile.mkdtemp(prefix="ozaki_neon_")
+    dylib = Path(td) / "libozaki_neon.dylib"
+    try:
+        subprocess.run(
+            [
+                "/usr/bin/clang",
+                "-O3",
+                "-arch",
+                "arm64",
+                "-march=armv8.2-a+fp16",
+                "-shared",
+                "-fPIC",
+                str(c_src),
+                "-o",
+                str(dylib),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        lib = ctypes.CDLL(str(dylib))
+        lib.ozaki_recombine_slice_fp16_neon.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+        ]
+        lib.ozaki_recombine_slice_fp16_neon.restype = None
+        lib.ozaki_recombine_slice_fp32_neon.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+        ]
+        lib.ozaki_recombine_slice_fp32_neon.restype = None
+        lib.ozaki_mod3329_ct.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        lib.ozaki_mod3329_ct.restype = None
+        return lib, str(dylib)
+    except Exception:
+        return None, None
+
+
 def run_verified_mlkem_ozaki_ane(
     *,
     n_out: int = 64,
@@ -303,10 +353,16 @@ def run_verified_mlkem_ozaki_ane(
     for s in range(num_slices):
         ml_ane.predict({"x": X_fp16_slices[s]})
 
-    # Timed ANE execution + exact int64 recombination
+    # Load ARM64 NEON fcvtzs + CT Barrett mod 3329 kernel (falls back to NumPy if unavailable)
+    neon_lib, _ = _load_neon_recombine_lib()
+    recomb_backend = "arm64_neon_fcvtzs_ct_barrett" if neon_lib is not None else "numpy_fp64"
+
+    # Timed ANE execution + exact int64 recombination + CT mod 3329
     t_ane_predict = 0.0
     t_recomb = 0.0
+    M_total = n_out * n_pos
     ane_total = np.zeros((n_out, n_pos), dtype=np.int64)
+    ane_mod_u16 = np.empty((n_out, n_pos), dtype=np.uint16)
     for it in range(bench_iters):
         acc = np.zeros((n_out, n_pos), dtype=np.int64)
         for s in range(num_slices):
@@ -314,24 +370,46 @@ def run_verified_mlkem_ozaki_ane(
             y = next(iter(ml_ane.predict({"x": X_fp16_slices[s]}).values()))
             tp1 = time.perf_counter()
             t_ane_predict += tp1 - tp0
-            # y shape: (1, num_tiles * num_slices * n_out, H, W)
-            y_tiles = y.reshape(num_tiles, num_slices, n_out, n_pos)
-            # Sum across the 8 exact tile_k=32 groups in int64
-            y_summed = np.rint(y_tiles.astype(np.float64)).astype(np.int64).sum(axis=0)  # (3, n_out, n_pos)
-            for t in range(num_slices):
-                acc += y_summed[t] * (radix ** (s + t))
+            if neon_lib is not None:
+                if y.dtype == np.float16 and y.flags["C_CONTIGUOUS"]:
+                    neon_lib.ozaki_recombine_slice_fp16_neon(
+                        y.ctypes.data,
+                        acc.ctypes.data,
+                        M_total,
+                        s,
+                    )
+                else:
+                    y_c = y if (y.dtype == np.float32 and y.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(y, dtype=np.float32)
+                    neon_lib.ozaki_recombine_slice_fp32_neon(
+                        y_c.ctypes.data,
+                        acc.ctypes.data,
+                        M_total,
+                        s,
+                    )
+            else:
+                y_tiles = y.reshape(num_tiles, num_slices, n_out, n_pos)
+                y_summed = np.rint(y_tiles.astype(np.float64)).astype(np.int64).sum(axis=0)
+                for t in range(num_slices):
+                    acc += y_summed[t] * (radix ** (s + t))
             t_recomb += time.perf_counter() - tp1
+        tr_mod0 = time.perf_counter()
+        if neon_lib is not None:
+            neon_lib.ozaki_mod3329_ct(acc.ctypes.data, ane_mod_u16.ctypes.data, M_total)
+        else:
+            ane_mod_u16 = (acc % q).astype(np.uint16)
+        t_recomb += time.perf_counter() - tr_mod0
         if it == bench_iters - 1:
             ane_total = acc
     ane_predict_ms = (t_ane_predict * 1000.0) / bench_iters
     recomb_ms = (t_recomb * 1000.0) / bench_iters
     ane_ms = ane_predict_ms + recomb_ms
 
-    ane_mod = ane_total % q
+    ane_mod = ane_mod_u16.astype(np.int64)
     exact_mismatches = int(np.count_nonzero(ane_total != ref_int))
     mod_mismatches = int(np.count_nonzero(ane_mod != ref_mod))
     total_dots = n_out * n_pos
     total_macs = total_dots * k
+    speedup_vs_cpu = round(cpu_ms / ane_ms, 2) if ane_ms > 0 else 0.0
 
     return {
         "z3_proved_exact": bool(cert["proved_exact"]),
@@ -353,10 +431,12 @@ def run_verified_mlkem_ozaki_ane(
         "exact_int_mismatches": exact_mismatches,
         "mod_q_mismatches": mod_mismatches,
         "bit_exact_pct": round(100.0 * (total_dots - exact_mismatches) / total_dots, 4),
+        "recomb_backend": recomb_backend,
         "ane_predict_ms": round(ane_predict_ms, 3),
         "recomb_ms": round(recomb_ms, 3),
         "ane_total_ms": round(ane_ms, 3),
         "cpu_int64_ms": round(cpu_ms, 3),
+        "end_to_end_speedup_vs_cpu": speedup_vs_cpu,
         "ane_only_gmac_s": round((total_macs / (ane_predict_ms / 1000.0)) / 1e9, 2) if ane_predict_ms > 0 else 0.0,
         "ane_effective_gmac_s": round((total_macs / (ane_ms / 1000.0)) / 1e9, 2) if ane_ms > 0 else 0.0,
         "worst_case_check": {
@@ -406,9 +486,9 @@ def main() -> int:
                 f"  Exactness: {mlkem['exact_int_mismatches']}/{p['total_k256_dot_products']} int mismatches, "
                 f"{mlkem['mod_q_mismatches']}/{p['total_k256_dot_products']} mod-3329 mismatches "
                 f"({mlkem['bit_exact_pct']}% bit-exact)\n"
-                f"  Timing: ANE predict={mlkem['ane_predict_ms']} ms ({mlkem['ane_only_gmac_s']} GMAC/s) + "
+                f"  Timing ({mlkem['recomb_backend']}): ANE predict={mlkem['ane_predict_ms']} ms ({mlkem['ane_only_gmac_s']} GMAC/s) + "
                 f"recomb={mlkem['recomb_ms']} ms = {mlkem['ane_total_ms']} ms total "
-                f"({mlkem['ane_effective_gmac_s']} eff GMAC/s) vs NumPy int64 CPU={mlkem['cpu_int64_ms']} ms"
+                f"({mlkem['ane_effective_gmac_s']} eff GMAC/s, {mlkem['end_to_end_speedup_vs_cpu']}x vs NumPy int64 CPU {mlkem['cpu_int64_ms']} ms)"
             )
     ok = sigs["all_probes_match_z3_model"] and (mlkem is None or (mlkem["exact_int_mismatches"] == 0 and mlkem["mod_q_mismatches"] == 0))
     return 0 if ok else 1

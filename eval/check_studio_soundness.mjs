@@ -514,5 +514,74 @@ if (fs.existsSync(machoModPath) && fs.existsSync(ctAuditModPath) && fs.existsSyn
   }
 }
 
+// ---------------------------------------------------------------------------
+// 5. Apple Silicon ANE Numerics & Ozaki ML-KEM Z3-Wasm Prover Tests (6 cases)
+// ---------------------------------------------------------------------------
+const aneModPath = path.join(hereDir, 'aneNumerics.js');
+if (fs.existsSync(aneModPath)) {
+  const {
+    runStandardAneSignatureProbes,
+    proveAneOzakiWasm,
+    synthesizeStickyCancellationWasm,
+  } = await import('./aneNumerics.js');
+
+  // 5a. Concrete signature probes match live M1 H13 measurements bit-for-bit
+  checked++;
+  const probes = runStandardAneSignatureProbes();
+  const byId = Object.fromEntries(probes.map((p) => [p.id, p]));
+  if (
+    byId.sum_4096_1024?.aneOracleU16 !== '0x6d00' ||
+    byId.cancel_4096?.aneOracleU16 !== '0x4c00' ||
+    byId.ties_away_2048?.aneOracleU16 !== '0x6801' ||
+    byId.sticky_cancel?.aneOracleU16 !== '0x7c00' ||
+    byId.ozaki_exact_k8?.aneOracleU16 !== '0x6708' ||
+    byId.z3_ce_2159?.aneOracleU16 !== '0x6838'
+  ) {
+    errors.push({ name: 'ane_signature_probes_oracle', probes });
+    failures++;
+  }
+
+  // 5b. ML-KEM tiled 4-bit (k=256, |x|<=1664, radix=16, S=3, tile_k=32, q=3329) -> PROVED
+  checked++;
+  const rTiled = await proveAneOzakiWasm({ k: 256, maxAbs: 1664, radix: 16, numSlices: 3, tileK: 32, modulus: 3329 });
+  if (!rTiled.provedExact || rTiled.status !== 'PROVED' || rTiled.maxTileDot !== 2048) {
+    errors.push({ name: 'ane_ozaki_mlkem_tiled_wasm', rTiled });
+    failures++;
+  }
+
+  // 5c. ML-KEM untiled 2-bit (k=256, |x|<=1664, radix=4, S=6, tile_k=256, q=3329) -> PROVED
+  checked++;
+  const rUntiled = await proveAneOzakiWasm({ k: 256, maxAbs: 1664, radix: 4, numSlices: 6, tileK: 256, modulus: 3329 });
+  if (!rUntiled.provedExact || rUntiled.status !== 'PROVED' || rUntiled.maxTileDot !== 1024) {
+    errors.push({ name: 'ane_ozaki_mlkem_untiled_wasm', rUntiled });
+    failures++;
+  }
+
+  // 5d. Unsafe tile_k=64 -> COUNTEREXAMPLE (exact != ANE fp16)
+  checked++;
+  const rUnsafeTile = await proveAneOzakiWasm({ k: 256, maxAbs: 1664, radix: 16, numSlices: 3, tileK: 64, modulus: 3329 });
+  if (rUnsafeTile.provedExact || rUnsafeTile.status !== 'COUNTEREXAMPLE') {
+    errors.push({ name: 'ane_ozaki_unsafe_tile64_wasm', rUnsafeTile });
+    failures++;
+  }
+
+  // 5e. Insufficient slices S=2 -> COUNTEREXAMPLE (slicer bound refuted)
+  checked++;
+  const rUnsafeSlices = await proveAneOzakiWasm({ k: 256, maxAbs: 1664, radix: 16, numSlices: 2, tileK: 32, modulus: 3329 });
+  if (rUnsafeSlices.provedExact || rUnsafeSlices.status !== 'COUNTEREXAMPLE' || rUnsafeSlices.counterexample?.kind !== 'slicer_bound') {
+    errors.push({ name: 'ane_ozaki_unsafe_slices2_wasm', rUnsafeSlices });
+    failures++;
+  }
+
+  // 5f. Sticky cancellation k=3 UNSAT vs k=4 SAT (exactSum=0, ANE=+Inf 0x7c00)
+  checked++;
+  const st3 = await synthesizeStickyCancellationWasm(3);
+  const st4 = await synthesizeStickyCancellationWasm(4);
+  if (st3.status !== 'UNSAT_IMPOSSIBLE' || st4.status !== 'SAT_WITNESS' || st4.exactSum !== 0 || st4.aneOutU16 !== '0x7c00') {
+    errors.push({ name: 'ane_sticky_cancellation_k3_k4_wasm', st3, st4 });
+    failures++;
+  }
+}
+
 console.log(JSON.stringify({ ok: failures === 0, checked, failures, errors }, null, 2));
 process.exit(failures === 0 ? 0 : 1);

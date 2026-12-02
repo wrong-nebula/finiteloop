@@ -7,7 +7,7 @@ Using `coremltools` + `MLComputePlan` (confirming placement on `MLNeuralEngineCo
 Two concrete results:
 
 1. **Hardware architecture finding (`Apple M1 / H13 / t8103`):** Every architectural signature probe executed on our live Apple M1 ANE matched the **$2^{-16}$ fixed-point 32-bit sticky-overflow, ties-away-from-zero accumulator** model (documented for M2 `H14G` in [`123-code/Apple-Neural-Engine`](https://github.com/123-code/Apple-Neural-Engine)), rather than a 12-bit-window `fp16` tile model.
-2. **Formally verified Ozaki ML-KEM (`k = 256, q = 3329`) on live M1 ANE:** Using a compositional 3-obligation Z3 `QF_BV` proof (independently replayed in `bitwuzla` as `unsat`), we executed **65,536 batched length-256 ML-KEM modular dot products (`16,777,216` MACs)** on live M1 `MLNeuralEngineComputeDevice` via 3 grouped `conv1x1` dispatches with **0 / 65,536 integer mismatches and 0 / 65,536 mod-3329 mismatches (100.0% bit-exact)** in **7.85 ms** of ANE compute (**2.14 GMAC/s**, **3.07×** faster than NumPy `int64` CPU compute at `24.11 ms`).
+2. **Formally verified Ozaki ML-KEM (`k = 256, q = 3329`) on live M1 ANE — 2.48× faster end-to-end than CPU:** Using a compositional 3-obligation Z3 `QF_BV` proof (independently replayed in `bitwuzla` as `unsat`), we executed **65,536 batched length-256 ML-KEM modular dot products (`16,777,216` MACs)** on live M1 `MLNeuralEngineComputeDevice` via 3 grouped `conv1x1` dispatches + an ARMv8.2-A NEON `fcvtzs.8h` & constant-time Barrett `mod 3329` kernel ([`scripts/ozaki_recombine_neon.c`](../../scripts/ozaki_recombine_neon.c)) with **0 / 65,536 integer mismatches and 0 / 65,536 mod-3329 mismatches (100.0% bit-exact)** in **`11.81 ms` end-to-end** (`9.42 ms` ANE + `2.39 ms` NEON recomb & CT `mod 3329`, **`1.42 eff GMAC/s`**, **`2.48×` faster** than NumPy `int64` CPU at `29.27 ms`).
 
 ---
 
@@ -53,14 +53,15 @@ Packing all `8` tiles (`groups = 8`, `Cin/group = 32`) × `3` weight slices into
 | Metric | Measured on Apple M1 (`H13`) |
 | --- | --- |
 | `MLComputePlan` placement | `MLNeuralEngineComputeDevice` (`ane_confirmed = True`) |
-| Z3 `QF_BV` proof time | `94.2 ms` (all 3 obligations `unsat` in Z3 & Bitwuzla) |
+| Z3 `QF_BV` proof time | `~94–238 ms` (all 3 obligations `unsat` in Z3 & Bitwuzla) |
 | Workload | `65,536` length-256 dot products (`16,777,216` MACs) |
 | Integer mismatches (incl. worst-case `±1664` & `±8` digits) | **`0 / 65,536` (100.0% bit-exact)** |
-| `mod 3329` mismatches | **`0 / 65,536` (100.0% bit-exact)** |
-| Live ANE predict time (3 dispatches) | **`7.85 ms` (`2.14 GMAC/s`)** |
-| Python NumPy int64 recombination | `17.13 ms` |
-| End-to-end ANE + Python recomb | `24.98 ms` (`0.67 eff GMAC/s`) |
-| NumPy `int64` CPU reference (`W @ X % 3329`) | `24.11 ms` |
+| `mod 3329` mismatches (CT Barrett `ozaki_mod3329_ct`) | **`0 / 65,536` (100.0% bit-exact)** |
+| Live ANE predict time (3 native `fp16` dispatches) | **`9.42 ms` (`1.78 GMAC/s`)** |
+| ARM64 NEON `fcvtzs` recomb + CT Barrett `mod 3329` | **`2.39 ms`** (down from `17.13 ms` in Python NumPy — **7.2× faster recomb**) |
+| **End-to-end ANE + NEON recomb + CT `mod 3329`** | **`11.81 ms` (`1.42 eff GMAC/s`)** |
+| NumPy `int64` CPU reference (`W @ X % 3329`) | `29.27 ms` |
+| **End-to-end speedup vs CPU** | **`2.48×` faster (100% bit-exact, formally proved)** |
 
 ---
 

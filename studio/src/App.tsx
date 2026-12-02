@@ -8,6 +8,15 @@ import { scanStraightLineRegions, type ScannedRegion } from './engine/loopAndReg
 import { parseMachOObject, type MachOSymbol, type ParsedMachO } from './engine/macho';
 import { autoPatchMachOWithZ3, type MachOAutoPatchResult } from './engine/machoPatcher';
 import {
+  ANE_OZAKI_PRESETS,
+  proveAneOzakiWasm,
+  runStandardAneSignatureProbes,
+  synthesizeStickyCancellationWasm,
+  type AneOzakiConfig,
+  type AneOzakiProofResult,
+  type StickyWitnessResult,
+} from './engine/aneNumerics';
+import {
   connectLocalBridge,
   loadStoredBridgeToken,
   runBridgeDudect,
@@ -153,7 +162,7 @@ function formatLineFlags(line: AuditedLine, isFormalSecretBranch: boolean): stri
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'prover' | 'macho'>('prover');
+  const [activeTab, setActiveTab] = useState<'prover' | 'macho' | 'ane'>('prover');
   const [selectedPresetId, setSelectedPresetId] = useState<string>(PRESETS[1].id);
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
   const [showPatchDrawer, setShowPatchDrawer] = useState<boolean>(false);
@@ -188,6 +197,14 @@ export default function App() {
   const [loadingSample, setLoadingSample] = useState<string | null>(null);
   const [patchResult, setPatchResult] = useState<MachOAutoPatchResult | null>(null);
   const [patchingStatus, setPatchingStatus] = useState<string | null>(null);
+
+  // [3] ANE Numerics & Ozaki Z3-Wasm Lab state
+  const [aneCfg, setAneCfg] = useState<AneOzakiConfig>(ANE_OZAKI_PRESETS[0].config);
+  const [aneResult, setAneResult] = useState<AneOzakiProofResult | null>(null);
+  const [aneBusy, setAneBusy] = useState<boolean>(false);
+  const [stickyResult, setStickyResult] = useState<StickyWitnessResult | null>(null);
+  const [stickyBusy, setStickyBusy] = useState<boolean>(false);
+  const aneProbes = useMemo(() => runStandardAneSignatureProbes(), []);
 
   // Optional Phase 2 Local Apple Silicon `./anc bridge` (Brain-vs-Hands)
   const [bridge, setBridge] = useState<BridgeHandshakeInfo | null>(null);
@@ -558,6 +575,7 @@ export default function App() {
       }
       if (e.key === '1') setActiveTab('prover');
       else if (e.key === '2') setActiveTab('macho');
+      else if (e.key === '3') setActiveTab('ane');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -711,6 +729,14 @@ export default function App() {
             aria-selected={activeTab === 'macho'}
           >
             [2] object .o
+          </button>
+          <button
+            className={`nav-tab ${activeTab === 'ane' ? 'active' : ''}`}
+            onClick={() => setActiveTab('ane')}
+            role="tab"
+            aria-selected={activeTab === 'ane'}
+          >
+            [3] ane lab
           </button>
         </nav>
 
@@ -1504,6 +1530,243 @@ export default function App() {
               </div>
             </>
           )}
+        </section>
+      )}
+
+      {activeTab === 'ane' && (
+        <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div className="pane">
+            <div className="pane-head">
+              <span className="pane-label">apple silicon ane · ozaki qf_bv exactness prover (z3-wasm)</span>
+              <span className="pane-stats">
+                {aneResult
+                  ? `${aneResult.status.toLowerCase()} · ${aneResult.elapsedMs.toFixed(0)} ms`
+                  : '2^-16 fixed-point · sticky +-2^15 · ties-away'}
+              </span>
+            </div>
+            <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {ANE_OZAKI_PRESETS.map((p) => (
+                  <button
+                    key={p.id}
+                    className="btn btn-ghost"
+                    style={{ fontSize: 11.5 }}
+                    title={p.note}
+                    onClick={() => {
+                      setAneCfg(p.config);
+                      setAneBusy(true);
+                      void proveAneOzakiWasm(p.config).then((r) => {
+                        setAneResult(r);
+                        setAneBusy(false);
+                      });
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))', gap: 10 }}>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                  vector k
+                  <input
+                    type="number"
+                    min={1}
+                    max={4096}
+                    value={aneCfg.k}
+                    onChange={(e) => setAneCfg({ ...aneCfg, k: Number(e.target.value) || 1 })}
+                    className="hex-input"
+                    style={{ minHeight: 30, padding: '4px 8px' }}
+                  />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                  |x| max
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={aneCfg.maxAbs}
+                    onChange={(e) => setAneCfg({ ...aneCfg, maxAbs: Number(e.target.value) || 1 })}
+                    className="hex-input"
+                    style={{ minHeight: 30, padding: '4px 8px' }}
+                  />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                  radix B (2^b)
+                  <input
+                    type="number"
+                    min={2}
+                    max={64}
+                    value={aneCfg.radix}
+                    onChange={(e) => setAneCfg({ ...aneCfg, radix: Number(e.target.value) || 2 })}
+                    className="hex-input"
+                    style={{ minHeight: 30, padding: '4px 8px' }}
+                  />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                  slices S
+                  <input
+                    type="number"
+                    min={1}
+                    max={12}
+                    value={aneCfg.numSlices}
+                    onChange={(e) => setAneCfg({ ...aneCfg, numSlices: Number(e.target.value) || 1 })}
+                    className="hex-input"
+                    style={{ minHeight: 30, padding: '4px 8px' }}
+                  />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                  tile_k
+                  <input
+                    type="number"
+                    min={1}
+                    max={4096}
+                    value={aneCfg.tileK}
+                    onChange={(e) => setAneCfg({ ...aneCfg, tileK: Number(e.target.value) || 1 })}
+                    className="hex-input"
+                    style={{ minHeight: 30, padding: '4px 8px' }}
+                  />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                  modulus q
+                  <input
+                    type="number"
+                    min={0}
+                    value={aneCfg.modulus ?? 0}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setAneCfg({ ...aneCfg, modulus: v > 0 ? v : null });
+                    }}
+                    className="hex-input"
+                    style={{ minHeight: 30, padding: '4px 8px' }}
+                  />
+                </label>
+              </div>
+
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                <button
+                  className="btn"
+                  disabled={aneBusy}
+                  onClick={() => {
+                    setAneBusy(true);
+                    void proveAneOzakiWasm(aneCfg).then((r) => {
+                      setAneResult(r);
+                      setAneBusy(false);
+                    });
+                  }}
+                >
+                  {aneBusy ? 'solving qf_bv...' : 'prove exactness (z3-wasm)'}
+                </button>
+                <button
+                  className="btn btn-ghost"
+                  disabled={stickyBusy}
+                  onClick={() => {
+                    setStickyBusy(true);
+                    void synthesizeStickyCancellationWasm(3).then((r) => {
+                      setStickyResult(r);
+                      setStickyBusy(false);
+                    });
+                  }}
+                >
+                  prove sticky k=3 unsat
+                </button>
+                <button
+                  className="btn btn-ghost"
+                  disabled={stickyBusy}
+                  onClick={() => {
+                    setStickyBusy(true);
+                    void synthesizeStickyCancellationWasm(4).then((r) => {
+                      setStickyResult(r);
+                      setStickyBusy(false);
+                    });
+                  }}
+                >
+                  synthesize sticky k=4 (0 -&gt; +inf)
+                </button>
+                {aneResult?.smt2Certificate && (
+                  <button
+                    className="btn btn-ghost"
+                    onClick={() => {
+                      const blob = new Blob([aneResult.smt2Certificate!], { type: 'text/plain' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `ane_ozaki_k${aneCfg.k}_r${aneCfg.radix}_s${aneCfg.numSlices}.smt2`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                  >
+                    export .smt2
+                  </button>
+                )}
+              </div>
+
+              {aneResult && (
+                <div className="witness-line" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div>
+                    <strong>{aneResult.provedExact ? '[PROVED · UNSAT]' : `[! ${aneResult.status}]`}</strong>{' '}
+                    {aneResult.summary}
+                  </div>
+                  {aneResult.obligations.map((ob) => (
+                    <div key={ob.name} style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                      · {ob.name}: <code>{ob.status}</code> — {ob.detail}
+                    </div>
+                  ))}
+                  {aneResult.counterexample && (
+                    <div style={{ fontSize: 12 }}>
+                      witness: <code>{aneResult.counterexample.detail}</code>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {stickyResult && (
+                <div className="witness-line" style={{ fontSize: 12 }}>
+                  <strong>[{stickyResult.status}]</strong> {stickyResult.summary}
+                  {stickyResult.x && stickyResult.w && (
+                    <div style={{ marginTop: 4 }}>
+                      <code>x = [{stickyResult.x.join(', ')}]</code> · <code>w = [{stickyResult.w.join(', ')}]</code>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="pane">
+            <div className="pane-head">
+              <span className="pane-label">live apple m1 (h13 / t8103) hardware signature probes vs cpu fp16</span>
+              <span className="pane-stats">ml-kem k=256 q=3329 · 0/65,536 mismatches · 11.81ms (2.48x cpu)</span>
+            </div>
+            <div style={{ overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                <thead>
+                  <tr style={{ borderBottom: '1px solid var(--line)', textAlign: 'left', color: 'var(--ink-muted)' }}>
+                    <th style={{ padding: '8px 12px' }}>probe</th>
+                    <th style={{ padding: '8px 12px' }}>exact</th>
+                    <th style={{ padding: '8px 12px' }}>ane oracle</th>
+                    <th style={{ padding: '8px 12px' }}>cpu fp16</th>
+                    <th style={{ padding: '8px 12px' }}>live m1 h13</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {aneProbes.map((row) => (
+                    <tr key={row.id} style={{ borderBottom: '1px solid var(--line)' }} title={row.description}>
+                      <td style={{ padding: '7px 12px', fontFamily: 'var(--mono)' }}>{row.label}</td>
+                      <td style={{ padding: '7px 12px', fontFamily: 'var(--mono)' }}>{row.exactMath}</td>
+                      <td style={{ padding: '7px 12px', fontFamily: 'var(--mono)' }}>
+                        {row.aneOracleFloat} ({row.aneOracleU16})
+                      </td>
+                      <td style={{ padding: '7px 12px', fontFamily: 'var(--mono)', color: row.divergesFromCpu ? 'var(--ink-muted)' : undefined }}>
+                        {row.cpuFp16Float} ({row.cpuFp16U16})
+                      </td>
+                      <td style={{ padding: '7px 12px', fontFamily: 'var(--mono)' }}>{row.measuredM1H13}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </section>
       )}
 
