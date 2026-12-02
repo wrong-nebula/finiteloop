@@ -43,6 +43,7 @@ from verifier.ane_numerics_z3 import (
     m2_ane_ozaki_dot_concrete,
     ozaki_reconstruct_int,
     ozaki_slice_int,
+    prove_barrett_mod_ct_z3,
     prove_m2_ane_exact_integer_dot_z3,
     prove_m2_ane_ozaki_multislice_z3,
     prove_m2_integer_product_lemma_z3,
@@ -242,6 +243,64 @@ def test_ozaki_multislice_mlkem_q3329_prover_and_concrete_parity():
         assert r16["bit_exact"] is True and r16["mod_exact"] is True, r16
         r4 = m2_ane_ozaki_dot_concrete(xs, ws, radix=4, num_slices=6, tile_k=256, modulus=3329)
         assert r4["bit_exact"] is True and r4["mod_exact"] is True, r4
+
+
+def test_barrett_mod3329_ct_z3_bitwuzla_and_compiled_arm64_ct():
+    """Close the end-to-end ML-KEM formal proof chain: Barrett mod 3329 exactness + compiled ARM64 CT."""
+    # 1. Prove exactness across all 2.15B signed integers |x| <= 2^30 (covers ML-KEM max 708,837,376)
+    res = prove_barrett_mod_ct_z3(modulus=3329, mu=1321129871, shift=42, max_abs_x=1 << 30, return_smt2=True)
+    assert res["proved_exact"] is True, res
+    assert res["domain_cardinality"] == (2 * (1 << 30) + 1)
+
+    if shutil.which("bitwuzla") and res.get("smt2"):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "barrett3329_bv.smt2"
+            smt = res["smt2"]
+            p.write_text(smt if "(check-sat)" in smt else smt + "(check-sat)\n")
+            out = subprocess.run(["bitwuzla", str(p)], capture_output=True, text=True, check=True)
+            assert out.stdout.strip() == "unsat"
+
+    # 2. Negative test: corrupted Barrett multiplier (delta_mu ~ 10,000 > 2^(42-30)) must be refuted
+    bad = prove_barrett_mod_ct_z3(modulus=3329, mu=1321120000, shift=42, max_abs_x=1 << 30)
+    assert bad["proved_exact"] is False
+    assert bad["counterexample"] is not None
+
+    # 3. Compile `ozaki_mod3329_scalar_ct` with Clang -O3 (Mach-O on macOS, ELF64 on Linux)
+    #    and verify the emitted ARM64 machine code is 2-safety constant-time (zero branches / zero div)
+    from anc_opt.elf_rewriter import parse_elf_obj
+    from anc_opt.macho_rewriter import parse_macho_obj
+    from verifier.relational_ct import CTPolicy, prove_cfg_relational_ct_z3
+    from verifier.toolchain import find_clang
+
+    c_src = (
+        "#include <stdint.h>\n"
+        "uint16_t ozaki_mod3329_scalar_ct(int64_t x) {\n"
+        "    const int64_t q = 3329;\n"
+        "    const int64_t mu = 1321129871LL;\n"
+        "    int64_t quot = (x * mu) >> 42;\n"
+        "    int64_t r = x - quot * q;\n"
+        "    int64_t neg_mask = r >> 63;\n"
+        "    r += q & neg_mask;\n"
+        "    int64_t ge_mask = ~((r - q) >> 63);\n"
+        "    r -= q & ge_mask;\n"
+        "    neg_mask = r >> 63;\n"
+        "    r += q & neg_mask;\n"
+        "    return (uint16_t)r;\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        c_p = Path(td) / "barrett.c"
+        o_p = Path(td) / "barrett.o"
+        c_p.write_text(c_src)
+        target = "arm64-apple-darwin" if sys.platform == "darwin" else "aarch64-unknown-linux-gnu"
+        subprocess.run(
+            [find_clang(), f"--target={target}", "-ffreestanding", "-O3", "-c", str(c_p), "-o", str(o_p)],
+            check=True,
+        )
+        syms = parse_macho_obj(o_p) if sys.platform == "darwin" else parse_elf_obj(o_p)
+        sym = next(s for s in syms if "ozaki_mod3329_scalar_ct" in s.name)
+        ct = prove_cfg_relational_ct_z3(sym.raw, policy=CTPolicy.from_preset("abi_secret_all_args"), timeout_ms=5000)
+        assert ct["ct_proved"] is True, ct
 
 
 def test_ane_numerics_verifier_tcb_isolation():

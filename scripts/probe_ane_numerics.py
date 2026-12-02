@@ -36,6 +36,7 @@ from verifier.ane_numerics_z3 import (
     f32_to_fp16_u16,
     m2_ane_dot_concrete,
     ozaki_slice_int,
+    prove_barrett_mod_ct_z3,
     prove_m2_ane_ozaki_multislice_z3,
 )
 
@@ -448,6 +449,131 @@ def run_verified_mlkem_ozaki_ane(
     }
 
 
+def _negacyclic_toeplitz_matrix(a: np.ndarray) -> np.ndarray:
+    """Build exact 256x256 negacyclic Toeplitz matrix T(a) for ring multiplication in Z_q[X]/(X^256 + 1)."""
+    n = len(a)
+    idx = np.arange(n)
+    diff = idx[:, None] - idx[None, :]
+    sign = np.where(diff >= 0, 1, -1)
+    return sign * a[diff % n]
+
+
+def run_verified_mlkem_ring_mul_ane(
+    *,
+    batch_polys: int = 1024,
+    bench_iters: int = 10,
+) -> dict[str, Any]:
+    """Formally prove (Ozaki + Barrett mod 3329) and run batched ML-KEM-768 negacyclic ring
+    multiplication `a(X) * s_b(X) + e_b(X) mod (X^256 + 1, 3329)` live on Apple M1 ANE."""
+    import coremltools as ct
+
+    n = 256
+    q = 3329
+    radix = 16
+    num_slices = 3
+    tile_k = 32
+    num_tiles = n // tile_k  # 8
+
+    # 1. Close the ENTIRE formal proof chain: Ozaki ANE exactness + Barrett mod 3329 exactness!
+    oz_cert = prove_m2_ane_ozaki_multislice_z3(k=n, max_abs=1664, radix=radix, num_slices=num_slices, tile_k=tile_k, modulus=q)
+    bar_cert = prove_barrett_mod_ct_z3(modulus=q, mu=1321129871, shift=42, max_abs_x=1 << 30)
+    if not oz_cert.get("proved_exact") or not bar_cert.get("proved_exact"):
+        raise RuntimeError(f"Formal proof chain failed: oz={oz_cert}, bar={bar_cert}")
+
+    rng = np.random.default_rng(768)
+    # Public ring polynomial a(X) in centered [-1664, 1664], batch of secret polynomials s_b(X) & noise e_b(X)
+    a_poly = rng.integers(-1664, 1665, size=(n,), dtype=np.int64)
+    S_polys = rng.integers(-1664, 1665, size=(n, batch_polys), dtype=np.int64)
+    E_polys = rng.integers(-2, 3, size=(n, batch_polys), dtype=np.int64)  # ML-KEM-768 CBD eta=2 noise
+
+    # Build negacyclic Toeplitz matrix T(a): every entry stays in [-1664, +1664]!
+    T_a = _negacyclic_toeplitz_matrix(a_poly)  # (256, 256)
+
+    # Exact schoolbook negacyclic ring reference for first 8 polynomials + full matrix reference
+    ref_full = (T_a @ S_polys + E_polys) % q
+    for b in range(min(8, batch_polys)):
+        conv_full = np.convolve(a_poly, S_polys[:, b])
+        schoolbook = (conv_full[:n] - np.pad(conv_full[n:], (0, 1)) + E_polys[:, b]) % q
+        assert np.array_equal(schoolbook, ref_full[:, b]), f"Toeplitz mismatch on poly {b}"
+
+    # Run 4 row-blocks of 64 outputs x (H=16, W=16) = 256 batched polynomials (65,536 ring coefficients!)
+    side = int(round(batch_polys**0.5))
+    assert side * side == batch_polys, "batch_polys must be a perfect square (e.g., 256 = 16x16)"
+    S_slices = _slice_array_balanced(S_polys, radix, num_slices)  # (3, 256, batch_polys)
+    S_fp16 = [S_slices[s].reshape(1, n, side, side).astype(np.float16) for s in range(num_slices)]
+
+    T_slices = _slice_array_balanced(T_a, radix, num_slices)  # (3, 256, 256)
+    row_block = 64
+    num_blocks = n // row_block  # 4
+    models = []
+    ane_all_confirmed = True
+    conv_device = "unknown"
+    for blk in range(num_blocks):
+        r0, r1 = blk * row_block, (blk + 1) * row_block
+        W_blk = np.empty((num_tiles, num_slices, row_block, tile_k), dtype=np.float16)
+        for g in range(num_tiles):
+            for t in range(num_slices):
+                W_blk[g, t] = T_slices[t, r0:r1, g * tile_k : (g + 1) * tile_k].astype(np.float16)
+        ml_b, plan_b = _compile_conv1x1(
+            W_blk.reshape(num_tiles * num_slices * row_block, tile_k, 1, 1),
+            groups=num_tiles,
+            compute_unit=ct.ComputeUnit.CPU_AND_NE,
+            spatial=(side, side),
+        )
+        models.append(ml_b)
+        conv_device = plan_b["conv_device"]
+        ane_all_confirmed = ane_all_confirmed and bool(plan_b["ane_confirmed"])
+
+    neon_lib, _ = _load_neon_recombine_lib()
+    M_blk = row_block * batch_polys
+
+    # Warmup
+    for ml_b in models:
+        ml_b.predict({"x": S_fp16[0]})
+
+    t0 = time.perf_counter()
+    out_ring = np.empty((n, batch_polys), dtype=np.uint16)
+    for _ in range(bench_iters):
+        for blk, ml_b in enumerate(models):
+            r0, r1 = blk * row_block, (blk + 1) * row_block
+            acc = np.array(E_polys[r0:r1, :], dtype=np.int64, copy=True, order="C")
+            for s in range(num_slices):
+                y = next(iter(ml_b.predict({"x": S_fp16[s]}).values()))
+                if neon_lib is not None and y.dtype == np.float16 and y.flags["C_CONTIGUOUS"]:
+                    neon_lib.ozaki_recombine_slice_fp16_neon(y.ctypes.data, acc.ctypes.data, M_blk, s)
+                elif neon_lib is not None:
+                    y_c = y if (y.dtype == np.float32 and y.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(y, dtype=np.float32)
+                    neon_lib.ozaki_recombine_slice_fp32_neon(y_c.ctypes.data, acc.ctypes.data, M_blk, s)
+                else:
+                    yt = y.reshape(num_tiles, num_slices, row_block, batch_polys)
+                    ys = np.rint(yt.astype(np.float64)).astype(np.int64).sum(axis=0)
+                    for t in range(num_slices):
+                        acc += ys[t] * (radix ** (s + t))
+            if neon_lib is not None:
+                blk_out = np.empty((row_block, batch_polys), dtype=np.uint16)
+                neon_lib.ozaki_mod3329_ct(acc.ctypes.data, blk_out.ctypes.data, M_blk)
+                out_ring[r0:r1, :] = blk_out
+            else:
+                out_ring[r0:r1, :] = (acc % q).astype(np.uint16)
+    ring_ms = (time.perf_counter() - t0) * 1000.0 / bench_iters
+
+    mismatches = int(np.count_nonzero(out_ring.astype(np.int64) != ref_full))
+    total_coeffs = n * batch_polys
+    return {
+        "ring": "Z_3329[X]/(X^256 + 1)",
+        "ozaki_proved": bool(oz_cert["proved_exact"]),
+        "barrett_proved": bool(bar_cert["proved_exact"]),
+        "ane_confirmed": ane_all_confirmed,
+        "conv_device": conv_device,
+        "batch_polys": batch_polys,
+        "total_coeffs": total_coeffs,
+        "ring_mismatches": mismatches,
+        "bit_exact_pct": round(100.0 * (total_coeffs - mismatches) / total_coeffs, 4),
+        "total_ms": round(ring_ms, 3),
+        "us_per_ring_mul": round((ring_ms * 1000.0) / batch_polys, 2),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Live Apple Silicon ANE Numerics & Verified Ozaki ML-KEM Probe")
     parser.add_argument("--json", action="store_true", help="Print JSON output")
@@ -458,11 +584,13 @@ def main() -> int:
     hw = _detect_apple_silicon()
     sigs = run_signature_probes()
     mlkem = None if args.skip_mlkem else run_verified_mlkem_ozaki_ane(bench_iters=args.bench_iters)
+    ring_mul = None if args.skip_mlkem else run_verified_mlkem_ring_mul_ane(bench_iters=max(5, args.bench_iters // 2))
 
     report = {
         "hardware": hw,
         "signature_probes": sigs,
         "verified_mlkem_ozaki_ane": mlkem,
+        "verified_mlkem_ring_mul_ane": ring_mul,
     }
     if args.json:
         print(json.dumps(report, indent=2))
@@ -490,7 +618,20 @@ def main() -> int:
                 f"recomb={mlkem['recomb_ms']} ms = {mlkem['ane_total_ms']} ms total "
                 f"({mlkem['ane_effective_gmac_s']} eff GMAC/s, {mlkem['end_to_end_speedup_vs_cpu']}x vs NumPy int64 CPU {mlkem['cpu_int64_ms']} ms)"
             )
-    ok = sigs["all_probes_match_z3_model"] and (mlkem is None or (mlkem["exact_int_mismatches"] == 0 and mlkem["mod_q_mismatches"] == 0))
+        if ring_mul:
+            print(
+                f"\n=== VERIFIED ML-KEM-768 RING MULTIPLY ({ring_mul['ring']}) ON LIVE ANE ===\n"
+                f"  Proof chain: Ozaki={ring_mul['ozaki_proved']} + Barrett3329={ring_mul['barrett_proved']} | "
+                f"Device: {ring_mul['conv_device']} (ane_confirmed={ring_mul['ane_confirmed']})\n"
+                f"  Batch: {ring_mul['batch_polys']} negacyclic a(X)*s(X)+e(X) ring muls ({ring_mul['total_coeffs']:,} coeffs)\n"
+                f"  Exactness: {ring_mul['ring_mismatches']}/{ring_mul['total_coeffs']} mismatches ({ring_mul['bit_exact_pct']}% bit-exact)\n"
+                f"  Latency: {ring_mul['total_ms']} ms batch ({ring_mul['us_per_ring_mul']} us / polynomial ring multiply)"
+            )
+    ok = (
+        sigs["all_probes_match_z3_model"]
+        and (mlkem is None or (mlkem["exact_int_mismatches"] == 0 and mlkem["mod_q_mismatches"] == 0))
+        and (ring_mul is None or ring_mul["ring_mismatches"] == 0)
+    )
     return 0 if ok else 1
 
 

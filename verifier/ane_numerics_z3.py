@@ -1168,6 +1168,121 @@ def prove_m2_ane_ozaki_multislice_z3(
     }
 
 
+def prove_barrett_mod_ct_z3(
+    modulus: int = 3329,
+    mu: int = 1321129871,
+    shift: int = 42,
+    max_abs_x: int = 708_837_376,
+    *,
+    timeout_ms: int = 10000,
+    return_smt2: bool = False,
+) -> dict[str, Any]:
+    """Formally prove via a 2-lemma (`QF_LIA` + `QF_BV`) compositional proof that our
+    branchless constant-time Barrett reduction (`scripts/ozaki_recombine_neon.c::ozaki_mod3329_scalar_ct`)
+    is bit-exact equivalent to mathematical Euclidean `x mod modulus` for ALL signed integers
+    `|x| <= max_abs_x`.
+
+      - **Lemma A (`QF_LIA`)**: For all integers `|x| <= max_abs_x`, `|x * mu| < 2^63` (zero int64
+        overflow), and `quot = floor(x * mu / 2^shift)` (exact arithmetic right shift) guarantees
+        `r0 = x - quot * q` lies strictly in `[-q, 2*q - 1]`.
+      - **Lemma B (`QF_BV`)**: For all 64-bit signed bit-vectors `r0 in [-q, 2*q - 1]`, the exact
+        3 branchless bitwise mask steps (`r >> 63`, `q & mask`, `~((r - q) >> 63)`) produce
+        `0 <= r_out < q` with `r_out == r0 - delta_k * q` (preserving `x == (quot + delta_k)*q + r_out`),
+        which by uniqueness of Euclidean division proves `r_out == x mod q` across all `2*max_abs_x+1` inputs.
+    """
+    if modulus < 2 or shift < 1 or shift > 62 or max_abs_x < 0:
+        raise ValueError("Invalid Barrett parameters")
+
+    # Lemma A (QF_LIA): exact linear arithmetic range proof for `quot = floor(x * mu / 2^shift)`
+    s_lia = z3.SolverFor("QF_LIA")
+    s_lia.set("timeout", int(timeout_ms))
+    x_i = z3.Int("x")
+    quot_i = z3.Int("quot")
+    pow2 = 1 << shift
+    s_lia.add(x_i >= -max_abs_x, x_i <= max_abs_x)
+    # Exact mathematical definition of two's-complement arithmetic right shift `>> shift`:
+    #   quot = floor((x * mu) / 2^shift)  <=>  2^shift * quot <= x * mu < 2^shift * (quot + 1)
+    s_lia.add(pow2 * quot_i <= x_i * mu, x_i * mu < pow2 * (quot_i + 1))
+
+    r0_i = x_i - quot_i * modulus
+    no_mul_ovf = z3.And(x_i * mu >= -(1 << 63), x_i * mu <= (1 << 63) - 1)
+    r0_in_band = z3.And(r0_i >= -modulus, r0_i <= 2 * modulus - 1)
+    s_lia.add(z3.Not(z3.And(no_mul_ovf, r0_in_band)))
+
+    smt2_lia = "(set-logic QF_LIA)\n" + s_lia.to_smt2() + "\n" if return_smt2 else None
+    chk_lia = s_lia.check()
+    if chk_lia != z3.unsat:
+        ce = None
+        if chk_lia == z3.sat:
+            m = s_lia.model()
+            xv = m.eval(x_i, model_completion=True).as_long()
+            qv = m.eval(quot_i, model_completion=True).as_long()
+            ce = {"x": xv, "quot": qv, "r0": xv - qv * modulus}
+        return {
+            "proved_exact": False,
+            "status": f"barrett_range_lemma_{chk_lia}",
+            "modulus": modulus,
+            "mu": mu,
+            "shift": shift,
+            "max_abs_x": max_abs_x,
+            "counterexample": ce,
+            "smt2_lia": smt2_lia,
+        }
+
+    # Lemma B (QF_BV): bit-exact verification of the 3 branchless bitwise mask normalization steps
+    s_bv = z3.SolverFor("QF_BV")
+    s_bv.set("timeout", int(timeout_ms))
+    r0 = z3.BitVec("r0", 64)
+    q64 = z3.BitVecVal(modulus, 64)
+    s_bv.add(r0 >= z3.BitVecVal(-modulus, 64), r0 <= z3.BitVecVal(2 * modulus - 1, 64))
+
+    m1 = r0 >> z3.BitVecVal(63, 64)
+    r1 = r0 + (q64 & m1)
+    dk1 = z3.If(m1 != z3.BitVecVal(0, 64), z3.BitVecVal(-1, 64), z3.BitVecVal(0, 64))
+
+    m2 = ~((r1 - q64) >> z3.BitVecVal(63, 64))
+    r2 = r1 - (q64 & m2)
+    dk2 = z3.If(m2 != z3.BitVecVal(0, 64), dk1 + z3.BitVecVal(1, 64), dk1)
+
+    m3 = r2 >> z3.BitVecVal(63, 64)
+    r_out = r2 + (q64 & m3)
+    dk_tot = z3.If(m3 != z3.BitVecVal(0, 64), dk2 - z3.BitVecVal(1, 64), dk2)
+
+    # Prove: 0 <= r_out < q AND r_out + dk_tot * q == r0 (exact congruence mod q with |dk_tot| <= 2)
+    spec_bv = z3.And(
+        r_out >= z3.BitVecVal(0, 64),
+        r_out < q64,
+        r_out + dk_tot * q64 == r0,
+    )
+    s_bv.add(z3.Not(spec_bv))
+
+    smt2_bv = "(set-logic QF_BV)\n" + s_bv.to_smt2() + "\n" if return_smt2 else None
+    chk_bv = s_bv.check()
+    if chk_bv == z3.unsat:
+        return {
+            "proved_exact": True,
+            "status": "proved_barrett_mod_ct_exact",
+            "proof_method": "2_lemma_qflia_range_plus_qfbv_branchless_masks",
+            "modulus": modulus,
+            "mu": mu,
+            "shift": shift,
+            "max_abs_x": max_abs_x,
+            "domain_cardinality": 2 * max_abs_x + 1,
+            "smt2": smt2_bv,
+            "smt2_lia": smt2_lia,
+        }
+    return {
+        "proved_exact": False,
+        "status": f"barrett_mask_lemma_{chk_bv}",
+        "modulus": modulus,
+        "mu": mu,
+        "shift": shift,
+        "max_abs_x": max_abs_x,
+        "smt2": smt2_bv,
+        "smt2_lia": smt2_lia,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 6. Standalone TCB-Isolated CLI (`anc ane-check`)
 # ---------------------------------------------------------------------------

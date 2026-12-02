@@ -43,6 +43,7 @@ Three machine-checked `QF_BV` obligations (proved in **~94 ms** in Z3 and replay
 1. **Slicer Lemma (`smt2_slicer`):** For all `x ∈ [-1664, +1664]`, balanced base-16 slicing produces `d_0, d_1, d_2` with `|d_s| <= 8` and `d_0 + 16 d_1 + 256 d_2 == x`.
 2. **ANE Tile Exactness Lemma (`smt2_ane_tile`):** 3-lemma O(1) inductive `QF_BV` proof over full `m2_prod -> m2_accum -> m2_to_fp16` showing zero sticky overflow and bit-exact integer output for every length-32 tile dot product (`|d_s|, |d_t| <= 8`).
 3. **Int64 Recombination Safety (`smt2_recombination`):** Weighted accumulation across all `8` tiles × `9` slice pairs stays strictly inside signed 64-bit integer range (zero wraparound), preserving exact equality and reduction `mod 3329`.
+4. **Constant-Time Barrett Reduction (`prove_barrett_mod_ct_z3` + ARM64 2-safety CT):** 2-lemma (`QF_LIA` range + `QF_BV` branchless bitwise masks) proof certifies `ozaki_mod3329_scalar_ct` (`mu = 1321129871, shift = 42`) equals exact Euclidean `x mod 3329` across all **`2,147,483,649` signed integers `|x| <= 2^30`** in **43.6 ms** (Z3) + **34.4 ms** (Bitwuzla `unsat`), and its Clang `-O3` compiled 68B ARM64 machine code (`mul`/`asr`/`smaddl`/`csel`, zero branches, zero `sdiv`/`udiv`) passes `proved_relational_ct_2safety`.
 
 *(An untiled `radix = 4, slices = 6, tile_k = 256` preset `--preset mlkem-untiled` is also formally proved: `256 × 2 × 2 = 1024 <= 2048`.)*
 
@@ -62,6 +63,18 @@ Packing all `8` tiles (`groups = 8`, `Cin/group = 32`) × `3` weight slices into
 | **End-to-end ANE + NEON recomb + CT `mod 3329`** | **`11.81 ms` (`1.42 eff GMAC/s`)** |
 | NumPy `int64` CPU reference (`W @ X % 3329`) | `29.27 ms` |
 | **End-to-end speedup vs CPU** | **`2.48×` faster (100% bit-exact, formally proved)** |
+
+### 3. Batched ML-KEM-768 Negacyclic Polynomial Ring Multiply (`ℤ_3329[X]/(X^256 + 1)`)
+
+Encoding $a(X) \cdot s(X) + e(X) \pmod{X^{256} + 1, 3329}$ as a $256 \times 256$ negacyclic Toeplitz matrix $T(a)$ preserves the exact $[-1664, +1664]$ operand bound, so the same closed-loop Ozaki + Barrett theorem certifies the full ring multiplication:
+
+| Metric | Measured on Apple M1 (`H13`) |
+| --- | --- |
+| Formal proof chain | Ozaki (`unsat`) + Barrett `mod 3329` (`unsat`) + ARM64 2-safety CT (`proved`) |
+| `MLComputePlan` placement | `MLNeuralEngineComputeDevice` (`ane_confirmed = True`, all 4 blocks) |
+| Batch workload | **`1,024` negacyclic `a(X)·s(X) + e(X)` ring multiplies** (`262,144` coefficients, `67.1M` MACs) |
+| Ring coefficient mismatches vs exact schoolbook | **`0 / 262,144` (100.0% bit-exact)** |
+| End-to-end batch latency | **`62.18 ms`** (**`60.72 µs` / polynomial ring multiply**, `16,469` ring muls/sec) |
 
 ---
 

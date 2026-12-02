@@ -144,31 +144,34 @@ void ozaki_recombine_slice_fp32_neon(
 }
 
 /*
+ * Single-element constant-time branchless Euclidean `x mod 3329` (`uint16_t` in `[0, 3328]`).
+ * Formally proved bit-exact in Z3 + Bitwuzla (`verifier/ane_numerics_z3.py::prove_barrett_mod_ct_z3`)
+ * for all `|x| <= 708,837,376` (and up to `|x| <= 2^30`), with zero branches and zero `sdiv`/`udiv`.
+ */
+uint16_t ozaki_mod3329_scalar_ct(int64_t x) {
+    const int64_t q = 3329;
+    const int64_t mu = 1321129871LL; /* floor(2^42 / 3329) */
+    int64_t quot = (x * mu) >> 42;
+    int64_t r = x - quot * q;
+    int64_t neg_mask = r >> 63;
+    r += q & neg_mask;
+    int64_t ge_mask = ~((r - q) >> 63);
+    r -= q & ge_mask;
+    neg_mask = r >> 63;
+    r += q & neg_mask;
+    return (uint16_t)r;
+}
+
+/*
  * Constant-time branchless Euclidean `acc[i] mod 3329` into `out[i]` (`uint16_t` in `[0, 3328]`).
- * Exact for all `|acc[i]| <= 2^31` (ML-KEM max `|sum| = 256 * 1664^2 = 708,837,376 < 2^30`).
+ * Exact for all `|acc[i]| <= 2^30` (ML-KEM max `|sum| = 256 * 1664^2 = 708,837,376 < 2^30`).
  */
 void ozaki_mod3329_ct(
     const int64_t *__restrict acc,
     uint16_t *__restrict out,
     size_t M
 ) {
-    /*
-     * Magic Barrett multiplier for q = 3329:
-     *   floor(2^42 / 3329) = 1,321,129,871 (fits in 31 bits; exact for |x| < 2^30 with 1 correction step)
-     */
-    const int64_t q = 3329;
-    const int64_t mu = 1321129871LL;
     for (size_t i = 0; i < M; i++) {
-        int64_t x = acc[i];
-        int64_t quot = (x * mu) >> 42;
-        int64_t r = x - quot * q;
-        /* Branchless normalization into [0, 3328] */
-        int64_t neg_mask = r >> 63;
-        r += q & neg_mask;
-        int64_t ge_mask = ~((r - q) >> 63);
-        r -= q & ge_mask;
-        neg_mask = r >> 63;
-        r += q & neg_mask;
-        out[i] = (uint16_t)r;
+        out[i] = ozaki_mod3329_scalar_ct(acc[i]);
     }
 }
