@@ -13,4 +13,4 @@ for f in "$DIR"/*/*.smt2; do
     test "$BW_OUT" = "unsat"
   fi
 done
-echo "Verified $COUNT/5 SMT-LIB2 v2.6 certificates independently."
+echo "Verified $COUNT/$COUNT SMT-LIB2 v2.6 UNSAT certificates independently."

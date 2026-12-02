@@ -1,0 +1,172 @@
+Compiler: rustc 1.93.1 (01f6ddf75 2026-02-11)
+Flags: --edition=2021 --crate-type=lib -C opt-level=s -C panic=abort
+
+=== PASS #52 (BEFORE InstCombinePass) ===
+SimplifyCFGPass on ct_cmov_buf32 ***
+; Function Attrs: nounwind optsize
+define void @ct_cmov_buf32(ptr noundef captures(none) %0, ptr noundef readonly captures(none) %1, i64 noundef %2) unnamed_addr #0 {
+  %4 = and i64 %2, 1
+  %5 = sub nsw i64 0, %4
+  %6 = trunc nsw i64 %5 to i8
+  br label %7
+
+7:                                                ; preds = %11, %3
+  %8 = phi i64 [ 0, %3 ], [ %20, %11 ]
+  %9 = icmp samesign ult i64 %8, 32
+  br i1 %9, label %11, label %10
+
+10:                                               ; preds = %7
+  ret void
+
+11:                                               ; preds = %7
+  %12 = getelementptr inbounds nuw i8, ptr %0, i64 %8
+  %13 = load i8, ptr %12, align 1, !noundef !2
+  %14 = getelementptr inbounds nuw i8, ptr %1, i64 %8
+  %15 = load i8, ptr %14, align 1, !noundef !2
+  %16 = xor i8 %6, -1
+  %17 = and i8 %13, %16
+  %18 = and i8 %15, %6
+  %19 = or disjoint i8 %17, %18
+  store i8 %19, ptr %12, align 1
+  %20 = add nuw nsw i64 %8, 1
+  br label %7
+}
+;
+
+=== PASS #53 (AFTER InstCombinePass: mask -> select) ===
+InstCombinePass on ct_cmov_buf32 ***
+; Function Attrs: nounwind optsize
+define void @ct_cmov_buf32(ptr noundef captures(none) %0, ptr noundef readonly captures(none) %1, i64 noundef %2) unnamed_addr #0 {
+  %4 = trunc i64 %2 to i8
+  %5 = and i8 %4, 1
+  br label %6
+
+6:                                                ; preds = %10, %3
+  %7 = phi i64 [ 0, %3 ], [ %20, %10 ]
+  %8 = icmp samesign ult i64 %7, 32
+  br i1 %8, label %10, label %9
+
+9:                                                ; preds = %6
+  ret void
+
+10:                                               ; preds = %6
+  %11 = getelementptr inbounds nuw i8, ptr %0, i64 %7
+  %12 = load i8, ptr %11, align 1, !noundef !2
+  %13 = getelementptr inbounds nuw i8, ptr %1, i64 %7
+  %14 = load i8, ptr %13, align 1, !noundef !2
+  %15 = icmp eq i8 %5, 0
+  %16 = select i1 %15, i8 %12, i8 0
+  %17 = icmp eq i8 %5, 0
+  %18 = select i1 %17, i8 0, i8 %14
+  %19 = or disjoint i8 %16, %18
+  store i8 %19, ptr %11, align 1
+  %20 = add nuw nsw i64 %7, 1
+  br label %6
+}
+;
+
+=== PASS #180 (FINAL LLVM IR BEFORE ISEL: BOTH LOADS STILL UNCONDITIONAL!) ===
+Safe Stack instrumentation pass (safe-stack) ***
+; Function Attrs: nofree norecurse nosync nounwind optsize memory(argmem: readwrite)
+define void @ct_cmov_buf32(ptr noundef captures(none) %0, ptr noundef readonly captures(none) %1, i64 noundef %2) unnamed_addr #0 {
+  br label %5
+
+4:                                                ; preds = %5
+  ret void
+
+5:                                                ; preds = %3, %5
+  %6 = phi i64 [ 0, %3 ], [ %14, %5 ]
+  %7 = and i64 %2, 1
+  %8 = icmp eq i64 %7, 0
+  %9 = getelementptr i8, ptr %0, i64 %6
+  %10 = load i8, ptr %9, align 1, !noundef !2
+  %11 = getelementptr i8, ptr %1, i64 %6
+  %12 = load i8, ptr %11, align 1, !noundef !2
+  %13 = select i1 %8, i8 %10, i8 %12
+  store i8 %13, ptr %9, align 1
+  %14 = add nuw nsw i64 %6, 1
+  %15 = icmp eq i64 %14, 32
+  br i1 %15, label %4, label %5
+}
+#
+
+=== PASS #181 (AARCH64 ISEL: CSELXr + SINGLE LDRBBui SECRET-ADDRESS LEAK!) ===
+AArch64 Instruction Selection (aarch64-isel) ***:
+# Machine code for function ct_cmov_buf32: IsSSA, TracksLiveness
+Function Live Ins: $x0 in %2, $x1 in %3, $x2 in %4
+
+bb.0 (%ir-block.3):
+  successors: %bb.2(0x80000000); %bb.2(100.00%)
+  liveins: $x0, $x1, $x2
+  %4:gpr64 = COPY $x2
+  %3:gpr64 = COPY $x1
+  %2:gpr64 = COPY $x0
+  %6:gpr64all = COPY $xzr
+  %5:gpr64all = COPY %6:gpr64all
+  B %bb.2
+
+bb.1 (%ir-block.4):
+; predecessors: %bb.2
+
+  RET_ReallyLR
+
+bb.2 (%ir-block.5):
+; predecessors: %bb.0, %bb.2
+  successors: %bb.1(0x04000000), %bb.2(0x7c000000); %bb.1(3.12%), %bb.2(96.88%)
+
+  %0:gpr64common = PHI %5:gpr64all, %bb.0, %1:gpr64all, %bb.2
+  %7:gpr64common = ADDXrr %2:gpr64, %0:gpr64common
+  %8:gpr64 = ADDXrr %3:gpr64, %0:gpr64common
+  %9:gpr64 = ANDSXri %4:gpr64, 4096, implicit-def $nzcv
+  %10:gpr64common = CSELXr %7:gpr64common, killed %8:gpr64, 0, implicit $nzcv
+  %11:gpr32 = LDRBBui killed %10:gpr64common, 0 :: (load (s8))
+  STRBBui killed %11:gpr32, %7:gpr64common, 0 :: (store (s8) into %ir.9)
+  %12:gpr64sp = nuw nsw ADDXri %0:gpr64common, 1, 0
+  %1:gpr64all = COPY %12:gpr64sp
+  %13:gpr64 = SUBSXri %12:gpr64sp, 32, 0, implicit-def $nzcv
+  Bcc 0, %bb.1, implicit $nzcv
+  B %bb.2
+
+# End machine code for function ct_cmov_buf32.
+
+#
+
+=== STOCK OBJECT DISASSEMBLY ===
+
+/tmp/anc_rustc_bisect_gy7bagy5/orig_Os.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+       0: d2800008     	mov	x8, #0x0                ; =0
+       4: 8b080009     	add	x9, x0, x8
+       8: 8b08002a     	add	x10, x1, x8
+       c: f240005f     	tst	x2, #0x1
+      10: 9a8a012a     	csel	x10, x9, x10, eq
+      14: 3940014a     	ldrb	w10, [x10]
+      18: 3900012a     	strb	w10, [x9]
+      1c: 91000508     	add	x8, x8, #0x1
+      20: f100811f     	cmp	x8, #0x20
+      24: 54ffff01     	b.ne	0x4 <ltmp0+0x4>
+      28: d65f03c0     	ret
+
+=== REPAIRED CONSTANT-TIME DISASSEMBLY ===
+
+/tmp/anc_rustc_bisect_gy7bagy5/repaired.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+       0: d2800008     	mov	x8, #0x0                ; =0
+       4: 8b080009     	add	x9, x0, x8
+       8: 8b08002a     	add	x10, x1, x8
+       c: 3940012b     	ldrb	w11, [x9]
+      10: 3940014c     	ldrb	w12, [x10]
+      14: f240005f     	tst	x2, #0x1
+      18: 1a8c016b     	csel	w11, w11, w12, eq
+      1c: 3900012b     	strb	w11, [x9]
+      20: 91000508     	add	x8, x8, #0x1
+      24: f100811f     	cmp	x8, #0x20
+      28: 54fffee1     	b.ne	0x4 <ltmp0+0x4>
+      2c: d65f03c0     	ret
+

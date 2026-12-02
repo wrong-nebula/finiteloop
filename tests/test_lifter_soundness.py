@@ -215,6 +215,8 @@ def test_cleanroom_recheck_obj_isolation_and_tamper_detection(tmp_path: Path) ->
             str(orig_o),
             str(opt_o),
             "--require-ct",
+            "--alias-mode",
+            "disjoint",
             "--emit-smt2",
             str(smt_dir),
             "--json",
@@ -410,6 +412,8 @@ def test_elf64_aarch64_anccc_and_cleanroom_recheck(tmp_path: Path) -> None:
             str(orig_o),
             str(opt_o),
             "--require-ct",
+            "--alias-mode",
+            "disjoint",
             "--json",
         ]
         solvers = detect_available_solvers()

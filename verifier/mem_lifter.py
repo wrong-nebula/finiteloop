@@ -248,12 +248,26 @@ def _pmull_64x64(a: Any, b: Any) -> Any:
 
 
 def _expr_uses_secret(expr: Any, secret_x2: bool = False) -> bool:
-    """True if a Z3 expression references any secret `in_0..in_63` / `mem0` byte variable (or `x2` if `secret_x2=True`)."""
-    s = str(expr)
-    if re.search(r"\bin_\d+\b", s) or re.search(r"\bmem0\b", s):
-        return True
-    if secret_x2 and re.search(r"\bx2\b", s):
-        return True
+    """Exact non-truncating Z3 AST walk checking if `expr` references secret variables (`in_*`, `mem0`, or `x2`)."""
+    if not isinstance(expr, z3.ExprRef):
+        return False
+    seen: set[int] = set()
+    stack: list[Any] = [expr]
+    while stack:
+        node = stack.pop()
+        nid = node.get_id()
+        if nid in seen:
+            continue
+        seen.add(nid)
+        if z3.is_const(node) and node.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+            name = node.decl().name()
+            if name == "mem0" or (name.startswith("in_") and name[3:].isdigit()):
+                return True
+            if secret_x2 and name == "x2":
+                return True
+        else:
+            for ch in node.children():
+                stack.append(ch)
     return False
 
 
@@ -278,6 +292,8 @@ class _SymState:
     flat_write_bases: list[Any] = field(default_factory=list)
     path_conds: list[Any] = field(default_factory=list)
     bounds_conds: list[Any] = field(default_factory=list)
+    abi_conds: list[Any] = field(default_factory=list)
+    secret_x2: bool = False
     secret_branch: bool = False
     secret_mem_addr: bool = False
     touched_mem: bool = False
@@ -304,6 +320,8 @@ class _SymState:
             flat_write_bases=list(self.flat_write_bases),
             path_conds=list(self.path_conds),
             bounds_conds=list(self.bounds_conds),
+            abi_conds=list(self.abi_conds),
+            secret_x2=self.secret_x2,
             secret_branch=self.secret_branch,
             secret_mem_addr=self.secret_mem_addr,
             touched_mem=self.touched_mem,
@@ -342,7 +360,7 @@ def _read_byte(st: _SymState, addr: Any) -> Any:
         c = _try_const_int(addr)
         if c is not None and SP_BASE <= c < SP_TOP:
             return st.stack_bytes[c - SP_BASE]
-        if _expr_uses_secret(addr):
+        if _expr_uses_secret(addr, secret_x2=st.secret_x2):
             st.secret_mem_addr = True
         st.bounds_conds.append(_flat_in_bounds(addr, 1, st.flat_read_bases))
         return z3.Select(st.flat_mem, addr)
@@ -364,7 +382,7 @@ def _read_byte(st: _SymState, addr: Any) -> Any:
         st.bounds_conds.append(z3.BoolVal(False))
         return _bv(0, 8)
     # Symbolic address
-    if _expr_uses_secret(addr):
+    if _expr_uses_secret(addr, secret_x2=st.secret_x2):
         st.secret_mem_addr = True
     in_ok = z3.And(z3.UGE(addr, _bv(IN_BASE, 64)), z3.ULT(addr, _bv(IN_BASE + BUF_SIZE, 64)))
     out_ok = z3.And(z3.UGE(addr, _bv(OUT_BASE, 64)), z3.ULT(addr, _bv(OUT_BASE + BUF_SIZE, 64)))
@@ -404,7 +422,7 @@ def _load_le(st: _SymState, addr: Any, nbytes: int) -> Any:
         if c is not None and SP_BASE <= c and (c + nbytes) <= SP_TOP:
             bs = [st.stack_bytes[c - SP_BASE + i] for i in range(nbytes)]
             return bs[0] if nbytes == 1 else z3.Concat(*reversed(bs))
-        if _expr_uses_secret(addr):
+        if _expr_uses_secret(addr, secret_x2=st.secret_x2):
             st.secret_mem_addr = True
         st.bounds_conds.append(_flat_in_bounds(addr, nbytes, st.flat_read_bases))
         bs = [z3.Select(st.flat_mem, addr + _bv(i, 64)) for i in range(nbytes)]
@@ -420,7 +438,7 @@ def _load_le(st: _SymState, addr: Any, nbytes: int) -> Any:
             return _bv(0, nbytes * 8)
         bs = [_read_byte(st, _bv(c + i, 64)) for i in range(nbytes)]
         return bs[0] if nbytes == 1 else z3.Concat(*reversed(bs))
-    if _expr_uses_secret(addr):
+    if _expr_uses_secret(addr, secret_x2=st.secret_x2):
         st.secret_mem_addr = True
     in_ok = z3.And(z3.UGE(addr, _bv(IN_BASE, 64)), z3.ULE(addr, _bv(IN_BASE + BUF_SIZE - nbytes, 64)))
     out_ok = z3.And(z3.UGE(addr, _bv(OUT_BASE, 64)), z3.ULE(addr, _bv(OUT_BASE + BUF_SIZE - nbytes, 64)))
@@ -441,7 +459,7 @@ def _store_le(st: _SymState, addr: Any, val: Any, nbytes: int) -> None:
             for i in range(nbytes):
                 st.stack_bytes[c - SP_BASE + i] = z3.Extract(i * 8 + 7, i * 8, val)
             return
-        if _expr_uses_secret(addr):
+        if _expr_uses_secret(addr, secret_x2=st.secret_x2):
             st.secret_mem_addr = True
         st.bounds_conds.append(_flat_in_bounds(addr, nbytes, st.flat_write_bases))
         arr = st.flat_mem
@@ -472,7 +490,7 @@ def _store_le(st: _SymState, addr: Any, val: Any, nbytes: int) -> None:
             return
         st.bounds_conds.append(z3.BoolVal(False))
         return
-    if _expr_uses_secret(addr):
+    if _expr_uses_secret(addr, secret_x2=st.secret_x2):
         st.secret_mem_addr = True
     out_ok = z3.And(z3.UGE(addr, _bv(OUT_BASE, 64)), z3.ULE(addr, _bv(OUT_BASE + BUF_SIZE - nbytes, 64)))
     st.bounds_conds.append(out_ok)
@@ -534,6 +552,8 @@ def _parse_mem_operand(st: _SymState, ops: list[str], start_idx: int) -> tuple[A
     if len(inner) >= 3:
         mod = inner[2].strip().lower()
         parts = mod.split()
+        if parts[0] not in ("lsl", "uxtw", "sxtw", "sxtx"):
+            raise ValueError(f"Unsupported memory index modifier: `{mod}`")
         sh = _parse_imm(parts[1]) if len(parts) > 1 else 0
         if parts[0] == "sxtw":
             idx_val = z3.SignExt(32, z3.Extract(31, 0, idx_val))
@@ -564,9 +584,11 @@ def _eval_mem64_paths(
     flat_read_bases: list[Any] | None = None,
     flat_write_bases: list[Any] | None = None,
     base_preconds: list[Any] | None = None,
+    dis_override: list[tuple[int, str]] | None = None,
+    secret_x2: bool = False,
 ) -> dict[str, Any]:
     """Symbolically execute bounded-memory + bounded-loop ARM64 machine code."""
-    dis = disassemble_with_addrs(raw)
+    dis = dis_override if dis_override is not None else disassemble_with_addrs(raw)
     if not dis:
         raise ValueError("Failed to disassemble ARM64 bytes")
     addr_to_idx = {a: i for i, (a, _) in enumerate(dis)}
@@ -605,8 +627,8 @@ def _eval_mem64_paths(
 
     root_st = _SymState(
         pc=0,
-        x=init_x,
-        v=init_v,
+        x=list(init_x),
+        v=list(init_v),
         flag_n=fn0,
         flag_z=fz0,
         flag_c=fc0,
@@ -621,6 +643,7 @@ def _eval_mem64_paths(
         flat_mem=flat_mem_init,
         flat_read_bases=list(flat_read_bases) if flat_read_bases else [],
         flat_write_bases=list(flat_write_bases) if flat_write_bases else [],
+        secret_x2=secret_x2,
     )
 
     def get_x(st: _SymState, reg: int, bits: int) -> Any:
@@ -696,14 +719,18 @@ def _eval_mem64_paths(
             elif op == "ror":
                 s = sh % bits
                 v = z3.Concat(z3.Extract(s - 1, 0, v), z3.Extract(bits - 1, s, v)) if s else v
-            elif op == "uxtw":
-                v = z3.ZeroExt(bits - 32, z3.Extract(31, 0, v)) << _bv(sh, bits) if bits == 64 else v << _bv(sh, bits)
-            elif op == "sxtw":
-                v = z3.SignExt(bits - 32, z3.Extract(31, 0, v)) << _bv(sh, bits) if bits == 64 else v << _bv(sh, bits)
-            elif op == "uxtb":
-                v = z3.ZeroExt(bits - 8, z3.Extract(7, 0, v)) << _bv(sh, bits)
-            elif op == "uxth":
-                v = z3.ZeroExt(bits - 16, z3.Extract(15, 0, v)) << _bv(sh, bits)
+            elif op in ("uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"):
+                ew = {"b": 8, "h": 16, "w": 32, "x": 64}[op[-1]]
+                sub = z3.Extract(ew - 1, 0, v) if ew < v.size() else v
+                if ew < bits:
+                    ext = z3.ZeroExt(bits - ew, sub) if op.startswith("u") else z3.SignExt(bits - ew, sub)
+                elif ew > bits:
+                    ext = z3.Extract(bits - 1, 0, sub)
+                else:
+                    ext = sub
+                v = (ext << _bv(sh, bits)) if sh else ext
+            else:
+                raise ValueError(f"Unsupported shift/extend modifier in mem64: `{mod}`")
         return v
 
     def resolve_target(tok: str) -> int:
@@ -754,8 +781,17 @@ def _eval_mem64_paths(
                 st.pc += 1
                 continue
             if raw_mnem == "ret":
-                # Require balanced stack pointer upon return
-                st.bounds_conds.append(st.x[SP_REG] == _bv(SP_TOP, 64))
+                # Require balanced stack pointer AND preservation of AAPCS64/Darwin callee-saved state
+                # (`x18..x30` and low 64-bit `d8..d15` of `v8..v15`) upon return!
+                if not st.x[SP_REG].eq(init_x[SP_REG]):
+                    st.abi_conds.append(st.x[SP_REG] == init_x[SP_REG])
+                for r_cs in range(18, 31):
+                    if not st.x[r_cs].eq(init_x[r_cs]):
+                        st.abi_conds.append(st.x[r_cs] == init_x[r_cs])
+                for v_cs in range(8, 16):
+                    if not st.v[v_cs].eq(init_v[v_cs]):
+                        st.abi_conds.append(z3.Extract(63, 0, st.v[v_cs]) == z3.Extract(63, 0, init_v[v_cs]))
+                st.bounds_conds.append(st.x[SP_REG] == init_x[SP_REG])
                 finished.append(st)
                 break
 
@@ -790,7 +826,7 @@ def _eval_mem64_paths(
                     st.pc += 1
                     continue
 
-                if _expr_uses_secret(cond_s):
+                if _expr_uses_secret(cond_s, secret_x2=st.secret_x2):
                     st.secret_branch = True
 
                 # Check feasibility of taken vs fallthrough
@@ -1095,6 +1131,15 @@ def _eval_mem64_paths(
                 if mnem == "movi":
                     vd, _, _ = _parse_vreg(ops[0])
                     imm = _parse_imm(ops[1])
+                    if len(ops) >= 3:
+                        sh_tok = ops[2].strip().lower()
+                        if sh_tok.startswith("lsl"):
+                            imm <<= _parse_imm(sh_tok.split()[1])
+                        elif sh_tok.startswith("msl"):
+                            sh_m = _parse_imm(sh_tok.split()[1])
+                            imm = (imm << sh_m) | ((1 << sh_m) - 1)
+                        else:
+                            raise ValueError(f"Unsupported movi shift operand: `{ops[2]}`")
                     cnt, w = ARR_SPEC[arr]
                     st.v[vd] = _pack([_bv(imm, w) for _ in range(cnt)])
                     st.pc += 1
@@ -1237,8 +1282,14 @@ def _eval_mem64_paths(
                     vn, _, _ = _parse_vreg(ops[1])
                     vm, _, _ = _parse_vreg(ops[2])
                     idx_b = _parse_imm(ops[3])
-                    comb = _lanes(st.v[vn], 16, 8) + _lanes(st.v[vm], 16, 8)
-                    st.v[vd] = _pack(comb[idx_b:idx_b + 16])
+                    if arr == "8b":
+                        comb = _lanes(st.v[vn], 8, 8) + _lanes(st.v[vm], 8, 8)
+                        st.v[vd] = _pack(comb[idx_b:idx_b + 8])
+                    elif arr == "16b":
+                        comb = _lanes(st.v[vn], 16, 8) + _lanes(st.v[vm], 16, 8)
+                        st.v[vd] = _pack(comb[idx_b:idx_b + 16])
+                    else:
+                        raise NotImplementedError(f"Unsupported ext arrangement `{arr}` in `{insn}`")
                     st.pc += 1
                     continue
                 if mnem == "addp":
@@ -1281,15 +1332,17 @@ def _eval_mem64_paths(
                 if mnem in ("xtn", "xtn2"):
                     vd, _, _ = _parse_vreg(ops[0])
                     vn, _, _ = _parse_vreg(ops[1])
-                    cnt, dst_w = ARR_SPEC[arr]
-                    src_w = dst_w * 2
-                    src_cnt = 128 // src_w
-                    narrow = [z3.Extract(dst_w - 1, 0, x) for x in _lanes(st.v[vn], src_cnt, src_w)]
-                    if mnem == "xtn2":
-                        low_half = z3.Extract(63, 0, st.v[vd])
-                        st.v[vd] = z3.Concat(_pack(narrow), low_half)
+                    if mnem == "xtn":
+                        cnt, dst_w = ARR_SPEC[arr]
+                        narrow = [z3.Extract(dst_w - 1, 0, x) for x in _lanes(st.v[vn], cnt, dst_w * 2)]
+                        st.v[vd] = _pack(narrow)
                     else:
-                        st.v[vd] = z3.ZeroExt(64, _pack(narrow))
+                        cnt2, dst_w = ARR_SPEC[arr]
+                        half = cnt2 // 2
+                        narrow = [z3.Extract(dst_w - 1, 0, x) for x in _lanes(st.v[vn], half, dst_w * 2)]
+                        hi64 = z3.Concat(*reversed(narrow))
+                        low_half = z3.Extract(63, 0, st.v[vd])
+                        st.v[vd] = z3.Concat(hi64, low_half)
                     st.pc += 1
                     continue
                 raise NotImplementedError(f"Unsupported NEON insn: `{insn}`")
@@ -1825,14 +1878,14 @@ def _prove_mem64_partitions_z3(
                 "status": "bounded_unroll_truncated",
             }
 
-        # Bounds check
+        # Bounds & ABI callee-saved/SP preservation check
         s_bnd = z3.Solver()
         s_bnd.set("timeout", int(timeout_ms))
         if rlimit and rlimit > 0:
             s_bnd.set("rlimit", int(rlimit))
         bad_bnd = [
-            _smt_and([*p.path_conds, z3.Not(_smt_and(list(p.bounds_conds)))])
-            for p in res_c["paths"] if p.bounds_conds
+            _smt_and([*p.path_conds, z3.Not(_smt_and(list(p.bounds_conds) + list(p.abi_conds)))])
+            for p in res_c["paths"] if (p.bounds_conds or p.abi_conds)
         ]
         if bad_bnd:
             s_bnd.add(_smt_or(bad_bnd))
@@ -1996,14 +2049,14 @@ def _prove_mem64_symbolic_bases_z3(
             return z3.BoolVal(False)
         return items[0] if len(items) == 1 else z3.Or(*items)
 
-    # 1. Prove memory bounds safety for candidate across all aliasing layouts
+    # 1. Prove memory bounds & ABI callee-saved/SP preservation for candidate across all aliasing layouts
     s_bnd = z3.Solver()
     s_bnd.set("timeout", int(timeout_ms))
     if rlimit and rlimit > 0:
         s_bnd.set("rlimit", int(rlimit))
     bad_bnd_clauses = [
-        _smt_and([*p.path_conds, z3.Not(_smt_and(list(p.bounds_conds)))])
-        for p in res_c["paths"] if p.bounds_conds
+        _smt_and([*p.path_conds, z3.Not(_smt_and(list(p.bounds_conds) + list(p.abi_conds)))])
+        for p in res_c["paths"] if (p.bounds_conds or p.abi_conds)
     ]
     bounds_proved = True
     smt2_bounds: str | None = None
@@ -2190,15 +2243,16 @@ def prove_mem64_equiv_z3(
             return z3.BoolVal(False)
         return items[0] if len(items) == 1 else z3.Or(*items)
 
-    # 1. Prove memory bounds safety for candidate across all paths
+    # 1. Prove memory bounds & ABI callee-saved/SP preservation for candidate across all paths
     s_bnd = z3.Solver()
     s_bnd.set("timeout", int(timeout_ms))
     if rlimit and rlimit > 0:
         s_bnd.set("rlimit", int(rlimit))
     bad_bnd_clauses = []
     for p in res_c["paths"]:
-        if p.bounds_conds:
-            bad_bnd_clauses.append(_smt_and([*p.path_conds, z3.Not(_smt_and(list(p.bounds_conds)))]))
+        all_c = list(p.bounds_conds) + list(p.abi_conds)
+        if all_c:
+            bad_bnd_clauses.append(_smt_and([*p.path_conds, z3.Not(_smt_and(all_c))]))
     bounds_proved = True
     smt2_bounds: str | None = None
     if bad_bnd_clauses:
@@ -2320,9 +2374,32 @@ def prove_branched_scalar_equiv_z3(
     if res_b["truncated"] or res_c["truncated"] or not res_b["paths"] or not res_c["paths"]:
         return {"available": True, "proved_equiv": False, "status": "bounded_unroll_truncated"}
 
-    # Refuse if either side actually touched memory or left SP unbalanced
+    # Refuse if either side actually touched memory
     if any(p.touched_mem for p in res_b["paths"]) or any(p.touched_mem for p in res_c["paths"]):
         return {"available": True, "proved_equiv": False, "status": "unexpected_memory_access"}
+
+    # Prove AAPCS64/Darwin ABI callee-saved (`x18..x30`, `d8..d15`) and balanced `sp` preservation
+    abi_bad = []
+    for pc in res_c["paths"]:
+        all_abi = list(pc.bounds_conds) + list(pc.abi_conds)
+        if all_abi:
+            conj = all_abi[0] if len(all_abi) == 1 else z3.And(*all_abi)
+            terms = [*pc.path_conds, z3.Not(conj)]
+            abi_bad.append(terms[0] if len(terms) == 1 else z3.And(*terms))
+    if abi_bad:
+        s_abi = z3.Solver()
+        s_abi.set("timeout", int(timeout_ms))
+        if rlimit and rlimit > 0:
+            s_abi.set("rlimit", int(rlimit))
+        s_abi.add(abi_bad[0] if len(abi_bad) == 1 else z3.Or(*abi_bad))
+        chk_abi = s_abi.check()
+        if chk_abi != z3.unsat:
+            return {
+                "available": True,
+                "proved_equiv": False,
+                "rlimit": int(rlimit),
+                "status": "abi_callee_saved_or_sp_violation" if chk_abi == z3.sat else "abi_check_timeout",
+            }
 
     solver = z3.Solver()
     solver.set("timeout", int(timeout_ms))
@@ -2408,7 +2485,8 @@ def analyze_mem64_z3(
     try:
         res = _eval_mem64_paths(
             raw, in_bytes, out_init, x2_sym, x3_sym,
-            uninit_tag="audit", max_steps=max_steps, max_paths=max_paths, in_rw=in_rw, aux_bytes=aux_bytes,
+            uninit_tag="audit", max_steps=max_steps, max_paths=max_paths,
+            in_rw=in_rw, aux_bytes=aux_bytes, secret_x2=secret_x2,
         )
     except Exception as exc:
         return {

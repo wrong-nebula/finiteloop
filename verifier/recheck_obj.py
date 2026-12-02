@@ -699,6 +699,37 @@ def _recheck_symbol_regions(
                         if zres.get("proved_equiv"):
                             sese_diamonds_verified += 1
                     else:
+                        if require_ct:
+                            rct_mem = prove_region_relational_ct_z3(
+                                opt_slice,
+                                policy=CTPolicy.from_preset("abi_secret_mem"),
+                                dis=dis2[h_start:h_end],
+                                timeout_ms=timeout_ms,
+                            )
+                            if not rct_mem.get("ct_proved"):
+                                ct_ok = False
+                                ct_why = f"region_relational_ct_mem_failed:{rct_mem.get('status')}"
+                                errors.append(f"ct_static_failed:{ct_why}")
+                                break
+                            # Also reject any newly-introduced secret-scalar (`x2..x7`) memory-address/div leak!
+                            orig_ct_all = prove_region_relational_ct_z3(
+                                orig_slice,
+                                policy=CTPolicy.from_preset("abi_secret_all_args"),
+                                dis=dis1[h_start:h_end],
+                                timeout_ms=timeout_ms,
+                            )
+                            if orig_ct_all.get("ct_proved"):
+                                opt_ct_all = prove_region_relational_ct_z3(
+                                    opt_slice,
+                                    policy=CTPolicy.from_preset("abi_secret_all_args"),
+                                    dis=dis2[h_start:h_end],
+                                    timeout_ms=timeout_ms,
+                                )
+                                if not opt_ct_all.get("ct_proved"):
+                                    ct_ok = False
+                                    ct_why = f"region_relational_ct_args_regressed:{opt_ct_all.get('status')}"
+                                    errors.append(f"ct_static_failed:{ct_why}")
+                                    break
                         zres = prove_region_equiv_z3(
                             orig_slice,
                             opt_slice,
@@ -847,7 +878,7 @@ def recheck_object_pair(
     emit_smt2_dir: Path | str | None = None,
     secondary_solver: str = "auto",
     strict_cert: bool = False,
-    alias_mode: str = "disjoint",
+    alias_mode: str = "partitions",
 ) -> dict[str, Any]:
     """Clean-room re-verification of `(orig.o, opt.o)` Mach-O object equivalence."""
     if alias_mode not in VALID_ALIAS_MODES:
@@ -1154,8 +1185,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--alias-mode",
         choices=list(VALID_ALIAS_MODES),
-        default="disjoint",
-        help="Pointer aliasing regime for whole-symbol mem64 proofs (default: disjoint)",
+        default="partitions",
+        help="Pointer aliasing regime for whole-symbol mem64 proofs (default: partitions)",
     )
     ap.add_argument("--json", action="store_true", help="Emit strict JSON report on stdout")
     args = ap.parse_args(argv)

@@ -42,7 +42,7 @@ def get_assumptions_and_departures() -> dict[str, Any]:
         "what_is_formally_proved": [
             "Scalar `arm64-u64-reg`: bit-exact functional equivalence of `x0` (or `x0,x1` for u128 pairs) over all 2^384 `(x0..x5)` inputs, rejecting SP/WSP accesses, FEAT_MTE op1=0b011 encodings, and writes to Darwin platform/callee-saved/FP/LR registers (`x18..x30`).",
             "NEON `arm64-v128-reg` / `arm64-hfa4`: bit-exact equivalence over all 2^512 `(v0..v3)` inputs (with IEEE-754 qNaN payload canonicalization only where explicitly documented for FP lanes).",
-            "Bounded-memory `arm64-mem64-leaf`: memory-bounds safety (every load/store stays strictly within `in_buf[0..63]`, `out_buf[0..63]`, or bounded stack frame) AND bit-exact equivalence of `x0` and all 64 `out_buf` bytes (plus `in_buf` when `in_rw=True`) over all 2^512 buffer states under disjoint-buffer ABI.",
+            "Bounded-memory `arm64-mem64-leaf`: memory-bounds safety, AAPCS64/Darwin callee-saved (`x18..x30`, `d8..d15`) and stack-pointer preservation, AND bit-exact equivalence of `x0` and memory over all 2^512 buffer states (`recheck_obj.py` defaults to `alias_mode=partitions` covering exact aliasing `x0==x1` and disjoint layouts; `--alias-mode any` covers arbitrary partial byte-shifted overlaps; `--alias-mode disjoint` opts into restrict/disjoint-buffer ABI).",
             "Static architectural constant-time (`ct_static`): zero secret-dependent control-flow branches, zero secret-dependent load/store addresses, and zero variable-latency hardware division (`udiv`/`sdiv`/`fdiv`/`fsqrt`).",
         ],
         "explicit_departures_and_out_of_scope": [
