@@ -298,7 +298,7 @@ def _parse_branch_target(insn: str) -> tuple[str, int] | None:
     if not ops:
         return None
     last = ops[-1].strip()
-    m = re.match(r"^(0x[0-9a-fA-F]+|\d+)", last)
+    m = re.match(r"^#?(0x[0-9a-fA-F]+|\d+)", last)
     if not m:
         return None
     target = int(m.group(1), 0)
@@ -435,14 +435,13 @@ def _synthesize_cfg_csel_load_rewrite(
             va_idx, vb_idx = free_simds[0], free_simds[1]
             is_128 = rt.startswith("q")
             reg_pfx = "q" if is_128 else "d"
-            bsl_op = "bsl.16b" if is_128 else "bsl.8b"
-            dup_op = "dup.16b" if is_128 else "dup.8b"
-            # Unconditional dual SIMD load + branchless NEON bsl
+            arr = "16b" if is_128 else "8b"
+            # Unconditional dual SIMD load + branchless NEON bsl (universal ARM64 syntax)
             new_lines.append(f"csetm w{tmp_gpr}, {cc}")
-            new_lines.append(f"{dup_op} v{vt_idx}, w{tmp_gpr}")
+            new_lines.append(f"dup v{vt_idx}.{arr}, w{tmp_gpr}")
             new_lines.append(f"ldr {reg_pfx}{va_idx}, [{ptr_t}]")
             new_lines.append(f"ldr {reg_pfx}{vb_idx}, [{ptr_f}]")
-            new_lines.append(f"{bsl_op} v{vt_idx}, v{va_idx}, v{vb_idx}")
+            new_lines.append(f"bsl v{vt_idx}.{arr}, v{va_idx}.{arr}, v{vb_idx}.{arr}")
             if need_keep_ptr:
                 new_lines.append(f"csel {rd_ptr}, {ptr_t}, {ptr_f}, {cc}")
             replaced += 1
@@ -501,18 +500,18 @@ def _synthesize_nbyte_cmov_neon(n_bytes: int, pred: str) -> list[str]:
     off = 0
     rem = n_bytes
 
-    # 32-byte NEON ldp/bsl/stp chunks
+    # 32-byte NEON ldp/bsl/stp chunks (universal standard ARM64 NEON syntax)
     while rem >= 32:
         addr0 = "[x0]" if off == 0 else f"[x0, #{off}]"
         addr1 = "[x1]" if off == 0 else f"[x1, #{off}]"
         lines.extend(
             [
-                "dup.16b v4, w8",
+                "dup v4.16b, w8",
                 f"ldp q0, q1, {addr0}",
                 f"ldp q2, q3, {addr1}",
-                "bsl.16b v4, v2, v0",
-                "dup.16b v5, w8",
-                "bsl.16b v5, v3, v1",
+                "bsl v4.16b, v2.16b, v0.16b",
+                "dup v5.16b, w8",
+                "bsl v5.16b, v3.16b, v1.16b",
                 f"stp q4, q5, {addr0}",
             ]
         )
@@ -525,10 +524,10 @@ def _synthesize_nbyte_cmov_neon(n_bytes: int, pred: str) -> list[str]:
         addr1 = "[x1]" if off == 0 else f"[x1, #{off}]"
         lines.extend(
             [
-                "dup.16b v2, w8",
+                "dup v2.16b, w8",
                 f"ldr q0, {addr0}",
                 f"ldr q1, {addr1}",
-                "bsl.16b v2, v1, v0",
+                "bsl v2.16b, v1.16b, v0.16b",
                 f"str q2, {addr0}",
             ]
         )
@@ -601,7 +600,7 @@ def _synthesize_nbyte_cmov_scalar_loop(n_bytes: int, pred: str) -> list[str]:
 def _synthesize_nbyte_cswap_neon(n_bytes: int, pred: str) -> list[str]:
     """Synthesize branchless NEON+scalar CT in-place `cswap(a=x0, b=x1, cond=x2)` for `n_bytes` (multiple of 8)."""
     lines = _mask_setup_lines(pred)
-    lines.append("dup.16b v4, w8")
+    lines.append("dup v4.16b, w8")
     off = 0
     rem = n_bytes
 
@@ -612,14 +611,14 @@ def _synthesize_nbyte_cswap_neon(n_bytes: int, pred: str) -> list[str]:
             [
                 f"ldp q0, q1, {addr0}",
                 f"ldp q2, q3, {addr1}",
-                "eor.16b v5, v0, v2",
-                "and.16b v5, v5, v4",
-                "eor.16b v0, v0, v5",
-                "eor.16b v2, v2, v5",
-                "eor.16b v6, v1, v3",
-                "and.16b v6, v6, v4",
-                "eor.16b v1, v1, v6",
-                "eor.16b v3, v3, v6",
+                "eor v5.16b, v0.16b, v2.16b",
+                "and v5.16b, v5.16b, v4.16b",
+                "eor v0.16b, v0.16b, v5.16b",
+                "eor v2.16b, v2.16b, v5.16b",
+                "eor v6.16b, v1.16b, v3.16b",
+                "and v6.16b, v6.16b, v4.16b",
+                "eor v1.16b, v1.16b, v6.16b",
+                "eor v3.16b, v3.16b, v6.16b",
                 f"stp q0, q1, {addr0}",
                 f"stp q2, q3, {addr1}",
             ]
@@ -634,10 +633,10 @@ def _synthesize_nbyte_cswap_neon(n_bytes: int, pred: str) -> list[str]:
             [
                 f"ldr q0, {addr0}",
                 f"ldr q2, {addr1}",
-                "eor.16b v5, v0, v2",
-                "and.16b v5, v5, v4",
-                "eor.16b v0, v0, v5",
-                "eor.16b v2, v2, v5",
+                "eor v5.16b, v0.16b, v2.16b",
+                "and v5.16b, v5.16b, v4.16b",
+                "eor v0.16b, v0.16b, v5.16b",
+                "eor v2.16b, v2.16b, v5.16b",
                 f"str q0, {addr0}",
                 f"str q2, {addr1}",
             ]
@@ -836,6 +835,11 @@ def repair_csel_load_symbol(
         # Gate 0 (fast ~0.4ms): concrete M1 JIT pre-filter rejects non-matching shapes immediately
         # without spending Z3 time on mismatched buffer sizes / predicates / cmov-vs-cswap.
         if use_jit_prefilter:
+            # Guard against baseline probed under in_rw=False (no `in_hex` in expected_outputs)
+            # while candidate requires in_rw=True: a candidate that writes x0 cannot match a RO baseline.
+            has_in_hex = bool(expected_outputs) and all("in_hex" in e for e in expected_outputs)
+            if eff_in_rw and not has_in_hex:
+                continue
             jit_chk = ext_pool.verify_mem64(
                 cand_raw.hex(),
                 vecs,

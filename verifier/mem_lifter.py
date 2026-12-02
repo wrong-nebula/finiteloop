@@ -52,12 +52,37 @@ ARR_SPEC: dict[str, tuple[int, int]] = {
 }
 
 
+def _normalize_capstone_arm64(mnem: str, op_str: str) -> str:
+    """Normalize Capstone ARM64 syntax to canonical objdump form (`dup.16b v4, w8`, `b.ne 0x3c`)."""
+    m = mnem.strip().lower()
+    ops = op_str.strip()
+    if not ops:
+        return m
+    if m == "b" or m.startswith("b.") or m in ("cbz", "cbnz", "tbz", "tbnz"):
+        ops = re.sub(r"(^|,\s*)#(0x[0-9a-fA-F]+|-?\d+)\s*$", r"\1\2", ops)
+        return f"{m}\t{ops}"
+    if "." not in m and not m.startswith(("ld1", "st1", "ld2", "st2", "ld3", "st3", "ld4", "st4")):
+        m_arr = re.search(r"\bv\d+\.(16b|8b|8h|4h|4s|2s|2d|1d|b|h|s|d)(?=\[|,|\s|$)", ops, re.I)
+        if m_arr:
+            arr = m_arr.group(1).lower()
+            ops_clean = re.sub(
+                r"(\bv\d+)\.(?:16b|8b|8h|4h|4s|2s|2d|1d|b|h|s|d)(?=\[|,|\s|$)",
+                r"\1",
+                ops,
+                flags=re.I,
+            )
+            return f"{m}.{arr}\t{ops_clean}"
+    return f"{m}\t{ops}"
+
+
 @functools.lru_cache(maxsize=512)
 def _disassemble_with_addrs_cached(raw: bytes) -> tuple[tuple[int, str], ...]:
-    """Cached ARM64 disassembler via Apple `objdump`/`llvm-objdump` or `capstone` fallback (Linux/Colab)."""
-    clang_bin = find_clang_optional()
-    objdump_bin = find_objdump_optional()
-    if clang_bin and objdump_bin and Path(clang_bin).exists() and Path(objdump_bin).exists():
+    """Cached ARM64 disassembler via Apple `objdump`/`llvm-objdump` (macOS) or `capstone` (Linux/Colab)."""
+    import sys
+
+    clang_bin = find_clang_optional() if sys.platform == "darwin" else None
+    objdump_bin = find_objdump_optional() if sys.platform == "darwin" else None
+    if sys.platform == "darwin" and clang_bin and objdump_bin and Path(clang_bin).exists() and Path(objdump_bin).exists():
         with tempfile.TemporaryDirectory() as td:
             s_p = Path(td) / "fn.s"
             o_p = Path(td) / "fn.o"
@@ -86,7 +111,7 @@ def _disassemble_with_addrs_cached(raw: bytes) -> tuple[tuple[int, str], ...]:
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
     res_cs: list[tuple[int, str]] = []
     for insn in md.disasm(raw, 0):
-        txt = f"{insn.mnemonic}\t{insn.op_str}".strip() if insn.op_str else insn.mnemonic
+        txt = _normalize_capstone_arm64(insn.mnemonic, insn.op_str)
         res_cs.append((int(insn.address), txt))
     return tuple(res_cs)
 
