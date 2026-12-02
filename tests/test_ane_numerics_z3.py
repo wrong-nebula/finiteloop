@@ -40,9 +40,14 @@ from verifier.ane_numerics_z3 import (
     int_to_fp16_u16,
     m1_ane_dot_concrete,
     m2_ane_dot_concrete,
+    m2_ane_ozaki_dot_concrete,
+    ozaki_reconstruct_int,
+    ozaki_slice_int,
     prove_m2_ane_exact_integer_dot_z3,
+    prove_m2_ane_ozaki_multislice_z3,
     prove_m2_integer_product_lemma_z3,
     prove_m2_output_exactness_lemma_z3,
+    prove_ozaki_slicer_lemma_z3,
     z3_m2_ane_dot,
 )
 
@@ -168,6 +173,75 @@ def test_ozaki_boundary_counterexample_and_sticky_cancellation_synthesis():
     assert w4["exact_math_sum"] == 0
     assert math.isinf(w4["m2_ane_out"]) and w4["m2_ane_out"] > 0
     assert w4["m2_ane_u16"] == "0x7c00"
+
+
+def test_ozaki_multislice_mlkem_q3329_prover_and_concrete_parity():
+    import random
+
+    # 1. Prove ML-KEM (k=256, q=3329, centered |x|<=1664) tiled 4-bit Ozaki:
+    #    radix=16, num_slices=3, tile_k=32 -> hits exact 32*8*8 = 2048 boundary (9 slice pairs x 8 tiles)
+    res_tiled = prove_m2_ane_ozaki_multislice_z3(
+        k=256,
+        max_abs=1664,
+        radix=16,
+        num_slices=3,
+        tile_k=32,
+        modulus=3329,
+        return_smt2=True,
+    )
+    assert res_tiled["proved_exact"] is True, res_tiled
+    assert res_tiled["max_slice_tile_dot"] == 2048
+    assert res_tiled["num_tiles"] == 8
+    assert res_tiled["slice_pairs"] == 9
+    assert res_tiled["i64_recombination_proved"] is True
+
+    # 2. Prove ML-KEM (k=256, q=3329) untiled 2-bit Ozaki:
+    #    radix=4, num_slices=6, tile_k=256 -> 256*2*2 = 1024 <= 2048 (single-pass per slice pair!)
+    res_untiled = prove_m2_ane_ozaki_multislice_z3(
+        k=256,
+        max_abs=1664,
+        radix=4,
+        num_slices=6,
+        tile_k=256,
+        modulus=3329,
+        return_smt2=True,
+    )
+    assert res_untiled["proved_exact"] is True, res_untiled
+    assert res_untiled["max_slice_tile_dot"] == 1024
+    assert res_untiled["num_tiles"] == 1
+
+    # Independent Bitwuzla replay of all 3 SMT2 obligations if installed
+    if shutil.which("bitwuzla"):
+        with tempfile.TemporaryDirectory() as td:
+            for tag, smt in [
+                ("slicer", res_tiled["smt2_slicer"]),
+                ("ane_tile", res_tiled["smt2_ane_tile"]),
+                ("recomb", res_tiled["smt2_recombination"]),
+            ]:
+                assert smt
+                f = Path(td) / f"mlkem_{tag}.smt2"
+                f.write_text(smt if "(check-sat)" in smt else smt + "(check-sat)\n")
+                out = subprocess.run(["bitwuzla", str(f)], capture_output=True, text=True, check=True)
+                assert out.stdout.strip() == "unsat", f"Bitwuzla failed on {tag}: {out.stdout}"
+
+    # 3. Negative checks: insufficient slices must be refuted with a concrete counterexample
+    bad_slice = prove_ozaki_slicer_lemma_z3(max_abs=1664, radix=16, num_slices=2, max_digit=8)
+    assert bad_slice["proved"] is False
+    assert bad_slice["counterexample"] is not None
+
+    # 4. Concrete differential test over ML-KEM worst-case + random centered vectors mod 3329
+    rng = random.Random(3329)
+    for xs, ws in [
+        ([1664] * 256, [1664] * 256),
+        ([-1664 if i % 2 else 1664 for i in range(256)], [1664] * 256),
+        ([rng.randint(-1664, 1664) for _ in range(256)], [rng.randint(-1664, 1664) for _ in range(256)]),
+    ]:
+        for x in xs[:8]:
+            assert ozaki_reconstruct_int(ozaki_slice_int(x, 16, 3), 16) == x
+        r16 = m2_ane_ozaki_dot_concrete(xs, ws, radix=16, num_slices=3, tile_k=32, modulus=3329)
+        assert r16["bit_exact"] is True and r16["mod_exact"] is True, r16
+        r4 = m2_ane_ozaki_dot_concrete(xs, ws, radix=4, num_slices=6, tile_k=256, modulus=3329)
+        assert r4["bit_exact"] is True and r4["mod_exact"] is True, r4
 
 
 def test_ane_numerics_verifier_tcb_isolation():

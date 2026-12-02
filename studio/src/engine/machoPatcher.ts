@@ -10,7 +10,8 @@
  */
 
 import presetsRaw from '../data/presets.json';
-import { parseWordsHex } from './arm64Decoder';
+import { decodeArm64Word, parseWordsHex } from './arm64Decoder';
+import { auditArm64Static } from './ctAudit';
 import { patchMachOObject, type MachOSymbol, type ParsedMachO } from './macho';
 import { proveArm64Equivalence, type ProofAbi } from './z3Prover';
 
@@ -103,6 +104,33 @@ const PATCH_TEMPLATES: PatchTemplate[] = [
         ),
       ]
     : []),
+  mkTemplate(
+    'ct_cmov32_neon_bsl_bit0',
+    'Branchless NEON bsl.16b cmov32 CT repair (40B)',
+    'mem64',
+    true,
+    true,
+    '12000048 4b0803e8 4e010d04 ad400400 ad400c22 6e601c44 4e010d05 6e611c65 ad001404 d65f03c0',
+    /cmov.*32|cond_copy|select.*32|conditional_assign/i,
+  ),
+  mkTemplate(
+    'ct_cmov32_neon_bsl_nz',
+    'Branchless NEON bsl.16b cmov32 (nz pred) CT repair (40B)',
+    'mem64',
+    true,
+    true,
+    'f100005f 5a9f03e8 4e010d04 ad400400 ad400c22 6e601c44 4e010d05 6e611c65 ad001404 d65f03c0',
+    /cmov.*32|cond_copy|select.*32|conditional_assign/i,
+  ),
+  mkTemplate(
+    'ct_cmov16_neon_bsl_bit0',
+    'Branchless NEON bsl.16b cmov16 CT repair (32B)',
+    'mem64',
+    true,
+    true,
+    '12000048 4b0803e8 4e010d02 3dc00000 3dc00021 6e601c22 3d800002 d65f03c0',
+    /cmov.*16|select.*16/i,
+  ),
   mkTemplate(
     'ct_secp256k1_scalar_cmov_neon',
     'Branchless NEON bsl.16b scalar_cmov, 0 spills (40B)',
@@ -269,13 +297,17 @@ export async function autoPatchMachOWithZ3(
     if (!isPureLeaf(sym)) continue;
     scanned++;
 
-    // Pick eligible templates that fit in the symbol slot and improve size or remove branches
+    // Pick eligible templates that fit in the symbol slot and improve size or remove branches / csel->ldr leaks
     const symHasBranch = hasAnyBranch(sym);
+    const symAudit = auditArm64Static(sym.words.map((w, i) => decodeArm64Word(w, i * 4)));
+    const symHasSecretAddr = symAudit.lines.some((ln) => ln.badges.includes('SECRET-ADDR'));
+    const symNeedsCtRepair = symHasBranch || symHasSecretAddr;
     const candidates = PATCH_TEMPLATES.filter((tpl) => {
       if (tpl.bytes > sym.allocatedSize) return false;
-      if (tpl.bytes >= sym.size && !symHasBranch) return false;
-      // Fast filter: only test templates whose name hint matches OR small leaf symbols (<= 160B)
+      if (tpl.bytes >= sym.size && !symNeedsCtRepair) return false;
+      // Fast filter: match name hint, CT-leaking symbol, or small leaf symbols (<= 160B)
       if (tpl.nameHint && tpl.nameHint.test(sym.name)) return true;
+      if (symHasSecretAddr && tpl.secretX2 && tpl.inRw) return true;
       return sym.size <= 160 && !tpl.inRw;
     });
 
@@ -290,9 +322,10 @@ export async function autoPatchMachOWithZ3(
         x2IsBuf: tpl.x2IsBuf,
       });
 
+      const candidateLeaks = res.secretBranches.filter((b) => b.side === 'candidate');
       if (
         res.status === 'PROVED' &&
-        res.secretBranches.length === 0 &&
+        candidateLeaks.length === 0 &&
         res.candidateSpBalanced
       ) {
         const saved = sym.size - tpl.bytes;

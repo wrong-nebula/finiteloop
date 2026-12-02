@@ -550,6 +550,7 @@ def capabilities_payload() -> dict[str, Any]:
             "cryptogate": "Track 2 CryptoGate 3-layer constant-time cryptographic CI gate (`audit`, `repair`, `suite` + SHA-256 CT certificates)",
             "opt": "Drop-in ARM64 Mach-O `.o` binary-rewriting superoptimizer & CT hardener (`anc-opt` / `CC=./anc-cc` + SHA-256 proof manifest)",
             "verify-obj-equiv": "Clean-room standalone subprocess re-checker (`verifier/recheck_obj.py`) for `(orig.o, opt.o)` + SMT-LIB2 export & dual-solver replay",
+            "ane-check": "TCB-isolated Z3 QF_BV Apple Silicon ANE fixed-point MAC & multi-slice Ozaki exactness prover (`verifier/ane_numerics_z3.py`)",
         },
         "assumptions_and_departures": _get_trust_boundary(),
     }
@@ -598,6 +599,11 @@ def main() -> None:
         # Hard TCB split: run clean-room re-checker in a completely fresh isolated subprocess
         recheck_script = ROOT / "verifier" / "recheck_obj.py"
         p = subprocess.run([sys.executable, str(recheck_script), *sys.argv[2:]])
+        sys.exit(p.returncode)
+    if len(sys.argv) >= 2 and sys.argv[1] == "ane-check":
+        # Hard TCB split: run standalone ANE numerics QF_BV verifier in an isolated subprocess
+        ane_script = ROOT / "verifier" / "ane_numerics_z3.py"
+        p = subprocess.run([sys.executable, str(ane_script), *sys.argv[2:]])
         sys.exit(p.returncode)
     if len(sys.argv) >= 2 and sys.argv[1] == "cryptogate":
         from cryptogate.cli import main as cg_main

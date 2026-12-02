@@ -9,6 +9,8 @@
  *      and every counterexample input reproduces the exact mismatch on native Apple Silicon M1.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { proveArm64Equivalence } from './z3Prover.js';
 
 const RET = 0xd65f03c0;
@@ -306,6 +308,207 @@ for (const tc of EXTRA_ABI_CASES) {
         expectCandidateLeaks: tc.expectCandidateLeaks,
         gotCandidateLeaks: candLeaks,
       });
+      failures++;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Optional Object-File (Mach-O & ELF64) Parser, Patcher, CT Audit & DoS Tests
+// ---------------------------------------------------------------------------
+const hereDir = path.dirname(new URL(import.meta.url).pathname);
+const machoModPath = path.join(hereDir, 'macho.js');
+const ctAuditModPath = path.join(hereDir, 'ctAudit.js');
+const decoderModPath = path.join(hereDir, 'arm64Decoder.js');
+
+if (fs.existsSync(machoModPath) && fs.existsSync(ctAuditModPath) && fs.existsSync(decoderModPath)) {
+  const { parseObjectFile, patchObjectFile } = await import('./macho.js');
+  const { auditArm64Static } = await import('./ctAudit.js');
+  const { decodeArm64Word } = await import('./arm64Decoder.js');
+
+  const samplesDir = process.env.STUDIO_SAMPLES_DIR || path.resolve(process.cwd(), 'studio/public/samples');
+
+  // 4a. Real Linux ELF64 sample parsing (`monocypher_linux_arm64_O2.o`)
+  const monoElfPath = path.join(samplesDir, 'monocypher_linux_arm64_O2.o');
+  if (fs.existsSync(monoElfPath)) {
+    checked++;
+    const buf = fs.readFileSync(monoElfPath);
+    const parsed = parseObjectFile(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength), 'monocypher_linux_arm64_O2.o');
+    if (parsed.format !== 'elf64' || parsed.symbols.length < 10) {
+      errors.push({ name: 'elf64_parse_monocypher', format: parsed.format, syms: parsed.symbols.length });
+      failures++;
+    }
+  }
+
+  // 4b. Real Linux ELF64 `csel -> ldr` CT leak sample: parse -> audit -> patch -> re-parse -> Z3-Wasm PROVED!
+  const elfCselPath = path.join(samplesDir, 'elf64_csel_ldr_O2.o');
+  if (fs.existsSync(elfCselPath)) {
+    checked++;
+    const buf = fs.readFileSync(elfCselPath);
+    const parsed = parseObjectFile(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength), 'elf64_csel_ldr_O2.o');
+    const cmov32 = parsed.symbols.find((s) => s.name === 'elf_ct_cmov32');
+    const cand32 = [
+      0x12000048, 0x4b0803e8, 0x4e010d04, 0xad400400, 0xad400c22,
+      0x6e601c44, 0x4e010d05, 0x6e611c65, 0xad001404, 0xd65f03c0,
+    ];
+    if (!cmov32 || parsed.format !== 'elf64') {
+      errors.push({ name: 'elf64_csel_ldr_parse_and_patch', reason: 'missing elf_ct_cmov32' });
+      failures++;
+    } else {
+      const audBefore = auditArm64Static(cmov32.words.map((w, i) => decodeArm64Word(w, i * 4)));
+      const hasLeakBadge = audBefore.lines.some((ln) => ln.badges.includes('SECRET-ADDR') || ln.badges.includes('SECRET-BRANCH'));
+      const patchedRaw = patchObjectFile(parsed, [{ symbolName: 'elf_ct_cmov32', newWords: cand32 }]);
+      const reparsed = parseObjectFile(
+        patchedRaw.buffer.slice(patchedRaw.byteOffset, patchedRaw.byteOffset + patchedRaw.byteLength),
+        'elf64_csel_ldr_O2.opt.o',
+      );
+      const patchedSym = reparsed.symbols.find((s) => s.name === 'elf_ct_cmov32');
+      const eq = await proveArm64Equivalence({
+        baselineWords: cmov32.words,
+        candidateWords: patchedSym ? patchedSym.words : [],
+        abi: 'mem64',
+        inRw: true,
+        secretX2: true,
+        x2IsBuf: false,
+      });
+      const candLeaks = (eq.secretBranches || []).filter((b) => b.side === 'candidate').length;
+      if (!hasLeakBadge || !patchedSym || eq.status !== 'PROVED' || candLeaks !== 0) {
+        errors.push({
+          name: 'elf64_csel_ldr_parse_and_patch',
+          hasLeakBadge,
+          eqStatus: eq.status,
+          candLeaks,
+        });
+        failures++;
+      }
+    }
+  }
+
+  // 4c. Real Mach-O sample parsing (`secp256k1_O2.o`)
+  const secpPath = path.join(samplesDir, 'secp256k1_O2.o');
+  if (fs.existsSync(secpPath)) {
+    checked++;
+    const buf = fs.readFileSync(secpPath);
+    const parsed = parseObjectFile(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength), 'secp256k1_O2.o');
+    if (parsed.format !== 'macho' || parsed.symbols.length < 1) {
+      errors.push({ name: 'macho_parse_secp256k1', format: parsed.format, syms: parsed.symbols.length });
+      failures++;
+    }
+  }
+
+  // 4d. Malformed Mach-O & ELF64 DoS/bounds hardening tests (must throw cleanly in < 50ms, never hang)
+  const malformedCases = [
+    {
+      name: 'malformed_macho_ncmds_overflow_cmdsize0',
+      make: () => {
+        const b = new Uint8Array(40);
+        const dv = new DataView(b.buffer);
+        dv.setUint32(0, 0xfeedfacf, true);
+        dv.setUint32(4, 0x0100000c, true);
+        dv.setUint32(16, 0xffffffff, true); // ncmds
+        dv.setUint32(20, 8, true);          // sizeofcmds
+        dv.setUint32(32, 0x19, true);       // LC_SEGMENT_64
+        dv.setUint32(36, 0, true);          // cmdsize = 0 (classic infinite loop trigger)
+        return b;
+      },
+    },
+    {
+      name: 'malformed_macho_nsects_overflow',
+      make: () => {
+        const b = new Uint8Array(112);
+        const dv = new DataView(b.buffer);
+        dv.setUint32(0, 0xfeedfacf, true);
+        dv.setUint32(4, 0x0100000c, true);
+        dv.setUint32(16, 1, true);
+        dv.setUint32(20, 80, true);
+        dv.setUint32(32, 0x19, true);
+        dv.setUint32(36, 80, true);
+        dv.setUint32(32 + 64, 0xffff, true); // nsects huge
+        return b;
+      },
+    },
+    {
+      name: 'malformed_elf64_shoff_oob',
+      make: () => {
+        const b = new Uint8Array(64);
+        const dv = new DataView(b.buffer);
+        dv.setUint32(0, 0x464c457f, true);
+        b[4] = 2; b[5] = 1;
+        dv.setUint16(16, 1, true);   // ET_REL
+        dv.setUint16(18, 183, true); // EM_AARCH64
+        dv.setBigUint64(40, 0x100000n, true);
+        dv.setUint16(58, 64, true);
+        dv.setUint16(60, 4, true);
+        return b;
+      },
+    },
+    {
+      name: 'malformed_elf64_sh_size_u64_max',
+      make: () => {
+        const b = new Uint8Array(64 + 64 * 2);
+        const dv = new DataView(b.buffer);
+        dv.setUint32(0, 0x464c457f, true);
+        b[4] = 2; b[5] = 1;
+        dv.setUint16(16, 1, true);
+        dv.setUint16(18, 183, true);
+        dv.setBigUint64(40, 64n, true);
+        dv.setUint16(58, 64, true);
+        dv.setUint16(60, 2, true);
+        dv.setUint16(62, 1, true);
+        // Section 1: SHT_PROGBITS | SHF_EXECINSTR with sh_size = u64_max
+        const s1 = 128;
+        dv.setUint32(s1 + 4, 1, true);
+        dv.setBigUint64(s1 + 8, 4n, true);
+        dv.setBigUint64(s1 + 24, 64n, true);
+        dv.setBigUint64(s1 + 32, 0xffffffffffffffffn, true);
+        return b;
+      },
+    },
+    {
+      name: 'malformed_elf64_symtab_shlink_oob',
+      make: () => {
+        const b = new Uint8Array(64 + 64 * 3);
+        const dv = new DataView(b.buffer);
+        dv.setUint32(0, 0x464c457f, true);
+        b[4] = 2; b[5] = 1;
+        dv.setUint16(16, 1, true);
+        dv.setUint16(18, 183, true);
+        dv.setBigUint64(40, 64n, true);
+        dv.setUint16(58, 64, true);
+        dv.setUint16(60, 3, true);
+        dv.setUint16(62, 0, true);
+        // Section 1: valid tiny .text
+        const s1 = 128;
+        dv.setUint32(s1 + 4, 1, true);
+        dv.setBigUint64(s1 + 8, 4n, true);
+        dv.setBigUint64(s1 + 24, 0n, true);
+        dv.setBigUint64(s1 + 32, 4n, true);
+        // Section 2: SHT_SYMTAB with out-of-bounds sh_link = 99
+        const s2 = 192;
+        dv.setUint32(s2 + 4, 2, true);
+        dv.setUint32(s2 + 40, 99, true);
+        return b;
+      },
+    },
+    {
+      name: 'malformed_truncated_header',
+      make: () => new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1]),
+    },
+  ];
+
+  for (const mc of malformedCases) {
+    checked++;
+    const raw = mc.make();
+    const t0 = performance.now();
+    let threw = false;
+    try {
+      parseObjectFile(raw.buffer, `${mc.name}.o`);
+    } catch {
+      threw = true;
+    }
+    const dt = performance.now() - t0;
+    if (!threw || dt > 100) {
+      errors.push({ name: mc.name, threw, elapsedMs: dt });
       failures++;
     }
   }

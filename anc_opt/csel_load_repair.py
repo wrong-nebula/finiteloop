@@ -740,6 +740,36 @@ def _synthesize_nbyte_cmov_compact_flag_loop(n_bytes: int, pred: str, *, word_u6
     ]
 
 
+def _synthesize_nbyte_cswap_compact_u64_loop(n_bytes: int, pred: str) -> list[str]:
+    """Compact 56-byte (14-instruction) arbitrary-`N` (multiple of 8) branchless CT `cswap` loop.
+
+    Fits inside tight `-O3` / `-Os` `cswap` slots (e.g., `rustc -C opt-level=3` 88B Curve25519
+    5-limb `fe_cswap40` -> 56B, `-36.4%`) where unrolled NEON `cswap` (100B) exceeds slot size.
+    """
+    if pred == "bit0":
+        mask_lines = ["and x8, x2, #0x1", "neg x8, x8"]
+    elif pred == "nz":
+        mask_lines = ["cmp x2, #0x0", "csetm x8, ne"]
+    else:
+        mask_lines = ["cmp w2, #0x0", "csetm x8, ne"]
+    return [
+        *mask_lines,
+        f"mov x9, #{n_bytes}",
+        "1:",
+        "sub x9, x9, #8",
+        "ldr x10, [x0, x9]",
+        "ldr x11, [x1, x9]",
+        "eor x12, x10, x11",
+        "and x12, x12, x8",
+        "eor x10, x10, x12",
+        "eor x11, x11, x12",
+        "str x10, [x0, x9]",
+        "str x11, [x1, x9]",
+        "cbnz x9, 1b",
+        "ret",
+    ]
+
+
 @functools.lru_cache(maxsize=64)
 def _get_ct_candidates_for_length(n_bytes: int, is_cswap: bool) -> tuple[tuple[str, bytes, bool], ...]:
     """Lazily assemble and cache CT candidates for `(n_bytes, is_cswap)`."""
@@ -749,6 +779,11 @@ def _get_ct_candidates_for_length(n_bytes: int, is_cswap: bool) -> tuple[tuple[s
             raw = _assemble_arm64(_synthesize_nbyte_cswap_neon(n_bytes, pred))
             if raw is not None:
                 out.append((f"ct_cswap{n_bytes}_neon_{pred}", raw, True))
+        if n_bytes % 8 == 0:
+            for pred in ("bit0", "nz", "wnz"):
+                raw_l = _assemble_arm64(_synthesize_nbyte_cswap_compact_u64_loop(n_bytes, pred))
+                if raw_l is not None:
+                    out.append((f"ct_cswap{n_bytes}_u64_loop_{pred}", raw_l, True))
     else:
         for pred in ("bit0", "nz", "wnz", "bit0_inv"):
             raw = _assemble_arm64(_synthesize_nbyte_cmov_neon(n_bytes, pred))

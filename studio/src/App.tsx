@@ -51,6 +51,7 @@ const PRESETS = presetsRaw as Preset[];
 const SAMPLE_OBJECTS = [
   { id: 'monocypher', label: 'monocypher_O2.o', url: './samples/monocypher_O2.o' },
   { id: 'monocypher_elf', label: 'monocypher_linux_arm64_O2.o', url: './samples/monocypher_linux_arm64_O2.o' },
+  { id: 'elf64_csel_ldr', label: 'elf64_csel_ldr_O2.o', url: './samples/elf64_csel_ldr_O2.o' },
   { id: 'secp256k1', label: 'secp256k1_O2.o', url: './samples/secp256k1_O2.o' },
   { id: 'tweetnacl', label: 'tweetnacl_O2.o', url: './samples/tweetnacl_O2.o' },
   { id: 'tinyaes', label: 'tinyaes_O2.o', url: './samples/tinyaes_O2.o' },

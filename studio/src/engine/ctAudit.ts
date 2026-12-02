@@ -66,14 +66,21 @@ export function auditArm64Static(insns: DecodedInsn[]): StaticAuditSummary {
       idx > 0 &&
       (m === 'ldrb' || m === 'ldrh' || m === 'ldr' || m === 'ldrsb' || m === 'ldrsh' || m === 'ldrsw')
     ) {
-      const prev = insns[idx - 1];
-      if (prev.mnemonic.toLowerCase() === 'csel') {
-        const dstReg = prev.operands.toLowerCase().split(',')[0]?.trim();
-        if (dstReg && /^x\d+$/.test(dstReg) && (ops.includes(`[${dstReg}]`) || ops.includes(`[${dstReg},`))) {
-          tableLoads++;
-          badges.push('SECRET-ADDR');
-          severity = 'critical';
-          tooltip = 'Branchless secret-address load (`csel` pointer -> `ldr`): LLVM SimplifySelectOps hoists loads into pointer select, leaking choice through cache/DIT timing.';
+      for (let back = 1; back <= 3 && idx - back >= 0; back++) {
+        const prev = insns[idx - back];
+        const pm = prev.mnemonic.toLowerCase();
+        const prevDst = prev.operands.toLowerCase().split(',')[0]?.trim();
+        if (pm === 'csel') {
+          if (prevDst && /^x\d+$/.test(prevDst) && (ops.includes(`[${prevDst}]`) || ops.includes(`[${prevDst},`))) {
+            tableLoads++;
+            badges.push('SECRET-ADDR');
+            severity = 'critical';
+            tooltip = 'Branchless secret-address load (`csel` pointer -> `ldr`): LLVM SimplifySelectOps hoists loads into pointer select, leaking choice through cache/DIT timing.';
+            break;
+          }
+        } else if (prevDst && /^x\d+$/.test(prevDst) && (ops.includes(`[${prevDst}]`) || ops.includes(`[${prevDst},`))) {
+          // Base pointer register was redefined by a non-csel instruction before the load
+          break;
         }
       }
     }

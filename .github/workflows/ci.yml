@@ -85,7 +85,7 @@ jobs:
           pytest -q tests/test_anc.py tests/test_alias_aware_mem_lifter.py tests/test_loop_induction_and_regions.py
 
   studio-build-and-soundness:
-    name: Studio Build & Z3-Wasm Soundness (33 cases)
+    name: Studio Build & Z3-Wasm Soundness (42 cases)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -97,21 +97,23 @@ jobs:
         run: |
           npm ci
           npm run build
-      - name: Run 31-case Node + Z3-Wasm soundness harness
+      - name: Run 42-case Node + Z3-Wasm + ELF64/Mach-O soundness harness
         run: |
           python3 - <<'PY'
-          import subprocess, tempfile
+          import os, subprocess, tempfile
           from pathlib import Path
           with tempfile.TemporaryDirectory() as td:
               td_p = Path(td)
-              subprocess.run([
-                  "npx", "--prefix", "studio", "esbuild",
-                  "studio/src/engine/z3Prover.ts",
-                  "--bundle", "--platform=node", "--format=esm",
-                  "--external:z3-solver",
-                  "--outfile=" + str(td_p / "z3Prover.js"),
-              ], check=True)
+              for mod in ("z3Prover", "macho", "ctAudit", "arm64Decoder"):
+                  subprocess.run([
+                      "npx", "--prefix", "studio", "esbuild",
+                      f"studio/src/engine/{mod}.ts",
+                      "--bundle", "--platform=node", "--format=esm",
+                      "--external:z3-solver",
+                      "--outfile=" + str(td_p / f"{mod}.js"),
+                  ], check=True)
               (td_p / "node_modules").symlink_to(Path("studio/node_modules").resolve())
               (td_p / "check.mjs").write_text(Path("eval/check_studio_soundness.mjs").read_text())
-              subprocess.run(["node", str(td_p / "check.mjs")], check=True)
+              env = {**os.environ, "STUDIO_SAMPLES_DIR": str(Path("studio/public/samples").resolve())}
+              subprocess.run(["node", str(td_p / "check.mjs")], env=env, check=True)
           PY

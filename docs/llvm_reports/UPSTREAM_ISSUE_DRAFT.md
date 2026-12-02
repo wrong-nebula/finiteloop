@@ -17,11 +17,11 @@
 
 ## Summary
 
-Compiling textbook constant-time conditional-move / conditional-swap idioms (`dst[i] ^= mask & (dst[i] ^ src[i])` and `(dst[i] & ~mask) | (src[i] & mask)`) on **AArch64** with **both Apple Clang 16 and `rustc 1.93.1`** breaks constant-time execution across **all standard release optimization levels (`-O2`, `-O3`, `-Os`)**:
+Compiling textbook constant-time conditional-move / conditional-swap idioms (`dst[i] ^= mask & (dst[i] ^ src[i])` and `(dst[i] & ~mask) | (src[i] & mask)`) — across **32-byte ML-KEM buffers, 40-byte Curve25519 5×`u64` limbs, and 48-byte P-384 6×`u64` limbs** — on **AArch64** with **Apple Clang 16 (`arm64-apple-darwin`), Linux Clang 18 (`aarch64-unknown-linux-gnu`), and `rustc 1.93.1`** breaks constant-time execution across **all standard release optimization levels (`-O2`, `-O3`, `-Os`)**:
 
-1. **At `-O2` (both Clang and `rustc`)**: LLVM emits **branchless** 128-bit NEON secret-address loads (`csel x10, x0, x1, eq; ldr q0, [x10]` and `csel x8, x8, x9, eq; ldr q1, [x8]`). Because the emitted code contains **zero conditional branches**, it evades branch-only CT scanners and LLVM-IR CT passes (both 128-bit loads are still unconditional in the final IR pass before `aarch64-isel`). On Apple M1 with `PSTATE.DIT=1` enabled, `dudect` measures a statistically significant timing leak (**Welch's `t = +5.62`**, `+1.95 ns` delta).
-2. **At `-Os` (both Clang and `rustc`)**: `DAGCombiner::SimplifySelectOps` hoists the scalar byte/word load into a pointer select (`csel x10, x9, x10, eq; ldrb w10, [x10]`).
-3. **At `-O3` (default `cargo build --release`, and Clang `-O3`)**: `SimpleLoopUnswitchPass` lifts the loop-invariant secret `select` condition out of the loop and lowers it to an early-exit branch (`tbz w2, #0x0, ...`), skipping the entire buffer when `choice == 0` (**Welch's `t = +22.46`** on Apple M1 even with `PSTATE.DIT=1`). Clang `-O3` also inserts `tbz w2, #0x0` into 256-bit 4-limb `cswap` (`openssl_ct_cswap_u64x4`).
+1. **At `-O2` (Clang 16/18 and `rustc 1.93.1`)**: LLVM emits **branchless** 128-bit NEON secret-address loads (`csel x10, x0, x1, eq; ldr q0, [x10]` and `csel x8, x8, x9, eq; ldr q1, [x8]`, or interleaved `csel`/`csel`/`ldr`/`ldr` on Linux Clang 18). Because the emitted code contains **zero conditional branches**, it evades branch-only CT scanners and LLVM-IR CT passes (both 128-bit loads are still unconditional in the final IR pass before `aarch64-isel`). On Apple M1 with `PSTATE.DIT=1` enabled, `dudect` measures a statistically significant timing leak (**Welch's `t = +5.62`**, `+1.95 ns` delta).
+2. **At `-Os` (Clang 16/18 and `rustc 1.93.1`)**: `DAGCombiner::SimplifySelectOps` hoists the scalar byte/word load into a pointer select (`csel x10, x9, x10, eq; [add x8, x8, #1;] ldrb w10, [x10]`).
+3. **At `-O3` (default `cargo build --release`, and Clang 16/18 `-O3`)**: `SimpleLoopUnswitchPass` lifts the loop-invariant secret `select` condition out of the loop and lowers it to an early-exit branch (`tbz w2, #0x0, ...`), skipping the entire buffer when `choice == 0` (**Welch's `t = +22.46`** on Apple M1 even with `PSTATE.DIT=1`). Both Clang `-O3` and `rustc -C opt-level=3` also insert `tbz w2, #0x0` into multi-limb `uint64_t` `cswap` (`openssl_bn_cswap256`, `curve25519_fe_cswap40`).
 
 ---
 
@@ -86,10 +86,26 @@ stp     q0, q1, [x0]
 ret
 ```
 
-### `-O3` (`rustc 1.93.1 -C opt-level=3` / Apple Clang `-O3`, 264 bytes)
+### `-O3` (`rustc 1.93.1 -C opt-level=3` / Apple Clang 16 / Linux Clang 18 `-O3`, 264 bytes)
 
 ```asm
 tbz     w2, #0x0, 0x104      ; <-- early-exit branch on secret `choice`!
+```
+
+### `-Os` (Linux Clang 18 `--target=aarch64-unknown-linux-gnu -Os`, 44 bytes)
+
+```asm
+mov     x8, xzr
+add     x9, x0, x8
+add     x10, x1, x8
+tst     x2, #1
+csel    x10, x9, x10, eq     ; <-- pointer depends on secret `choice`!
+add     x8, x8, #1           ; <-- scheduled between csel and ldrb
+ldrb    w10, [x10]           ; <-- secret-dependent load address
+cmp     x8, #0x20
+strb    w10, [x9]
+b.ne    0x4
+ret
 ```
 
 ---
