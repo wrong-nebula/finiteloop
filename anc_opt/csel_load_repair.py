@@ -852,12 +852,15 @@ def repair_csel_load_symbol(
             seen_raw.add(raw)
             candidates.append((name, raw, in_rw))
 
-    # Prioritize matching structural shape (`is_cswap` first, then inferred lengths)
-    for n in candidate_lengths:
-        for name, raw, c_in_rw in _get_ct_candidates_for_length(n, is_cswap=is_cswap):
-            if len(raw) <= eff_slot and raw not in seen_raw:
-                seen_raw.add(raw)
-                candidates.append((name, raw, c_in_rw))
+    # Prioritize matching structural shape (`is_cswap` first), then fall back to `not is_cswap`
+    # so a conservative `_looks_like_cswap` heuristic hit (e.g., pointer-difference `sub x9, x1, x0`
+    # in Clang 18 `-Os`) can never suppress a valid compact `cmov` repair.
+    for shape_cswap in (is_cswap, not is_cswap):
+        for n in candidate_lengths:
+            for name, raw, c_in_rw in _get_ct_candidates_for_length(n, is_cswap=shape_cswap):
+                if len(raw) <= eff_slot and raw not in seen_raw:
+                    seen_raw.add(raw)
+                    candidates.append((name, raw, c_in_rw))
 
     # Fast 0.4ms M1 concrete JIT pre-filter when caller supplies `ext_pool` + `expected_outputs`
     use_jit_prefilter = (

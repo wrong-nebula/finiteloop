@@ -173,9 +173,10 @@ void elf_ct_cswap32(uint64_t *a, uint64_t *b, uint64_t cond) {
             assert rc["verdict"] == "VERIFIED_EQUIV", f"ELF64 recheck failed at {opt_flag}: {rc}"
             assert rc["object_format"] == "elf64"
         else:
+            dis_diag = {s.name: disassemble_with_addrs(s.raw) for s in parse_elf_obj(o_in)}
             assert m["summary"]["ct_leaks_repaired"] >= len(leaks_before), (
                 f"expected all {len(leaks_before)} leaking ELF64 symbols repaired at {opt_flag}: "
-                f"leaks_before={leaks_before}, syms={m['symbols']}"
+                f"leaks_before={leaks_before}, syms={m['symbols']}, dis={dis_diag}"
             )
             if m["summary"]["patched_symbols"] > 0:
                 rc = recheck_object_pair(str(o_in), str(o_out), require_ct=True, alias_mode="partitions")
