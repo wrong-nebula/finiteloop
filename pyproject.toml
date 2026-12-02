@@ -19,7 +19,7 @@ mlx = [
     "mlx-lm>=0.20",
 ]
 mcp = [
-    "mcp>=1.0",
+    "mcp>=1.0,<2",
 ]
 server = [
     "fastapi>=0.110",

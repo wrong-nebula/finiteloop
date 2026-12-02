@@ -45,7 +45,10 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from mcp.server.fastmcp import FastMCP  # noqa: E402
+try:
+    from mcp.server.fastmcp import FastMCP  # noqa: E402
+except ImportError:
+    from mcp.server.mcpserver import MCPServer as FastMCP  # noqa: E402
 
 from autoresearch.prepare_eval import decode_candidate_bytes, format_prompt  # noqa: E402
 from mlx_compiler.anc_cli import (  # noqa: E402
