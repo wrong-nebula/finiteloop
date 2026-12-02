@@ -269,13 +269,20 @@ function parseElf64Object(buffer: ArrayBuffer, filename = 'dropped.o'): ParsedMa
     throw new Error(`Expected AArch64 ELF64 (EM_AARCH64=183), got e_machine=${eMachine}.`);
   }
 
-  const eShoff = Number(view.getBigUint64(40, true));
+  const eShoffRaw = view.getBigUint64(40, true);
   const eShentsize = view.getUint16(58, true);
   const eShnum = view.getUint16(60, true);
   const eShstrndx = view.getUint16(62, true);
-  if (eShoff === 0 || eShnum === 0 || eShentsize < 64 || eShoff + eShentsize * eShnum > bytes.length) {
+  if (
+    eShoffRaw === 0n ||
+    eShoffRaw > BigInt(bytes.length) ||
+    eShnum === 0 ||
+    eShentsize < 64 ||
+    eShoffRaw + BigInt(eShentsize) * BigInt(eShnum) > BigInt(bytes.length)
+  ) {
     throw new Error('ELF64 object has invalid or missing section header table.');
   }
+  const eShoff = Number(eShoffRaw);
 
   interface ElfSec {
     idx: number;
@@ -290,6 +297,9 @@ function parseElf64Object(buffer: ArrayBuffer, filename = 'dropped.o'): ParsedMa
     shEntsize: number;
   }
 
+  const fileLenBig = BigInt(bytes.length);
+  const safeU64Bound = (v: bigint): number => (v > fileLenBig ? bytes.length + 1 : Number(v));
+
   const sections: ElfSec[] = [];
   for (let i = 0; i < eShnum; i++) {
     const off = eShoff + i * eShentsize;
@@ -299,16 +309,19 @@ function parseElf64Object(buffer: ArrayBuffer, filename = 'dropped.o'): ParsedMa
       name: '',
       shType: view.getUint32(off + 4, true),
       shFlags: view.getBigUint64(off + 8, true),
-      shOffset: Number(view.getBigUint64(off + 24, true)),
-      shSize: Number(view.getBigUint64(off + 32, true)),
+      shOffset: safeU64Bound(view.getBigUint64(off + 24, true)),
+      shSize: safeU64Bound(view.getBigUint64(off + 32, true)),
       shLink: view.getUint32(off + 40, true),
       shInfo: view.getUint32(off + 44, true),
-      shEntsize: Number(view.getBigUint64(off + 56, true)),
+      shEntsize: safeU64Bound(view.getBigUint64(off + 56, true)),
     });
   }
 
   if (eShstrndx < sections.length) {
     const shstr = sections[eShstrndx];
+    if (shstr.shOffset > bytes.length || shstr.shSize > bytes.length - shstr.shOffset) {
+      throw new Error('ELF64 shstrtab section exceeds file bounds.');
+    }
     for (const sec of sections) {
       if (sec.shName < shstr.shSize) {
         sec.name = readCString(bytes, shstr.shOffset + sec.shName, shstr.shSize - sec.shName);
@@ -321,6 +334,9 @@ function parseElf64Object(buffer: ArrayBuffer, filename = 'dropped.o'): ParsedMa
   let firstTextOff = -1;
   for (const sec of sections) {
     if (sec.shType === SHT_PROGBITS && (sec.shFlags & SHF_EXECINSTR) !== 0n && sec.shSize > 0) {
+      if (sec.shOffset > bytes.length || sec.shSize > bytes.length - sec.shOffset) {
+        throw new Error(`ELF64 executable section ${sec.idx} exceeds file bounds.`);
+      }
       execSecs.set(sec.idx, sec);
       totalExecSize += sec.shSize;
       if (firstTextOff < 0 || sec.name === '.text') {
@@ -336,7 +352,11 @@ function parseElf64Object(buffer: ArrayBuffer, filename = 'dropped.o'): ParsedMa
   let relocTotal = 0;
   for (const sec of sections) {
     if ((sec.shType === SHT_RELA || sec.shType === SHT_REL) && execSecs.has(sec.shInfo)) {
-      const entSize = sec.shEntsize || (sec.shType === SHT_RELA ? 24 : 16);
+      const minEnt = sec.shType === SHT_RELA ? 24 : 16;
+      const entSize = sec.shEntsize || minEnt;
+      if (entSize < minEnt || sec.shOffset > bytes.length || sec.shSize > bytes.length - sec.shOffset) {
+        throw new Error(`ELF64 relocation section ${sec.idx} is malformed or out of bounds.`);
+      }
       const count = Math.floor(sec.shSize / entSize);
       const list = relocsBySec.get(sec.shInfo) ?? [];
       for (let i = 0; i < count; i++) {
@@ -355,7 +375,13 @@ function parseElf64Object(buffer: ArrayBuffer, filename = 'dropped.o'): ParsedMa
     throw new Error('ELF64 object contains no SHT_SYMTAB symbol table.');
   }
   const strtab = sections[symtab.shLink];
+  if (strtab.shOffset > bytes.length || strtab.shSize > bytes.length - strtab.shOffset) {
+    throw new Error('ELF64 string table exceeds file bounds.');
+  }
   const symEntSize = symtab.shEntsize || 24;
+  if (symEntSize < 24 || symtab.shOffset > bytes.length || symtab.shSize > bytes.length - symtab.shOffset) {
+    throw new Error('ELF64 symbol table is malformed or out of bounds.');
+  }
   const nsyms = Math.floor(symtab.shSize / symEntSize);
 
   const symsBySec = new Map<number, { name: string; offset: number; stSize: number; bind: number }[]>();

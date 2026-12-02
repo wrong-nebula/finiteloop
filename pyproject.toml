@@ -27,6 +27,7 @@ server = [
     "pydantic>=2.6",
 ]
 train = [
+    "pyarrow>=15.0",
     "torch>=2.2",
     "transformers>=4.40",
     "datasets>=2.18",

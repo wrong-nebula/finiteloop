@@ -79,7 +79,7 @@ def parse_elf_obj(obj_path: Path | str) -> list[ObjSymbol]:
         raise ValueError(f"Expected AArch64 ELF object (EM_AARCH64=183, got {e_machine}): {obj_path}")
     if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64:
         return []
-    if e_shoff + e_shnum * e_shentsize > len(data):
+    if e_shoff > len(data) or e_shnum * e_shentsize > len(data) - e_shoff:
         raise ValueError(f"Truncated ELF section header table in {obj_path}")
 
     sections: list[dict[str, int]] = []
@@ -129,9 +129,10 @@ def parse_elf_obj(obj_path: Path | str) -> list[ObjSymbol]:
         target = s["info"]
         if target not in relocs_by_sect:
             continue
-        entsize = s["entsize"] or (24 if s["type"] == SHT_RELA else 16)
-        if entsize < 16 or s["offset"] + s["size"] > len(data):
-            continue
+        min_ent = 24 if s["type"] == SHT_RELA else 16
+        entsize = s["entsize"] or min_ent
+        if entsize < min_ent or s["offset"] > len(data) or s["size"] > len(data) - s["offset"]:
+            raise ValueError(f"Malformed or truncated ELF relocation table in {obj_path}")
         count = s["size"] // entsize
         for i in range(count):
             r_offset = struct.unpack_from("<Q", data, s["offset"] + i * entsize)[0]

@@ -290,7 +290,7 @@ def parse_elf_cleanroom(obj_path: Path) -> tuple[bytes, list[CleanSymbol]]:
         raise ValueError(f"Expected ET_REL ELF object (got {e_type}): {obj_path}")
     if e_machine != EM_AARCH64:
         raise ValueError(f"Expected EM_AARCH64 ELF object (got {e_machine}): {obj_path}")
-    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64 or e_shoff + e_shnum * e_shentsize > len(data):
+    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64 or e_shoff > len(data) or e_shnum * e_shentsize > len(data) - e_shoff:
         raise ValueError(f"Invalid ELF section header table in {obj_path}")
 
     sections: list[dict[str, int]] = []
@@ -337,8 +337,9 @@ def parse_elf_cleanroom(obj_path: Path) -> tuple[bytes, list[CleanSymbol]]:
         target = s["info"]
         if target not in relocs_by_sect:
             continue
-        entsize = s["entsize"] or (24 if s["type"] == SHT_RELA else 16)
-        if entsize < 16 or s["offset"] + s["size"] > len(data):
+        min_ent = 24 if s["type"] == SHT_RELA else 16
+        entsize = s["entsize"] or min_ent
+        if entsize < min_ent or s["offset"] > len(data) or s["size"] > len(data) - s["offset"]:
             raise ValueError(f"Truncated ELF relocation table in {obj_path}")
         for i in range(s["size"] // entsize):
             r_offset = struct.unpack_from("<Q", data, s["offset"] + i * entsize)[0]

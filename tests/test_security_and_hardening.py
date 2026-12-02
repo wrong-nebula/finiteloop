@@ -186,6 +186,95 @@ def test_studio_ts_macho_parser_rejects_dos_payload(tmp_path: Path) -> None:
     assert "OK" in out.stdout
 
 
+def _make_dos_elf64_payloads() -> list[tuple[str, bytes]]:
+    payloads: list[tuple[str, bytes]] = []
+    # Exact ELF64 DoS PoC: valid header + 2 sections (.text + SHT_RELA with sh_size=0xFFFFFFFF, sh_entsize=1)
+    e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    ehdr = e_ident + struct.pack("<HHIQQQIHHHHHH", 1, 183, 1, 0, 0, 64, 0, 64, 0, 0, 64, 2, 0)
+    sh_text = struct.pack("<IIQQQQIIQQ", 0, 1, 0x4, 0, 0, 16, 0, 0, 4, 0)
+    sh_rela_dos = struct.pack("<IIQQQQIIQQ", 0, 4, 0, 0, 0, 0xFFFFFFFF, 0, 0, 8, 1)
+    payloads.append(("elf64_rela_4B_loop", ehdr + sh_text + sh_rela_dos))
+
+    # Huge e_shoff overflow
+    ehdr_oob = e_ident + struct.pack("<HHIQQQIHHHHHH", 1, 183, 1, 0, 0, 0xFFFFFFFFFFFF0000, 0, 64, 0, 0, 64, 1, 0)
+    payloads.append(("elf64_shoff_u64_max", ehdr_oob))
+
+    # Huge sh_size in executable .text
+    sh_text_huge = struct.pack("<IIQQQQIIQQ", 0, 1, 0x4, 0, 0, 0xFFFFFFFFFFFFFFFF, 0, 0, 4, 0)
+    ehdr_1 = e_ident + struct.pack("<HHIQQQIHHHHHH", 1, 183, 1, 0, 0, 64, 0, 64, 0, 0, 64, 1, 0)
+    payloads.append(("elf64_exec_u64_max", ehdr_1 + sh_text_huge))
+
+    # Randomized ELF64 mutations
+    rng = random.Random(20261203)
+    for idx in range(150):
+        n = rng.randint(0, 320)
+        raw = bytearray(rng.randbytes(n))
+        if len(raw) >= 6 and idx % 2 == 0:
+            raw[:6] = b"\x7fELF\x02\x01"
+        payloads.append((f"elf_rand_{idx}", bytes(raw)))
+    return payloads
+
+
+def test_elf64_parsers_reject_malformed_inputs_within_deadline(tmp_path: Path) -> None:
+    """All Python & Studio TypeScript ELF64 parsers must reject DoS/malformed inputs promptly."""
+    from anc_opt.elf_rewriter import parse_elf_obj
+    from verifier.recheck_obj import parse_elf_cleanroom
+
+    payloads = _make_dos_elf64_payloads()
+    t0 = time.perf_counter()
+    for name, blob in payloads:
+        p = tmp_path / f"{name}.o"
+        p.write_bytes(blob)
+
+        ts = time.perf_counter()
+        try:
+            parse_elf_obj(p)
+        except ValueError:
+            pass
+        assert (time.perf_counter() - ts) < 0.25, f"parse_elf_obj hung on {name}"
+
+        ts = time.perf_counter()
+        try:
+            parse_elf_cleanroom(p)
+        except ValueError:
+            pass
+        assert (time.perf_counter() - ts) < 0.25, f"parse_elf_cleanroom hung on {name}"
+
+    assert (time.perf_counter() - t0) < 5.0
+
+    # Also verify Studio TypeScript parseElf64Object rejects the exact 4B-loop DoS payload immediately
+    node = shutil.which("node")
+    esbuild = ROOT / "studio" / "node_modules" / ".bin" / "esbuild"
+    if node and esbuild.exists():
+        bundle = tmp_path / "macho_elf.mjs"
+        subprocess.run(
+            [
+                str(esbuild),
+                str(ROOT / "studio" / "src" / "engine" / "macho.ts"),
+                "--bundle",
+                "--platform=node",
+                "--format=esm",
+                f"--outfile={bundle}",
+            ],
+            check=True,
+            timeout=20,
+        )
+        dos_hex = payloads[0][1].hex()
+        script = tmp_path / "check_elf_dos.mjs"
+        script.write_text(
+            f"import {{ parseMachOObject }} from {json.dumps(str(bundle))};\n"
+            f"const buf = Buffer.from({json.dumps(dos_hex)}, 'hex');\n"
+            "let threw = false;\n"
+            "try { parseMachOObject(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength), 'evil.elf.o'); }\n"
+            "catch (e) { threw = true; }\n"
+            "if (!threw) { console.error('Expected Error on malformed ELF64'); process.exit(1); }\n"
+            "console.log('ELF_DOS_OK');\n",
+            encoding="utf-8",
+        )
+        out = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=5, check=True)
+        assert "ELF_DOS_OK" in out.stdout
+
+
 # ---------------------------------------------------------------------------
 # 2. `./anc bridge` Auth, Origin Allowlist, Host Check, Lock, & Size Limits
 # ---------------------------------------------------------------------------

@@ -66,16 +66,16 @@ jobs:
 
   verify-macos-silicon:
     name: macOS Apple Silicon Fast & Nightly Verifier Suite
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install package with server & test extras
+      - name: Install package with mcp, server & test extras
         run: |
           python3 -m pip install --quiet --upgrade pip
-          python3 -m pip install --quiet -e ".[server,test]"
+          python3 -m pip install --quiet -e ".[mcp,server,test]"
       - name: Run fast Apple Silicon security & verifier tests
         run: |
           pytest -q -m "not slow" tests/test_security_and_hardening.py tests/test_anc.py

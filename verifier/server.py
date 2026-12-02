@@ -25,7 +25,6 @@ from typing import Any, Literal
 from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 
-from eval.m1_interleaved_qd import interleaved_benchmark
 from verifier.client import ARM64VerifierPool
 
 POOL: ARM64VerifierPool | None = None
@@ -238,6 +237,8 @@ def verify_interleaved(
     admit = POOL.verify_one(req.candidate_hex, req.inputs, req.expected, bench_iters=0)
     if not (admit.ok and admit.passed == admit.total):
         return {"admitted": False, "passed": admit.passed, "total": admit.total, "reason": admit.reason}
+    from eval.m1_interleaved_qd import interleaved_benchmark
+
     bench = interleaved_benchmark(
         POOL,
         req.baseline_hex,

@@ -33,7 +33,28 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from autoresearch.prepare_eval import decode_candidate_bytes, format_prompt
+try:
+    from autoresearch.prepare_eval import decode_candidate_bytes, format_prompt
+except ImportError:
+    def decode_candidate_bytes(text: str, target_format: str = "u32_words") -> bytes | None:
+        cleaned = re.sub(r"[^0-9a-fA-F\s,]", " ", text or "")
+        toks = [t for t in re.split(r"[\s,]+", cleaned) if t]
+        if not toks:
+            return None
+        if target_format == "u32_words":
+            out = bytearray()
+            for t in toks:
+                if len(t) != 8:
+                    return None
+                out.extend(int(t, 16).to_bytes(4, "little"))
+            return bytes(out)
+        hex_str = "".join(toks)
+        if len(hex_str) % 2 != 0:
+            return None
+        return bytes.fromhex(hex_str)
+
+    def format_prompt(*args: Any, **kwargs: Any) -> list[dict[str, str]]:
+        raise ImportError("format_prompt requires optional `pyarrow` / training extras (`pip install -e '.[train]'`)")
 from eval.m1_interleaved_qd import interleaved_benchmark
 from pipeline.extract_universal_leaves import (
     parse_macho_functions,
