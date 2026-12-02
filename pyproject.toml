@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "finiteloop"
+version = "0.2.0"
+description = "Formally verified ARM64 binary superoptimizer and constant-time repair engine for Apple Silicon"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "z3-solver>=4.12",
+    "capstone>=5.0",
+]
+
+[project.optional-dependencies]
+mlx = [
+    "mlx>=0.20",
+    "mlx-lm>=0.20",
+]
+mcp = [
+    "mcp>=1.0",
+]
+server = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "pydantic>=2.6",
+]
+train = [
+    "torch>=2.2",
+    "transformers>=4.40",
+    "datasets>=2.18",
+    "peft>=0.10",
+    "accelerate>=0.29",
+]
+test = [
+    "pytest>=8.0",
+    "hypothesis>=6.100",
+    "httpx>=0.27",
+]
+all = [
+    "finiteloop[mlx,mcp,server,test]",
+]
+
+[project.scripts]
+anc = "mlx_compiler.anc_cli:main"
+anc-opt = "anc_opt.cli:main"
+anc-cc = "anc_opt.cc_wrapper:main"
+anc-mcp = "mlx_compiler.mcp_server:main"
+anc-cryptogate = "cryptogate.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["verifier*", "anc_opt*", "cryptogate*", "mlx_compiler*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: long-running end-to-end or full-corpus verification tests",
+    "silicon: requires live Apple Silicon ARM64 MAP_JIT execution",
+]

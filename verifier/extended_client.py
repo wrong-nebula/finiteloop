@@ -27,8 +27,11 @@ SRC_PATH = Path(__file__).resolve().parent / "extended_jit_verifier.c"
 
 def ensure_extended_verifier_built() -> Path:
     if not BIN_PATH.exists() or BIN_PATH.stat().st_mtime < SRC_PATH.stat().st_mtime:
+        from verifier.toolchain import find_clang, toolchain_env
+
         subprocess.check_call(
-            ["/usr/bin/clang", "-O2", "-arch", "arm64", "-lm", str(SRC_PATH), "-o", str(BIN_PATH)]
+            [find_clang(), "-O2", "-arch", "arm64", "-lm", str(SRC_PATH), "-o", str(BIN_PATH)],
+            env=toolchain_env(),
         )
     return BIN_PATH
 

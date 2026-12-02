@@ -78,7 +78,9 @@ def parse_macho_obj(obj_path: Path | str) -> list[MachOSymbol]:
     if len(data) < 32:
         raise ValueError(f"File too small to be a Mach-O object: {obj_path}")
 
-    magic, cputype, _cpusub, _filetype, ncmds, _sizeofcmds, _flags, _res = struct.unpack_from(
+    if len(data) < 32:
+        raise ValueError(f"Mach-O file too small ({len(data)}B): {obj_path}")
+    magic, cputype, _cpusub, _filetype, ncmds, sizeofcmds, _flags, _res = struct.unpack_from(
         "<IIIIIIII", data, 0
     )
     if magic != MH_MAGIC_64:
@@ -86,7 +88,14 @@ def parse_macho_obj(obj_path: Path | str) -> list[MachOSymbol]:
     if cputype != CPU_TYPE_ARM64:
         raise ValueError(f"Not an ARM64 Mach-O file (cputype=0x{cputype:08x}): {obj_path}")
 
+    max_cmds = (len(data) - 32) // 8
+    if ncmds > max_cmds:
+        raise ValueError(f"Malformed Mach-O ncmds ({ncmds}) exceeds file capacity ({max_cmds}): {obj_path}")
+    if sizeofcmds > len(data) - 32:
+        raise ValueError(f"Malformed Mach-O sizeofcmds ({sizeofcmds}) exceeds file bounds: {obj_path}")
+
     pos = 32
+    cmds_end = 32 + sizeofcmds if sizeofcmds > 0 else len(data)
     text_seg_vmaddr = 0
     text_sect_addr = 0
     text_sect_size = 0
@@ -100,12 +109,23 @@ def parse_macho_obj(obj_path: Path | str) -> list[MachOSymbol]:
     fn_starts_off = fn_starts_size = 0
 
     for _ in range(ncmds):
+        if pos + 8 > len(data) or pos + 8 > cmds_end:
+            raise ValueError(f"Truncated Mach-O load command at offset {pos}: {obj_path}")
         cmd, cmdsize = struct.unpack_from("<II", data, pos)
+        if cmdsize < 8 or pos + cmdsize > len(data) or pos + cmdsize > cmds_end:
+            raise ValueError(f"Invalid Mach-O load command size ({cmdsize}) at offset {pos}: {obj_path}")
         if cmd == LC_SEGMENT_64:
+            if cmdsize < 72:
+                raise ValueError(f"Truncated LC_SEGMENT_64 (cmdsize={cmdsize}) at offset {pos}: {obj_path}")
             segname = data[pos + 8 : pos + 24].split(b"\x00", 1)[0]
             vmaddr, _vmsize, _fileoff, _filesize, _maxp, _initp, nsects, _sflags = struct.unpack_from(
                 "<QQQQIIII", data, pos + 24
             )
+            max_sects = (cmdsize - 72) // 80
+            if nsects > max_sects:
+                raise ValueError(
+                    f"Malformed LC_SEGMENT_64 nsects ({nsects}) exceeds command size ({cmdsize}): {obj_path}"
+                )
             if segname in (b"__TEXT", b""):
                 text_seg_vmaddr = vmaddr
             spos = pos + 72
@@ -125,17 +145,29 @@ def parse_macho_obj(obj_path: Path | str) -> list[MachOSymbol]:
                     text_nreloc = s_nreloc
                 spos += 80
         elif cmd == LC_SYMTAB:
+            if cmdsize < 24:
+                raise ValueError(f"Truncated LC_SYMTAB (cmdsize={cmdsize}) at offset {pos}: {obj_path}")
             symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", data, pos + 8)
         elif cmd == LC_FUNCTION_STARTS:
+            if cmdsize < 16:
+                raise ValueError(f"Truncated LC_FUNCTION_STARTS (cmdsize={cmdsize}) at offset {pos}: {obj_path}")
             fn_starts_off, fn_starts_size = struct.unpack_from("<II", data, pos + 8)
         pos += cmdsize
 
     if text_sect_size == 0 or nsyms == 0:
         return []
+    if text_sect_off > len(data) or text_sect_size > len(data) - text_sect_off:
+        raise ValueError(f"Mach-O __TEXT,__text out of bounds: {obj_path}")
+    if symoff > len(data) or nsyms > (len(data) - symoff) // 16:
+        raise ValueError(f"Mach-O symtab out of bounds (symoff={symoff}, nsyms={nsyms}): {obj_path}")
+    if stroff > len(data) or strsize > len(data) - stroff:
+        raise ValueError(f"Mach-O strtab out of bounds (stroff={stroff}, strsize={strsize}): {obj_path}")
 
     # Parse __TEXT,__text relocation offsets (each relocation_info is 8 bytes: int32 r_address, uint32 r_info)
     reloc_addrs: list[int] = []
     if text_reloff and text_nreloc:
+        if text_reloff > len(data) or text_nreloc > (len(data) - text_reloff) // 8:
+            raise ValueError(f"Mach-O relocs out of bounds (reloff={text_reloff}, nreloc={text_nreloc}): {obj_path}")
         for i in range(text_nreloc):
             r_addr, _r_info = struct.unpack_from("<iI", data, text_reloff + i * 8)
             if r_addr >= 0:

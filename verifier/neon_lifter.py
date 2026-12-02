@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from verifier.neon_client import is_pure_neon_leaf_arm64  # noqa: E402
+from verifier.toolchain import find_clang, find_objdump, toolchain_env  # noqa: E402
 
 _OBJDUMP_INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s*\t(.*)$")
 
@@ -41,13 +42,15 @@ def disassemble_arm64(raw: bytes) -> list[str]:
         words = [int.from_bytes(raw[i : i + 4], "little") for i in range(0, len(raw), 4)]
         asm_body = ".text\n.p2align 2\n_fn:\n" + "".join(f"  .long 0x{w:08x}\n" for w in words)
         s_path.write_text(asm_body)
+        env = toolchain_env()
         subprocess.run(
-            ["/usr/bin/clang", "-arch", "arm64", "-c", str(s_path), "-o", str(o_path)],
+            [find_clang(), "-arch", "arm64", "-c", str(s_path), "-o", str(o_path)],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
         )
-        out = subprocess.check_output(["/usr/bin/objdump", "-d", "--no-show-raw-insn", str(o_path)], text=True)
+        out = subprocess.check_output([find_objdump(), "-d", "--no-show-raw-insn", str(o_path)], text=True, env=env)
         return [m.group(1).strip() for ln in out.splitlines() if (m := _OBJDUMP_INSN_RE.match(ln))]
 
 try:

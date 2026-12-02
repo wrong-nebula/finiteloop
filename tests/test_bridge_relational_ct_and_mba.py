@@ -91,7 +91,12 @@ def test_bridge_relational_ct_repair_endpoint_end_to_end(tmp_path: Path) -> None
         # 1. Handshake (disable any env HTTP_PROXY for loopback)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with opener.open(f"http://127.0.0.1:{port}/handshake", timeout=5) as r:
+            hs_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/handshake",
+                headers={"X-ANC-Token": state.session_token},
+                method="GET",
+            )
+            with opener.open(hs_req, timeout=5) as r:
                 hs = json.loads(r.read().decode())
         except Exception as exc:
             pytest.skip(f"Localhost HTTP blocked in sandbox: {exc}")
@@ -113,6 +118,7 @@ def test_bridge_relational_ct_repair_endpoint_end_to_end(tmp_path: Path) -> None
             method="POST",
             headers={
                 "Content-Type": "application/json",
+                "X-ANC-Token": state.session_token,
                 "X-ANC-Protocol": hs["protocol_version"],
                 "X-ANC-Catalog-SHA256": hs["catalog_sha256"],
                 "X-ANC-Request-ID": "test-relct-1",

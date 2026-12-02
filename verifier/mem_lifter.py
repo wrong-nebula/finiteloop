@@ -15,6 +15,7 @@ symbolic `x2`/`x3`, symbolic uninitialized `x4..x30` & `v0..v31`, and symbolic i
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import struct
@@ -32,6 +33,7 @@ except ImportError:
     Z3_AVAILABLE = False
 
 from verifier.extended_client import is_safe_bounded_mem_arm64
+from verifier.toolchain import find_clang_optional, find_objdump_optional, toolchain_env
 
 IN_BASE = 0x10000000
 OUT_BASE = 0x20000000
@@ -50,25 +52,25 @@ ARR_SPEC: dict[str, tuple[int, int]] = {
 }
 
 
-def disassemble_with_addrs(raw: bytes) -> list[tuple[int, str]]:
-    """Disassemble ARM64 bytes via Apple `objdump` (macOS) or `capstone` fallback (Linux/Colab)."""
-    if Path("/usr/bin/clang").exists() and Path("/usr/bin/objdump").exists():
+@functools.lru_cache(maxsize=512)
+def _disassemble_with_addrs_cached(raw: bytes) -> tuple[tuple[int, str], ...]:
+    """Cached ARM64 disassembler via Apple `objdump`/`llvm-objdump` or `capstone` fallback (Linux/Colab)."""
+    clang_bin = find_clang_optional()
+    objdump_bin = find_objdump_optional()
+    if clang_bin and objdump_bin and Path(clang_bin).exists() and Path(objdump_bin).exists():
         with tempfile.TemporaryDirectory() as td:
             s_p = Path(td) / "fn.s"
             o_p = Path(td) / "fn.o"
             words = [struct.unpack_from("<I", raw, i)[0] for i in range(0, len(raw), 4)]
             s_p.write_text(".text\n.p2align 2\n_fn:\n" + "\n".join(f"  .long 0x{w:08x}" for w in words) + "\n")
-            clang_env = dict(os.environ)
-            if Path("/Library/Developer/CommandLineTools").exists():
-                clang_env.setdefault("DEVELOPER_DIR", "/Library/Developer/CommandLineTools")
-            clang_env.setdefault("TMPDIR", "/tmp")
+            clang_env = toolchain_env()
             subprocess.check_call(
-                ["/usr/bin/clang", "-arch", "arm64", "-c", str(s_p), "-o", str(o_p)],
+                [clang_bin, "-arch", "arm64", "-c", str(s_p), "-o", str(o_p)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=clang_env,
             )
-            out = subprocess.check_output(["/usr/bin/objdump", "-d", "--no-show-raw-insn", str(o_p)], text=True, env=clang_env)
+            out = subprocess.check_output([objdump_bin, "-d", "--no-show-raw-insn", str(o_p)], text=True, env=clang_env)
             res: list[tuple[int, str]] = []
             for ln in out.splitlines():
                 m = re.match(r"^\s*([0-9a-fA-F]+):\s+(.*)$", ln)
@@ -76,7 +78,7 @@ def disassemble_with_addrs(raw: bytes) -> list[tuple[int, str]]:
                     addr = int(m.group(1), 16)
                     insn = m.group(2).split(";")[0].split("//")[0].strip()
                     res.append((addr, insn))
-            return res
+            return tuple(res)
 
     # Cross-platform Linux/Colab fallback via Capstone ARM64 disassembler
     import capstone  # type: ignore
@@ -86,7 +88,26 @@ def disassemble_with_addrs(raw: bytes) -> list[tuple[int, str]]:
     for insn in md.disasm(raw, 0):
         txt = f"{insn.mnemonic}\t{insn.op_str}".strip() if insn.op_str else insn.mnemonic
         res_cs.append((int(insn.address), txt))
-    return res_cs
+    return tuple(res_cs)
+
+
+def disassemble_with_addrs(raw: bytes) -> list[tuple[int, str]]:
+    """Disassemble ARM64 bytes via Apple `objdump` (macOS) or `capstone` fallback (Linux/Colab)."""
+    return list(_disassemble_with_addrs_cached(raw))
+
+
+def _check_solver_with_retry(solver: Any, timeout_ms: int, rlimit: int = 0) -> Any:
+    """Run `solver.check()`, retrying once with 2x timeout/rlimit on `z3.unknown` (CPU contention resilience)."""
+    solver.set("timeout", int(timeout_ms))
+    if rlimit and rlimit > 0:
+        solver.set("rlimit", int(rlimit))
+    chk = solver.check()
+    if chk == z3.unknown and int(timeout_ms) > 0:
+        solver.set("timeout", int(timeout_ms) * 2)
+        if rlimit and rlimit > 0:
+            solver.set("rlimit", int(rlimit) * 2)
+        chk = solver.check()
+    return chk
 
 
 def _bv(val: int, bits: int) -> Any:
@@ -1839,6 +1860,10 @@ def _prove_mem64_partitions_z3(
     cand_secret_branch = False
     cand_secret_mem_addr = False
 
+    # Disassemble once and reuse across all alias partitions
+    dis_b = disassemble_with_addrs(base_raw)
+    dis_c = disassemble_with_addrs(cand_raw)
+
     for pname, (b0, b1, b2) in partitions:
         in_bytes = [z3.BitVec(f"in_{i}", 8) for i in range(BUF_SIZE)]
         out_init = [z3.BitVec(f"out_{i}", 8) for i in range(BUF_SIZE)]
@@ -1854,11 +1879,13 @@ def _prove_mem64_partitions_z3(
                 base_raw, in_bytes, out_init, x2_sym, x3_sym,
                 uninit_tag="base", max_steps=max_steps, max_paths=max_paths,
                 in_rw=eff_in_rw, aux_bytes=aux_bytes, init_x_override=init_x,
+                dis_override=dis_b,
             )
             res_c = _eval_mem64_paths(
                 cand_raw, in_bytes, out_init, x2_sym, x3_sym,
                 uninit_tag="cand", max_steps=max_steps, max_paths=max_paths,
                 in_rw=eff_in_rw, aux_bytes=aux_bytes, init_x_override=init_x,
+                dis_override=dis_c,
             )
         except Exception as exc:
             return {
@@ -1880,16 +1907,13 @@ def _prove_mem64_partitions_z3(
 
         # Bounds & ABI callee-saved/SP preservation check
         s_bnd = z3.Solver()
-        s_bnd.set("timeout", int(timeout_ms))
-        if rlimit and rlimit > 0:
-            s_bnd.set("rlimit", int(rlimit))
         bad_bnd = [
             _smt_and([*p.path_conds, z3.Not(_smt_and(list(p.bounds_conds) + list(p.abi_conds)))])
             for p in res_c["paths"] if (p.bounds_conds or p.abi_conds)
         ]
         if bad_bnd:
             s_bnd.add(_smt_or(bad_bnd))
-            chk_b = s_bnd.check()
+            chk_b = _check_solver_with_retry(s_bnd, timeout_ms, rlimit)
             if chk_b != z3.unsat:
                 return {
                     "available": True,
@@ -1904,9 +1928,6 @@ def _prove_mem64_partitions_z3(
 
         # Equivalence check
         solver = z3.Solver()
-        solver.set("timeout", int(timeout_ms))
-        if rlimit and rlimit > 0:
-            solver.set("rlimit", int(rlimit))
         pair_mismatches = []
         for pb in res_b["paths"]:
             ob = _extract_out_bytes(pb)
@@ -1923,7 +1944,7 @@ def _prove_mem64_partitions_z3(
             body = solver.to_smt2()
             logic = "QF_ABV" if "Array" in body else "QF_BV"
             smt2_map[pname] = f"(set-logic {logic})\n" + body
-        chk = solver.check()
+        chk = _check_solver_with_retry(solver, timeout_ms, rlimit)
         if chk != z3.unsat:
             out_fail: dict[str, Any] = {
                 "available": True,
@@ -2065,7 +2086,7 @@ def _prove_mem64_symbolic_bases_z3(
         s_bnd.add(_smt_or(bad_bnd_clauses))
         if return_smt2:
             smt2_bounds = "(set-logic QF_ABV)\n" + s_bnd.to_smt2()
-        chk_b = s_bnd.check()
+        chk_b = _check_solver_with_retry(s_bnd, timeout_ms, rlimit)
         if chk_b != z3.unsat:
             return {
                 "available": True,
@@ -2080,9 +2101,6 @@ def _prove_mem64_symbolic_bases_z3(
     # Using an unconstrained `probe_addr` avoids array extensionality so BOTH Z3 and Bitwuzla replay cleanly.
     probe_addr = z3.BitVec("probe_addr", 64)
     solver = z3.Solver()
-    solver.set("timeout", int(timeout_ms))
-    if rlimit and rlimit > 0:
-        solver.set("rlimit", int(rlimit))
     solver.add(*preconds)
 
     pair_mismatches = []
@@ -2099,7 +2117,7 @@ def _prove_mem64_symbolic_bases_z3(
     if return_smt2:
         smt2_equiv = "(set-logic QF_ABV)\n" + solver.to_smt2()
 
-    chk = solver.check()
+    chk = _check_solver_with_retry(solver, timeout_ms, rlimit)
     if chk == z3.unsat:
         out_r: dict[str, Any] = {
             "available": True,
@@ -2261,7 +2279,7 @@ def prove_mem64_equiv_z3(
             b_body = s_bnd.to_smt2()
             b_logic = "QF_ABV" if "Array" in b_body else "QF_BV"
             smt2_bounds = f"(set-logic {b_logic})\n" + b_body
-        chk_b = s_bnd.check()
+        chk_b = _check_solver_with_retry(s_bnd, timeout_ms, rlimit)
         if chk_b != z3.unsat:
             bounds_proved = False
             return {
@@ -2274,9 +2292,6 @@ def prove_mem64_equiv_z3(
 
     # 2. Prove equivalence across every feasible `(base_path, cand_path)` pair
     solver = z3.Solver()
-    solver.set("timeout", int(timeout_ms))
-    if rlimit and rlimit > 0:
-        solver.set("rlimit", int(rlimit))
     pair_mismatches = []
     for pb in res_b["paths"]:
         ob = _extract_out_bytes(pb)
@@ -2295,12 +2310,13 @@ def prove_mem64_equiv_z3(
         e_body = solver.to_smt2()
         e_logic = "QF_ABV" if "Array" in e_body else "QF_BV"
         smt2_equiv = f"(set-logic {e_logic})\n" + e_body
-    chk = solver.check()
+    chk = _check_solver_with_retry(solver, timeout_ms, rlimit)
     if chk == z3.unsat:
         out_r: dict[str, Any] = {
             "available": True,
             "proved_equiv": True,
             "bounds_proved": bounds_proved,
+            "alias_mode": "disjoint",
             "status": "proved_mem64_equiv_and_safe_all_2_512",
             "rlimit": int(rlimit),
             "base_paths": len(res_b["paths"]),

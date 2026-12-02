@@ -1013,13 +1013,16 @@ def _assemble_arm64_snippet(asm_body: str) -> bytes:
     from pathlib import Path
     from cryptogate.engine import extract_obj_symbols
 
+    from verifier.toolchain import find_clang, toolchain_env
+
     with tempfile.TemporaryDirectory() as td:
         s_p, o_p = Path(td) / "cand.s", Path(td) / "cand.o"
         s_p.write_text(f".text\n.global _fn\n.p2align 2\n_fn:\n{asm_body}\n")
         subprocess.check_call(
-            ["/usr/bin/clang", "-arch", "arm64", "-mcpu=apple-m1", "-c", str(s_p), "-o", str(o_p)],
+            [find_clang(), "-arch", "arm64", "-mcpu=apple-m1", "-c", str(s_p), "-o", str(o_p)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
+            env=toolchain_env(),
         )
         return next(iter(extract_obj_symbols(o_p).values()))
 
@@ -1089,6 +1092,7 @@ def repair_leaky_kernel(
     dudect_rounds: int = 160,
     secret_x2: bool = False,
     custom_candidates: list[tuple[str, bytes]] | None = None,
+    alias_mode: str = "partitions",
 ) -> dict[str, Any]:
     """Diagnose a leaky ARM64 kernel and synthesize + certify a formally equivalent CT replacement."""
     t0 = time.perf_counter()
@@ -1175,7 +1179,6 @@ def repair_leaky_kernel(
     elif abi == "mem64":
         bank = list(custom_candidates or []) + _get_mem64_bank()
         pool_m = ExtendedVerifierPool(num_workers=1)
-        matched_cands = []
         try:
             vecs = default_mem64_vectors(12)
             rb = pool_m.verify_mem64(leaky_raw.hex(), vecs, bench_iters=1000, return_outputs=True)
@@ -1188,34 +1191,37 @@ def repair_leaky_kernel(
                     "before": before_cert,
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
                 }
+            matched_cands = []
             for cand_name, cand_raw in bank:
                 rc = pool_m.verify_mem64(cand_raw.hex(), vecs, expected=rb.outputs, bench_iters=100)
                 if rc.ok and not rc.crashed and rc.passed == rc.total:
                     matched_cands.append((cand_name, cand_raw))
+
+            for cand_name, cand_raw in matched_cands:
+                after_cert = audit_kernel(
+                    cand_raw,
+                    abi="mem64",
+                    ref_raw=leaky_raw,
+                    name=f"{name}_repaired_{cand_name}",
+                    run_dudect=run_dudect,
+                    dudect_rounds=dudect_rounds,
+                    secret_x2=secret_x2,
+                    alias_mode=alias_mode,
+                    ext_pool=pool_m,
+                )
+                if after_cert["certified"]:
+                    return {
+                        "name": name,
+                        "abi": abi,
+                        "repaired": True,
+                        "strategy": cand_name,
+                        "before": before_cert,
+                        "after": after_cert,
+                        "repaired_hex": cand_raw.hex(),
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    }
         finally:
             pool_m.close()
-
-        for cand_name, cand_raw in matched_cands:
-            after_cert = audit_kernel(
-                cand_raw,
-                abi="mem64",
-                ref_raw=leaky_raw,
-                name=f"{name}_repaired_{cand_name}",
-                run_dudect=run_dudect,
-                dudect_rounds=dudect_rounds,
-                secret_x2=secret_x2,
-            )
-            if after_cert["certified"]:
-                return {
-                    "name": name,
-                    "abi": abi,
-                    "repaired": True,
-                    "strategy": cand_name,
-                    "before": before_cert,
-                    "after": after_cert,
-                    "repaired_hex": cand_raw.hex(),
-                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                }
 
     return {
         "name": name,

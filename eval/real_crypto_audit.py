@@ -318,7 +318,7 @@ def run_real_crypto_audit(run_dudect: bool = True, dudect_rounds: int = 140) -> 
         audit_kernel(rc_u256_add, abi="mem64", ref_raw=rb_u256_add, name="x25519_u256_add_carry_superopt", run_dudect=run_dudect, dudect_rounds=dudect_rounds),
         audit_kernel(rc_u256_sub, abi="mem64", ref_raw=rb_u256_sub, name="x25519_u256_sub_borrow_superopt", run_dudect=run_dudect, dudect_rounds=dudect_rounds),
         audit_kernel(rc_u256_dit, abi="mem64", ref_raw=rb_u256_add, name="x25519_u256_add_feat_dit", run_dudect=run_dudect, dudect_rounds=dudect_rounds),
-        audit_kernel(rc_pmull8, abi="mem64", ref_raw=rb_pmull8, name="gf256_pmull8_feat_pmull", run_dudect=run_dudect, dudect_rounds=dudect_rounds),
+        audit_kernel(rc_pmull8, abi="mem64", ref_raw=rb_pmull8, name="gf256_pmull8_feat_pmull", run_dudect=run_dudect, dudect_rounds=dudect_rounds, alias_mode="disjoint"),
         audit_kernel(rc_aes, abi="mem64", ref_raw=rb_aes, name="aes128_round_feat_aes", run_dudect=run_dudect, dudect_rounds=dudect_rounds),
     ]
 

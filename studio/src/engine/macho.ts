@@ -77,6 +77,12 @@ export function parseMachOObject(buffer: ArrayBuffer, filename = 'dropped.o'): P
   }
 
   const ncmds = view.getUint32(16, true);
+  const sizeofcmds = view.getUint32(20, true);
+  const maxCmds = Math.floor((bytes.length - 32) / 8);
+  if (ncmds > maxCmds || sizeofcmds > bytes.length - 32) {
+    throw new Error(`Malformed Mach-O header: ncmds=${ncmds}, sizeofcmds=${sizeofcmds} exceed file length ${bytes.length}.`);
+  }
+  const cmdsEnd = sizeofcmds > 0 ? 32 + sizeofcmds : bytes.length;
   let cmdOff = 32;
 
   let textFileOff = -1;
@@ -94,11 +100,24 @@ export function parseMachOObject(buffer: ArrayBuffer, filename = 'dropped.o'): P
   let globalSectIdx = 0;
 
   for (let c = 0; c < ncmds; c++) {
+    if (cmdOff + 8 > cmdsEnd) {
+      throw new Error(`Truncated Mach-O load command at offset ${cmdOff}.`);
+    }
     const cmd = view.getUint32(cmdOff, true);
     const cmdsize = view.getUint32(cmdOff + 4, true);
+    if (cmdsize < 8 || cmdOff + cmdsize > cmdsEnd) {
+      throw new Error(`Invalid Mach-O load command size (${cmdsize}) at offset ${cmdOff}.`);
+    }
 
     if (cmd === LC_SEGMENT_64) {
+      if (cmdsize < 72) {
+        throw new Error(`Truncated LC_SEGMENT_64 (cmdsize=${cmdsize}) at offset ${cmdOff}.`);
+      }
       const nsects = view.getUint32(cmdOff + 64, true);
+      const maxSects = Math.floor((cmdsize - 72) / 80);
+      if (nsects > maxSects) {
+        throw new Error(`Malformed LC_SEGMENT_64 nsects=${nsects} exceeds command size ${cmdsize}.`);
+      }
       let sectOff = cmdOff + 72;
       for (let s = 0; s < nsects; s++) {
         globalSectIdx++;
@@ -115,6 +134,9 @@ export function parseMachOObject(buffer: ArrayBuffer, filename = 'dropped.o'): P
         sectOff += 80;
       }
     } else if (cmd === LC_SYMTAB) {
+      if (cmdsize < 24) {
+        throw new Error(`Truncated LC_SYMTAB (cmdsize=${cmdsize}) at offset ${cmdOff}.`);
+      }
       symoff = view.getUint32(cmdOff + 8, true);
       nsyms = view.getUint32(cmdOff + 12, true);
       stroff = view.getUint32(cmdOff + 16, true);
@@ -126,6 +148,18 @@ export function parseMachOObject(buffer: ArrayBuffer, filename = 'dropped.o'): P
 
   if (textFileOff < 0 || textSectIdx < 0) {
     throw new Error('Mach-O object contains no __TEXT,__text section.');
+  }
+  if (textFileOff > bytes.length || textSize > bytes.length - textFileOff) {
+    throw new Error('Mach-O __TEXT,__text section exceeds file bounds.');
+  }
+  if (nreloc > 0 && (reloff > bytes.length || nreloc > Math.floor((bytes.length - reloff) / 8))) {
+    throw new Error('Mach-O relocation table exceeds file bounds.');
+  }
+  if (nsyms > 0 && (symoff > bytes.length || nsyms > Math.floor((bytes.length - symoff) / 16))) {
+    throw new Error('Mach-O symbol table exceeds file bounds.');
+  }
+  if (strsize > 0 && (stroff > bytes.length || strsize > bytes.length - stroff)) {
+    throw new Error('Mach-O string table exceeds file bounds.');
   }
 
   // Parse relocation offsets in __text (each relocation_info is 8 bytes; r_address is int32 at +0)

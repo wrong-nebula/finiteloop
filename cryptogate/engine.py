@@ -36,8 +36,10 @@ BRANCH_MNEMS_PREFIX = ("b.", "cbz", "cbnz", "tbz", "tbnz", "bl", "blr", "br")
 
 def _detect_chip() -> str:
     try:
+        from verifier.toolchain import find_sysctl
+
         out = subprocess.check_output(
-            ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+            [find_sysctl(), "-n", "machdep.cpu.brand_string"],
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
@@ -53,13 +55,15 @@ def compile_c_to_arm64_bytes(
     extra_flags: tuple[str, ...] = (),
 ) -> bytes:
     """Compile a C function with Apple Clang to raw ARM64 machine-code bytes."""
+    from verifier.toolchain import find_clang, toolchain_env
+
     with tempfile.TemporaryDirectory() as td:
         c_p = Path(td) / "cg_kernel.c"
         o_p = Path(td) / "cg_kernel.o"
         c_p.write_text(c_src)
         subprocess.check_call(
             [
-                "/usr/bin/clang",
+                find_clang(),
                 opt,
                 "-arch",
                 "arm64",
@@ -73,6 +77,7 @@ def compile_c_to_arm64_bytes(
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
+            env=toolchain_env(),
         )
         syms = extract_obj_symbols(o_p)
         target = symbol.lstrip("_")
@@ -166,6 +171,9 @@ def audit_kernel(
     timeout_ms: int = 8000,
     bench_iters: int = 2000,
     alias_mode: str = "partitions",
+    scalar_pool: ARM64VerifierPool | None = None,
+    neon_pool: NeonVerifierPool | None = None,
+    ext_pool: ExtendedVerifierPool | None = None,
 ) -> dict[str, Any]:
     """Run full 3-layer CryptoGate certification on an ARM64 machine-code kernel.
 
@@ -234,7 +242,8 @@ def audit_kernel(
         "speedup_x": None,
     }
     if abi == "scalar":
-        pool_s = ARM64VerifierPool(num_workers=1)
+        owns_s = scalar_pool is None
+        pool_s = scalar_pool if scalar_pool is not None else ARM64VerifierPool(num_workers=1)
         try:
             vecs = _default_scalar_vectors()
             exp = None
@@ -263,10 +272,12 @@ def audit_kernel(
                 layer2["welch_t"] = round(t_val, 3)
                 layer2["ct_silicon_pass"] = bool(dd.get("ok") and abs(t_val) <= dudect_threshold)
         finally:
-            pool_s.close()
+            if owns_s:
+                pool_s.close()
 
     elif abi == "neon":
-        pool_n = NeonVerifierPool(num_workers=1)
+        owns_n = neon_pool is None
+        pool_n = neon_pool if neon_pool is not None else NeonVerifierPool(num_workers=1)
         try:
             vecs = default_neon_test_vectors(16)
             exp = None
@@ -294,10 +305,12 @@ def audit_kernel(
                 layer2["welch_t"] = round(t_val, 3)
                 layer2["ct_silicon_pass"] = bool(dd.get("ok") and abs(t_val) <= dudect_threshold)
         finally:
-            pool_n.close()
+            if owns_n:
+                pool_n.close()
 
     else:  # mem64
-        pool_m = ExtendedVerifierPool(num_workers=1)
+        owns_m = ext_pool is None
+        pool_m = ext_pool if ext_pool is not None else ExtendedVerifierPool(num_workers=1)
         try:
             vecs = default_mem64_vectors(12, x2_val=x2_fixed, x3_val=x3_fixed)
             exp = None
@@ -326,7 +339,8 @@ def audit_kernel(
                 layer2["welch_t"] = round(t_val, 3)
                 layer2["ct_silicon_pass"] = bool(dd.get("ok") and abs(t_val) <= dudect_threshold)
         finally:
-            pool_m.close()
+            if owns_m:
+                pool_m.close()
 
     # -------------------------------------------------------------------------
     # LAYER 3: Formal Z3 SMT Equivalence Proof (when reference is provided)
@@ -350,19 +364,23 @@ def audit_kernel(
             else:
                 lp_ref = extract_fixed_trip_loop(ref_raw) if not x2_is_buf else None
                 lp_cand = extract_fixed_trip_loop(cand_raw) if lp_ref is not None else None
+                zr: dict[str, Any] | None = None
                 if (
                     lp_ref is not None
                     and lp_cand is not None
                     and lp_ref.trip_count >= 2
                     and lp_ref.trip_count == lp_cand.trip_count
                 ):
-                    zr = prove_mem64_loop_inductive_equiv_z3(
+                    lp_zr = prove_mem64_loop_inductive_equiv_z3(
                         ref_raw,
                         cand_raw,
                         in_rw=in_rw,
                         timeout_ms=max(timeout_ms, 25000),
+                        alias_mode=alias_mode,
                     )
-                else:
+                    if lp_zr.get("proved_equiv"):
+                        zr = lp_zr
+                if zr is None:
                     zr = prove_mem64_equiv_z3(
                         ref_raw,
                         cand_raw,
@@ -429,10 +447,12 @@ def audit_kernel(
             "hardware_map_jit_executed": True,
             "hardware_dudect_executed": bool(run_dudect),
             "z3_smt_proved": bool(layer3.get("proved_equiv")),
+            "alias_mode": alias_mode if abi == "mem64" else None,
             "deterministic_schema": True,
         },
         "name": name,
         "abi": abi,
+        "alias_mode": alias_mode if abi == "mem64" else None,
         "silicon": chip,
         "verdict": verdict,
         "certified": certified,

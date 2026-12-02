@@ -63,7 +63,9 @@ def detect_apple_silicon() -> dict[str, Any]:
 
     def _sysctl(key: str) -> str | None:
         try:
-            out = subprocess.check_output(["/usr/sbin/sysctl", "-n", key], text=True, stderr=subprocess.DEVNULL).strip()
+            from verifier.toolchain import find_sysctl
+
+            out = subprocess.check_output([find_sysctl(), "-n", key], text=True, stderr=subprocess.DEVNULL).strip()
             return out if out else None
         except Exception:
             return None
@@ -133,17 +135,22 @@ def _parse_objdump_insns(objdump_text: str) -> list[str]:
 
 
 def disassemble_arm64(raw: bytes) -> list[str]:
+    from verifier.toolchain import find_clang, find_objdump, toolchain_env
+
     with tempfile.TemporaryDirectory() as td:
         s_path = Path(td) / "fn.s"
         o_path = Path(td) / "fn.o"
         words = [int.from_bytes(raw[i : i + 4], "little") for i in range(0, len(raw), 4)]
         s_path.write_text(".text\n.globl _anc_fn\n_anc_fn:\n" + "\n".join(f"  .long 0x{w:08x}" for w in words) + "\n")
-        subprocess.run(["/usr/bin/clang", "-arch", "arm64", "-c", str(s_path), "-o", str(o_path)], check=True)
-        out = subprocess.check_output(["/usr/bin/objdump", "-d", "--no-show-raw-insn", str(o_path)], text=True)
+        env = toolchain_env()
+        subprocess.run([find_clang(), "-arch", "arm64", "-c", str(s_path), "-o", str(o_path)], check=True, env=env)
+        out = subprocess.check_output([find_objdump(), "-d", "--no-show-raw-insn", str(o_path)], text=True, env=env)
         return _parse_objdump_insns(out)
 
 
 def emit_macho_object(raw: bytes, out_path: Path, symbol: str = "_anc_fn") -> None:
+    from verifier.toolchain import find_clang, toolchain_env
+
     with tempfile.TemporaryDirectory() as td:
         s_path = Path(td) / "fn.s"
         words = [int.from_bytes(raw[i : i + 4], "little") for i in range(0, len(raw), 4)]
@@ -153,7 +160,7 @@ def emit_macho_object(raw: bytes, out_path: Path, symbol: str = "_anc_fn") -> No
             + "\n"
         )
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["/usr/bin/clang", "-arch", "arm64", "-c", str(s_path), "-o", str(out_path)], check=True)
+        subprocess.run([find_clang(), "-arch", "arm64", "-c", str(s_path), "-o", str(out_path)], check=True, env=toolchain_env())
 
 
 def generate_candidates(
@@ -191,14 +198,17 @@ def generate_candidates(
 
 def compile_c_to_both_arches(c_code: str) -> tuple[str, str, bytes]:
     """Compile a C leaf function `uint64_t fn(...)` with Apple Clang -O2 for x86_64 and arm64."""
+    from verifier.toolchain import find_clang, find_objdump, toolchain_env
+
     full_c = "#include <stdint.h>\n#include <stdbool.h>\n" + c_code + "\n"
+    env = toolchain_env()
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "fn.c"
         src.write_text(full_c)
         x86_o = Path(td) / "x86.o"
         arm_o = Path(td) / "arm.o"
-        subprocess.run(["/usr/bin/clang", "-O2", "-arch", "x86_64", "-c", str(src), "-o", str(x86_o)], check=True)
-        subprocess.run(["/usr/bin/clang", "-O2", "-arch", "arm64", "-c", str(src), "-o", str(arm_o)], check=True)
+        subprocess.run([find_clang(), "-O2", "-arch", "x86_64", "-c", str(src), "-o", str(x86_o)], check=True, env=env)
+        subprocess.run([find_clang(), "-O2", "-arch", "arm64", "-c", str(src), "-o", str(arm_o)], check=True, env=env)
 
         x86_buf = x86_o.read_bytes()
         arm_buf = arm_o.read_bytes()
@@ -209,7 +219,7 @@ def compile_c_to_both_arches(c_code: str) -> tuple[str, str, bytes]:
 
         x86_raw = trim_x86_trailing_padding(x86_fn.raw)
         arm_raw = trim_arm64_trailing_nops(arm_fn.raw)
-        x86_obj_out = subprocess.check_output(["/usr/bin/objdump", "-d", "--no-show-raw-insn", str(x86_o)], text=True)
+        x86_obj_out = subprocess.check_output([find_objdump(), "-d", "--no-show-raw-insn", str(x86_o)], text=True, env=env)
         x86_asm = "\n".join(_parse_objdump_insns(x86_obj_out))
         x86_spaced = " ".join(f"{b:02x}" for b in x86_raw)
         return x86_spaced, x86_asm, arm_raw
@@ -217,6 +227,9 @@ def compile_c_to_both_arches(c_code: str) -> tuple[str, str, bytes]:
 
 def assemble_x86_snippet(x86_asm: str) -> tuple[str, str]:
     """Assemble raw x86_64 assembly instructions (AT&T or Intel syntax) into bytes + canonical objdump text."""
+    from verifier.toolchain import find_clang, find_objdump, toolchain_env
+
+    env = toolchain_env()
     with tempfile.TemporaryDirectory() as td:
         s_path = Path(td) / "x86.s"
         o_path = Path(td) / "x86.o"
@@ -225,14 +238,15 @@ def assemble_x86_snippet(x86_asm: str) -> tuple[str, str]:
         intel_hdr = ".intel_syntax noprefix\n" if ("%" not in body and re.search(r"\b(xmm\d+|ymm\d+|r[a-d]x|r[sd]i|r[89]|r1[0-5]|e[a-d]x|e[sd]i)\b", body)) else ""
         s_path.write_text(f".text\n{intel_hdr}.globl _fn\n_fn:\n{body}\n")
         subprocess.run(
-            ["/usr/bin/clang", "-arch", "x86_64", "-msse4.2", "-mavx2", "-c", str(s_path), "-o", str(o_path)],
+            [find_clang(), "-arch", "x86_64", "-msse4.2", "-mavx2", "-c", str(s_path), "-o", str(o_path)],
             check=True,
+            env=env,
         )
         buf = o_path.read_bytes()
         fns = parse_macho_functions(memoryview(buf), 0, len(buf))
         fn = next(f for f in fns.values() if f.raw)
         raw = trim_x86_trailing_padding(fn.raw)
-        obj_out = subprocess.check_output(["/usr/bin/objdump", "-d", "--no-show-raw-insn", str(o_path)], text=True)
+        obj_out = subprocess.check_output([find_objdump(), "-d", "--no-show-raw-insn", str(o_path)], text=True, env=env)
         return " ".join(f"{b:02x}" for b in raw), "\n".join(_parse_objdump_insns(obj_out))
 
 

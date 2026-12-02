@@ -1,3 +1,13 @@
 #!/bin/sh
-# Standalone Apple Silicon CryptoGate CLI wrapper (`./cryptogate`)
-exec python3 "$(dirname "$0")/cryptogate/cli.py" "$@"
+# Standalone Apple Silicon CryptoGate CLI wrapper (`./anc-cryptogate`)
+SOURCE="$0"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+  TARGET="$(readlink "$SOURCE")"
+  case "$TARGET" in
+    /*) SOURCE="$TARGET" ;;
+    *) SOURCE="$DIR/$TARGET" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+exec python3 "$SCRIPT_DIR/cryptogate/cli.py" "$@"

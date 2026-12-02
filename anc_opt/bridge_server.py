@@ -22,7 +22,10 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
 import json
+import os
+import secrets
 import struct
 import sys
 import tempfile
@@ -32,6 +35,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -53,6 +57,55 @@ from verifier.relational_ct import CTPolicy, prove_cfg_relational_ct_z3
 
 BRIDGE_METHODS = ["compile", "dudect", "handshake", "opt_obj", "relational_ct_repair"]
 MAX_BRIDGE_MLX_N = 4  # Strict Mac resource hygiene cap
+MAX_BRIDGE_TEXT_BYTES = 64 * 1024  # 64 KiB cap for c_code / x86_asm / spec / word inputs
+DEFAULT_ALLOWED_ORIGINS = frozenset({"https://wrong-nebula.github.io"})
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when a text field exceeds the bridge size ceiling (maps to HTTP 413)."""
+
+
+def _check_text_limit(value: Any, field_name: str, limit: int = MAX_BRIDGE_TEXT_BYTES) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    if len(text.encode("utf-8")) > limit:
+        raise PayloadTooLargeError(f"Field {field_name!r} exceeds {limit}-byte limit")
+    return text
+
+
+def _is_allowed_origin(origin: str, extra_allowed: frozenset[str]) -> bool:
+    if not origin or origin == "null":
+        return False
+    if origin in extra_allowed or origin in DEFAULT_ALLOWED_ORIGINS:
+        return True
+    try:
+        parsed = urlparse(origin)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        return False
+    if parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+        return True
+    return False
+
+
+def _is_valid_loopback_host(host_header: str | None) -> bool:
+    if not host_header:
+        return False
+    raw = host_header.strip().lower()
+    if raw.startswith("[::1]"):
+        rest = raw[5:]
+        return rest == "" or (rest.startswith(":") and rest[1:].isdigit())
+    if ":" in raw:
+        host, port = raw.rsplit(":", 1)
+        if not port.isdigit():
+            return False
+    else:
+        host = raw
+    return host in ("127.0.0.1", "localhost")
 
 
 def _parse_u32_words_to_bytes(words_hex: str) -> bytes:
@@ -69,18 +122,40 @@ def _parse_u32_words_to_bytes(words_hex: str) -> bytes:
 
 
 def _check_mlx_ready() -> bool:
-    try:
-        import mlx_lm  # noqa: F401
+    import importlib.util
 
-        return (ROOT / "mlx_adapters" / "exp52_r6_x86_to_arm64").exists()
+    try:
+        return (
+            importlib.util.find_spec("mlx_lm") is not None
+            and (ROOT / "mlx_adapters" / "exp52_r6_x86_to_arm64").exists()
+        )
     except Exception:
         return False
 
 
 class AncBridgeState:
-    def __init__(self, *, max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES) -> None:
+    def __init__(
+        self,
+        *,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        session_token: str | None = None,
+        allowed_origins: tuple[str, ...] | None = None,
+    ) -> None:
         self.chip = _detect_chip()
         self.mlx_ready = _check_mlx_ready()
+        self.session_token = (
+            session_token
+            or os.environ.get("ANC_BRIDGE_TOKEN")
+            or secrets.token_urlsafe(32)
+        )
+        env_origins = [
+            o.strip()
+            for o in os.environ.get("ANC_BRIDGE_ALLOWED_ORIGINS", "").split(",")
+            if o.strip()
+        ]
+        self.allowed_origins: frozenset[str] = frozenset(
+            list(DEFAULT_ALLOWED_ORIGINS) + env_origins + list(allowed_origins or ())
+        )
         self.handshake = BridgeHandshake(
             protocol_version=BRIDGE_PROTOCOL_VERSION,
             catalog_sha256=compute_bridge_catalog_sha256(BRIDGE_METHODS),
@@ -90,6 +165,8 @@ class AncBridgeState:
         )
         self.ledger = BridgeRequestLedger()
         self.lock = threading.Lock()
+        # Serializes stateful/heavy POST work (warm MLX model, JIT pools, Z3)
+        self.exec_lock = threading.Lock()
 
 
 def make_bridge_handler(state: AncBridgeState):
@@ -100,39 +177,108 @@ def make_bridge_handler(state: AncBridgeState):
             # Quiet structured stderr logging
             sys.stderr.write(f"[anc-bridge] {self.address_string()} {fmt % args}\n")
 
-        def _send_cors_headers(self) -> None:
-            origin = self.headers.get("Origin") or "*"
-            self.send_header("Access-Control-Allow-Origin", origin)
-            self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header(
-                "Access-Control-Allow-Headers",
-                "Content-Type, X-ANC-Protocol, X-ANC-Catalog-SHA256, X-ANC-Request-ID",
-            )
-            self.send_header("Access-Control-Allow-Private-Network", "true")
+        def _origin_check(self) -> tuple[bool, str | None]:
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return True, None
+            if _is_allowed_origin(origin, state.allowed_origins):
+                return True, origin
+            return False, origin
 
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        def _send_cors_headers(self, allowed_origin: str | None = None) -> None:
+            self.send_header("Vary", "Origin")
+            if allowed_origin:
+                self.send_header("Access-Control-Allow-Origin", allowed_origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, Authorization, X-ANC-Token, X-ANC-Protocol, X-ANC-Catalog-SHA256, X-ANC-Request-ID",
+                )
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def _send_json(
+            self,
+            status: int,
+            payload: dict[str, Any],
+            *,
+            allowed_origin: str | None = None,
+        ) -> None:
             raw = (json.dumps(payload) + "\n").encode("utf-8")
             self.send_response(status)
-            self._send_cors_headers()
+            self._send_cors_headers(allowed_origin=allowed_origin)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
 
+        def _check_host_and_origin(self) -> tuple[bool, str | None]:
+            if not _is_valid_loopback_host(self.headers.get("Host")):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "ok": False,
+                        "outcome": "error",
+                        "error_category": "bad_input",
+                        "error": "Forbidden Host header (loopback host required).",
+                    },
+                )
+                return False, None
+            ok_origin, origin = self._origin_check()
+            if not ok_origin:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "ok": False,
+                        "outcome": "error",
+                        "error_category": "bad_input",
+                        "error": f"Origin {origin!r} is not in the bridge allowlist.",
+                    },
+                )
+                return False, None
+            return True, origin
+
+        def _check_token(self, allowed_origin: str | None) -> bool:
+            token = self.headers.get("X-ANC-Token") or ""
+            if not token:
+                auth = self.headers.get("Authorization") or ""
+                if auth.startswith("Bearer "):
+                    token = auth[7:].strip()
+            if not token or not hmac.compare_digest(token, state.session_token):
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {
+                        "ok": False,
+                        "outcome": "error",
+                        "error_category": "bad_input",
+                        "error": "Missing or invalid bridge session token (set X-ANC-Token header).",
+                    },
+                    allowed_origin=allowed_origin,
+                )
+                return False
+            return True
+
         def do_OPTIONS(self) -> None:
+            ok, allowed_origin = self._check_host_and_origin()
+            if not ok:
+                return
             self.send_response(HTTPStatus.NO_CONTENT)
-            self._send_cors_headers()
+            self._send_cors_headers(allowed_origin=allowed_origin)
             self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_GET(self) -> None:
+            ok, allowed_origin = self._check_host_and_origin()
+            if not ok:
+                return
+            if not self._check_token(allowed_origin):
+                return
             if self.path.rstrip("/") in ("", "/handshake", "/health"):
                 from mlx_compiler.sink_hygiene import webgpu_sink_contract
 
                 payload = {
                     "ok": True,
                     **state.handshake.to_dict(),
+                    "auth_required": True,
                     "mlx_ready": state.mlx_ready,
                     "max_mlx_samples": MAX_BRIDGE_MLX_N,
                     "model_tiers": {
@@ -149,11 +295,12 @@ def make_bridge_handler(state: AncBridgeState):
                     },
                     "pos0_sink_contract": webgpu_sink_contract(),
                 }
-                self._send_json(HTTPStatus.OK, payload)
+                self._send_json(HTTPStatus.OK, payload, allowed_origin=allowed_origin)
                 return
             self._send_json(
                 HTTPStatus.NOT_FOUND,
                 {"ok": False, "error_category": "bad_input", "error": f"Unknown path {self.path}"},
+                allowed_origin=allowed_origin,
             )
 
         def _read_json_body(self) -> tuple[dict[str, Any] | None, str | None, str | None]:
@@ -177,19 +324,27 @@ def make_bridge_handler(state: AncBridgeState):
             return data, None, None
 
         def _check_admission(self, body: dict[str, Any]) -> tuple[bool, str | None, str | None]:
-            proto = self.headers.get("X-ANC-Protocol") or body.get("protocol_version") or BRIDGE_PROTOCOL_VERSION
+            proto = self.headers.get("X-ANC-Protocol") or body.get("protocol_version")
             cat_sha = self.headers.get("X-ANC-Catalog-SHA256") or body.get("catalog_sha256")
             return state.handshake.check_client_admission(
-                client_protocol_version=str(proto),
+                client_protocol_version=str(proto) if proto else None,
                 expected_catalog_sha256=str(cat_sha) if cat_sha else None,
+                require_catalog_sha256=True,
             )
 
         def do_POST(self) -> None:
+            ok, allowed_origin = self._check_host_and_origin()
+            if not ok:
+                return
+            if not self._check_token(allowed_origin):
+                return
+
             body, err, cat = self._read_json_body()
             if body is None:
                 self._send_json(
                     HTTPStatus.REQUEST_ENTITY_TOO_LARGE if cat == "resource_exhausted" else HTTPStatus.BAD_REQUEST,
                     {"ok": False, "outcome": "error", "error_category": cat, "error": err},
+                    allowed_origin=allowed_origin,
                 )
                 return
 
@@ -198,6 +353,7 @@ def make_bridge_handler(state: AncBridgeState):
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
                     {"ok": False, "outcome": "error", "error_category": adm_cat, "error": adm_err},
+                    allowed_origin=allowed_origin,
                 )
                 return
 
@@ -214,28 +370,41 @@ def make_bridge_handler(state: AncBridgeState):
                             "error_category": "bad_input",
                             "error": f"Duplicate request_id {req_id!r} (state={prev_state}); do not silently replay.",
                         },
+                        allowed_origin=allowed_origin,
                     )
                     return
 
             path = self.path.rstrip("/")
             try:
-                if path == "/dudect":
-                    resp = self._handle_dudect(body)
-                elif path == "/opt-obj":
-                    resp = self._handle_opt_obj(body)
-                elif path == "/compile":
-                    resp = self._handle_compile(body)
-                elif path == "/relational-ct-repair":
-                    resp = self._handle_relational_ct_repair(body)
-                else:
-                    if req_id:
-                        with state.lock:
-                            state.ledger.finish(req_id, "error")
-                    self._send_json(
-                        HTTPStatus.NOT_FOUND,
-                        {"ok": False, "outcome": "error", "error_category": "bad_input", "error": f"Unknown path {path}"},
-                    )
-                    return
+                with state.exec_lock:
+                    if path == "/dudect":
+                        resp = self._handle_dudect(body)
+                    elif path == "/opt-obj":
+                        resp = self._handle_opt_obj(body)
+                    elif path == "/compile":
+                        resp = self._handle_compile(body)
+                    elif path == "/relational-ct-repair":
+                        resp = self._handle_relational_ct_repair(body)
+                    else:
+                        if req_id:
+                            with state.lock:
+                                state.ledger.finish(req_id, "error")
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {"ok": False, "outcome": "error", "error_category": "bad_input", "error": f"Unknown path {path}"},
+                            allowed_origin=allowed_origin,
+                        )
+                        return
+            except PayloadTooLargeError as exc:
+                if req_id:
+                    with state.lock:
+                        state.ledger.finish(req_id, "error")
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"ok": False, "outcome": "error", "error_category": "resource_exhausted", "error": str(exc)},
+                    allowed_origin=allowed_origin,
+                )
+                return
             except (ValueError, KeyError, TypeError) as exc:
                 if req_id:
                     with state.lock:
@@ -243,6 +412,7 @@ def make_bridge_handler(state: AncBridgeState):
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
                     {"ok": False, "outcome": "error", "error_category": "bad_input", "error": str(exc)},
+                    allowed_origin=allowed_origin,
                 )
                 return
             except Exception as exc:
@@ -257,6 +427,7 @@ def make_bridge_handler(state: AncBridgeState):
                         "error_category": "invariant_bug",
                         "error": f"{type(exc).__name__}: {exc}",
                     },
+                    allowed_origin=allowed_origin,
                 )
                 return
 
@@ -264,11 +435,14 @@ def make_bridge_handler(state: AncBridgeState):
                 with state.lock:
                     state.ledger.finish(req_id, "ok" if resp.get("ok") else "error")
             code = HTTPStatus.OK if resp.get("ok") else HTTPStatus.BAD_REQUEST
-            self._send_json(code, resp)
+            self._send_json(code, resp, allowed_origin=allowed_origin)
 
         def _handle_dudect(self, body: dict[str, Any]) -> dict[str, Any]:
-            cand_words = str(body.get("candidate_u32_words") or body.get("u32_words") or "")
-            base_words = body.get("baseline_u32_words")
+            cand_words = _check_text_limit(
+                body.get("candidate_u32_words") or body.get("u32_words") or "",
+                "candidate_u32_words",
+            ) or ""
+            base_words = _check_text_limit(body.get("baseline_u32_words"), "baseline_u32_words")
             abi = str(body.get("abi") or "mem64")
             if abi not in ("scalar", "neon", "mem64"):
                 raise ValueError(f"Unsupported ABI: {abi!r}")
@@ -278,7 +452,7 @@ def make_bridge_handler(state: AncBridgeState):
             name = str(body.get("name") or "studio_kernel")[:96]
 
             cand_raw = _parse_u32_words_to_bytes(cand_words)
-            ref_raw = _parse_u32_words_to_bytes(str(base_words)) if base_words else None
+            ref_raw = _parse_u32_words_to_bytes(base_words) if base_words else None
 
             cert = audit_kernel(
                 cand_raw,
@@ -330,6 +504,22 @@ def make_bridge_handler(state: AncBridgeState):
                 }
 
         def _handle_compile(self, body: dict[str, Any]) -> dict[str, Any]:
+            mode = str(body.get("mode") or "x86")
+            n = max(1, min(int(body.get("n", 4)), MAX_BRIDGE_MLX_N))
+            tests_json = _check_text_limit(body.get("tests_json"), "tests_json")
+            if mode == "spec":
+                spec = (_check_text_limit(body.get("spec") or "", "spec") or "").strip()
+                verify_c = _check_text_limit(body.get("verify_c"), "verify_c")
+                if not spec:
+                    raise ValueError("Missing `spec` text")
+                c_code = x86_asm = None
+            else:
+                c_code = _check_text_limit(body.get("c_code"), "c_code")
+                x86_asm = _check_text_limit(body.get("x86_asm"), "x86_asm")
+                spec = verify_c = None
+                if not c_code and not x86_asm:
+                    raise ValueError("Provide `c_code` or `x86_asm`")
+
             if not state.mlx_ready:
                 return {
                     "ok": False,
@@ -337,30 +527,21 @@ def make_bridge_handler(state: AncBridgeState):
                     "error_category": "resource_exhausted",
                     "error": "Offline MLX adapter `exp52_r6_x86_to_arm64` is not installed in this environment.",
                 }
-            mode = str(body.get("mode") or "x86")
-            n = max(1, min(int(body.get("n", 4)), MAX_BRIDGE_MLX_N))
             t0 = time.perf_counter()
             from mlx_compiler.mcp_server import anc_compile_spec, anc_compile_x86
 
             if mode == "spec":
-                spec = str(body.get("spec") or "").strip()
-                if not spec:
-                    raise ValueError("Missing `spec` text")
                 res = anc_compile_spec(
-                    spec=spec,
-                    verify_c=body.get("verify_c"),
-                    tests_json=body.get("tests_json"),
+                    spec=spec or "",
+                    verify_c=verify_c,
+                    tests_json=tests_json,
                     n_samples=n,
                 )
             else:
-                c_code = body.get("c_code")
-                x86_asm = body.get("x86_asm")
-                if not c_code and not x86_asm:
-                    raise ValueError("Provide `c_code` or `x86_asm`")
                 res = anc_compile_x86(
                     c_code=c_code,
                     x86_asm=x86_asm,
-                    tests_json=body.get("tests_json"),
+                    tests_json=tests_json,
                     n_samples=n,
                 )
             return {
@@ -481,10 +662,16 @@ def create_bridge_server(
     port: int = 8765,
     *,
     max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+    session_token: str | None = None,
+    allowed_origins: tuple[str, ...] | None = None,
 ) -> tuple[ThreadingHTTPServer, AncBridgeState]:
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError(f"Refusing to bind anc-bridge to non-loopback host {host!r}")
-    state = AncBridgeState(max_frame_bytes=max_frame_bytes)
+    state = AncBridgeState(
+        max_frame_bytes=max_frame_bytes,
+        session_token=session_token,
+        allowed_origins=allowed_origins,
+    )
     server = ThreadingHTTPServer((host, port), make_bridge_handler(state))
     return server, state
 
@@ -496,14 +683,28 @@ def main(argv: list[str] | None = None, prog: str = "anc bridge") -> int:
     )
     p.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1)")
     p.add_argument("--port", type=int, default=8765, help="Loopback bind port (default: 8765)")
+    p.add_argument("--token", default=None, help="Explicit session token (default: random per-launch token)")
+    p.add_argument(
+        "--allow-origin",
+        action="append",
+        default=[],
+        help="Additional allowed browser Origin (repeatable; localhost/127.0.0.1 and Studio Pages are allowed by default)",
+    )
     args = p.parse_args(argv)
 
-    server, state = create_bridge_server(host=args.host, port=args.port)
+    server, state = create_bridge_server(
+        host=args.host,
+        port=args.port,
+        session_token=args.token,
+        allowed_origins=tuple(args.allow_origin) if args.allow_origin else None,
+    )
     print(
         json.dumps(
             {
                 "status": "listening",
                 "url": f"http://{args.host}:{args.port}",
+                "session_token": state.session_token,
+                "token_header": "X-ANC-Token",
                 **state.handshake.to_dict(),
                 "mlx_ready": state.mlx_ready,
             },
@@ -511,6 +712,10 @@ def main(argv: list[str] | None = None, prog: str = "anc bridge") -> int:
         ),
         flush=True,
     )
+    sys.stderr.write(
+        f"[anc-bridge] Session token (paste into Studio or send via X-ANC-Token): {state.session_token}\n"
+    )
+    sys.stderr.flush()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

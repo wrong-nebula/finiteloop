@@ -25,6 +25,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from verifier.toolchain import find_sandbox_exec
+
 SANDBOX_EXEC_BIN = Path("/usr/bin/sandbox-exec")
 
 SEATBELT_PROFILE = """(version 1)
@@ -144,8 +146,14 @@ finally:
 '''
 
 
+def _effective_sandbox_exec() -> Path | None:
+    if os.environ.get("SANDBOX_EXEC", "").strip():
+        return find_sandbox_exec()
+    return SANDBOX_EXEC_BIN if SANDBOX_EXEC_BIN.exists() else find_sandbox_exec()
+
+
 def seatbelt_available() -> bool:
-    return platform.system() == "Darwin" and SANDBOX_EXEC_BIN.exists()
+    return platform.system() == "Darwin" and _effective_sandbox_exec() is not None
 
 
 def _truncate_str(text: str, limit: int) -> tuple[str, bool]:
@@ -170,11 +178,12 @@ def run_anc_code(
     if not code or not code.strip():
         return {"ok": False, "error": "Empty `code` script.", "elapsed_ms": 0.0}
 
-    use_seatbelt = seatbelt_available()
-    if not use_seatbelt:
+    sandbox_bin = _effective_sandbox_exec()
+    use_seatbelt = platform.system() == "Darwin" and sandbox_bin is not None
+    if not use_seatbelt or sandbox_bin is None:
         return {
             "ok": False,
-            "error": "Seatbelt sandbox (`/usr/bin/sandbox-exec`) is unavailable; refusing unsandboxed `anc_run` execution (fail-closed).",
+            "error": "Seatbelt sandbox (`sandbox-exec`) is unavailable; refusing unsandboxed `anc_run` execution (fail-closed).",
             "error_category": "sandbox_unavailable",
             "sandboxed": False,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
@@ -184,7 +193,7 @@ def run_anc_code(
     os.set_inheritable(child_sock.fileno(), True)
 
     cmd = [
-        str(SANDBOX_EXEC_BIN),
+        str(sandbox_bin),
         "-p",
         SEATBELT_PROFILE,
         sys.executable,

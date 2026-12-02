@@ -391,8 +391,13 @@ def test_bridge_http_server_handshake_dudect_and_opt_obj(tmp_path: Path) -> None
     th = threading.Thread(target=server.serve_forever, daemon=True)
     th.start()
     try:
-        # 1. GET /handshake
-        with urllib.request.urlopen(f"{base_url}/handshake", timeout=5) as resp:
+        # 1. GET /handshake (authenticated with per-launch session token)
+        hs_req = urllib.request.Request(
+            f"{base_url}/handshake",
+            headers={"X-ANC-Token": state.session_token},
+            method="GET",
+        )
+        with urllib.request.urlopen(hs_req, timeout=5) as resp:
             hs = json.loads(resp.read().decode("utf-8"))
         assert hs["ok"] is True
         assert hs["protocol_version"] == BRIDGE_PROTOCOL_VERSION
@@ -402,6 +407,7 @@ def test_bridge_http_server_handshake_dudect_and_opt_obj(tmp_path: Path) -> None
         cand_words = "3dc00000 3dc00021 6e211c00 6e30a800 1e260008 7100011f 5a9f03e0 d65f03c0"
         req_headers = {
             "Content-Type": "application/json",
+            "X-ANC-Token": state.session_token,
             "X-ANC-Protocol": BRIDGE_PROTOCOL_VERSION,
             "X-ANC-Catalog-SHA256": hs["catalog_sha256"],
             "X-ANC-Request-ID": "test-dudect-001",
@@ -468,6 +474,7 @@ def test_bridge_http_server_handshake_dudect_and_opt_obj(tmp_path: Path) -> None
             ).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
+                "X-ANC-Token": state.session_token,
                 "X-ANC-Protocol": BRIDGE_PROTOCOL_VERSION,
                 "X-ANC-Catalog-SHA256": hs["catalog_sha256"],
                 "X-ANC-Request-ID": "test-optobj-001",

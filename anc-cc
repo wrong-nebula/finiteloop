@@ -1,23 +1,8 @@
 #!/usr/bin/env python3
-"""Drop-in `CC=./anc-cc` Apple Clang wrapper that runs Z3+M1 verified `./anc-opt` on every compiled `.o`.
-
-Usage:
-    CC=./anc-cc make
-    ./anc-cc -O2 -c crypto_lib.c -o crypto_lib.o
-    ./anc-cc crypto_lib.o main.c -o demo
-
-Environment flags:
-    ANC_CC_VERBOSE=1   Print per-object optimization summary to stderr
-    ANC_CC_DUDECT=1    Also run live Apple Silicon `dudect` on patched symbols
-    ANC_CC_MANIFEST=1  Write `<obj>.anc-proof.json` alongside every compiled `.o`
-    ANC_CC_DISABLE=1   Pass directly through to `/usr/bin/clang` without patching
-"""
+"""Drop-in `CC=./anc-cc` Apple Clang wrapper that runs Z3+M1 verified `./anc-opt` on every compiled `.o`."""
 
 from __future__ import annotations
 
-import os
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -25,92 +10,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-
-def _find_compile_obj_output(argv: list[str]) -> Path | None:
-    """If this clang invocation compiles a single translation unit with `-c`, return its `.o` path."""
-    if "-c" not in argv:
-        return None
-    if any(f in argv for f in ("-E", "-S", "-fsyntax-only", "--version", "-v")):
-        return None
-    out_path: str | None = None
-    src_files: list[str] = []
-    i = 0
-    while i < len(argv):
-        a = argv[i]
-        if a == "-o" and i + 1 < len(argv):
-            out_path = argv[i + 1]
-            i += 2
-            continue
-        if a.startswith("-o") and len(a) > 2:
-            out_path = a[2:]
-            i += 1
-            continue
-        if a in ("-I", "-isystem", "-include", "-D", "-U", "-arch", "-target", "--target", "-x", "-MF", "-MT", "-MQ"):
-            i += 2
-            continue
-        if not a.startswith("-") and Path(a).suffix.lower() in (".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".s", ".S"):
-            src_files.append(a)
-        i += 1
-    if out_path is not None:
-        p = Path(out_path)
-        return p if p.exists() and p.suffix == ".o" else None
-    if len(src_files) == 1:
-        p = Path(Path(src_files[0]).stem + ".o")
-        return p if p.exists() else None
-    return None
-
-
-def _resolve_real_cc() -> str:
-    env_cc = os.environ.get("ANC_REAL_CC")
-    if env_cc:
-        return env_cc
-    if Path("/usr/bin/clang").exists():
-        return "/usr/bin/clang"
-    return shutil.which("clang") or shutil.which("cc") or "clang"
-
-
-def main() -> int:
-    argv = sys.argv[1:]
-    rc = subprocess.call([_resolve_real_cc(), *argv])
-    if rc != 0 or os.environ.get("ANC_CC_DISABLE") == "1":
-        return rc
-
-    obj = _find_compile_obj_output(argv)
-    if obj is None or obj.name.startswith("conftest"):
-        return 0
-
-    try:
-        from anc_opt.optimizer import optimize_object_file
-
-        run_dudect = os.environ.get("ANC_CC_DUDECT") == "1"
-        use_neural = os.environ.get("ANC_CC_NEURAL") == "1"
-        backup_orig = os.environ.get("ANC_CC_BACKUP_ORIG") == "1"
-        orig_backup = Path(f"{obj}.orig.o") if backup_orig else None
-        if orig_backup is not None:
-            shutil.copy2(obj, orig_backup)
-        manifest_p = Path(f"{obj}.anc-proof.json") if os.environ.get("ANC_CC_MANIFEST") == "1" else None
-        rep = optimize_object_file(
-            obj,
-            obj,
-            repair_ct=True,
-            run_dudect=run_dudect,
-            neural=use_neural,
-            manifest_out=manifest_p,
-        )
-        if orig_backup is not None and rep["summary"]["patched_symbols"] == 0:
-            orig_backup.unlink(missing_ok=True)
-        if os.environ.get("ANC_CC_VERBOSE") == "1":
-            s = rep["summary"]
-            sys.stderr.write(
-                f"[anc-cc] {obj}: patched {s['patched_symbols']}/{s['total_symbols']} symbols "
-                f"(ct_repaired={s['ct_leaks_repaired']}, superopt={s['superopt_wins']}, "
-                f"saved={s['active_code_bytes_saved']}B)\n"
-            )
-    except Exception as exc:
-        if os.environ.get("ANC_CC_VERBOSE") == "1":
-            sys.stderr.write(f"[anc-cc] skipped {obj}: {exc}\n")
-    return 0
-
+from anc_opt.cc_wrapper import main
 
 if __name__ == "__main__":
     sys.exit(main())

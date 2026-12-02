@@ -35,13 +35,12 @@ def ensure_diff_oracle_binary() -> Path:
         raise RuntimeError("M1 differential oracle requires macOS arm64 (Apple Silicon).")
     if ORACLE_BIN.exists() and ORACLE_BIN.stat().st_mtime >= ORACLE_SRC.stat().st_mtime:
         return ORACLE_BIN
-    env = dict(os.environ)
-    if "DEVELOPER_DIR" not in env and Path("/Library/Developer/CommandLineTools").exists():
-        env["DEVELOPER_DIR"] = "/Library/Developer/CommandLineTools"
+    from verifier.toolchain import find_clang, toolchain_env
+
     subprocess.run(
-        ["/usr/bin/clang", "-O2", "-Wall", "-Wextra", "-arch", "arm64", str(ORACLE_SRC), "-o", str(ORACLE_BIN)],
+        [find_clang(), "-O2", "-Wall", "-Wextra", "-arch", "arm64", str(ORACLE_SRC), "-o", str(ORACLE_BIN)],
         check=True,
-        env=env,
+        env=toolchain_env(),
     )
     return ORACLE_BIN
 

@@ -986,75 +986,83 @@ def recheck_object_pair(
         cert_replay: dict[str, Any] | None = None
         mem_in_rw = False
         mem_x2_buf = False
+        used_loop_induction = False
+        lp2: Any = None
 
         if not sym_errors:
-            if abi == "scalar":
-                z3_res = prove_arm64_equiv_z3(
-                    s1.active_raw,
-                    s2.active_raw,
-                    timeout_ms=timeout_ms,
-                    rlimit=DEFAULT_Z3_RLIMIT,
-                    return_smt2=True,
-                )
-            elif abi == "branched_scalar":
-                z3_res = prove_branched_scalar_equiv_z3(
-                    s1.active_raw,
-                    s2.active_raw,
-                    timeout_ms=timeout_ms,
-                    rlimit=DEFAULT_MEM64_Z3_RLIMIT,
-                    return_smt2=True,
-                )
-            elif abi == "neon":
-                z3_res = prove_neon_equiv_z3(
-                    s1.active_raw,
-                    s2.active_raw,
-                    timeout_ms=timeout_ms,
-                    rlimit=DEFAULT_NEON_Z3_RLIMIT,
-                    return_smt2=True,
-                )
-            elif abi == "mem64":
-                # Soundly detect whether the ORIGINAL baseline writes `in_buf` (`x0`)
-                # and/or dereferences a 3rd RO buffer in `x2`: only enable `in_rw`/`x2_is_buf`
-                # when `s1` itself fails `bounds_proved` under stricter modes.
-                an_base_ro = analyze_mem64_z3(s1.active_raw, timeout_ms=timeout_ms, in_rw=False, x2_is_buf=False)
-                if not an_base_ro.get("bounds_proved"):
-                    an_base_rw = analyze_mem64_z3(s1.active_raw, timeout_ms=timeout_ms, in_rw=True, x2_is_buf=False)
-                    if an_base_rw.get("bounds_proved"):
-                        mem_in_rw = True
-                    else:
-                        an_base_rw3 = analyze_mem64_z3(s1.active_raw, timeout_ms=timeout_ms, in_rw=True, x2_is_buf=True)
-                        if an_base_rw3.get("bounds_proved"):
-                            mem_in_rw = True
-                            mem_x2_buf = True
-
-                lp1 = extract_fixed_trip_loop(s1.active_raw)
-                lp2 = extract_fixed_trip_loop(s2.active_raw) if lp1 is not None else None
-                used_loop_induction = False
-                if lp1 is not None and lp2 is not None and (lp1.trip_count >= 2 or lp2.trip_count >= 2):
-                    z3_res = prove_mem64_loop_inductive_equiv_z3(
+            def _run_abi_z3(t_ms: int) -> dict[str, Any]:
+                nonlocal mem_in_rw, mem_x2_buf, used_loop_induction, lp2
+                if abi == "scalar":
+                    return prove_arm64_equiv_z3(
                         s1.active_raw,
                         s2.active_raw,
-                        in_rw=mem_in_rw,
-                        timeout_ms=timeout_ms,
+                        timeout_ms=t_ms,
+                        rlimit=DEFAULT_Z3_RLIMIT,
                         return_smt2=True,
                     )
-                    if z3_res.get("proved_equiv"):
-                        used_loop_induction = True
-                        if lp2.rk_reg_idx is not None:
-                            mem_x2_buf = True
-                if not used_loop_induction:
-                    z3_res = prove_mem64_equiv_z3(
+                if abi == "branched_scalar":
+                    return prove_branched_scalar_equiv_z3(
                         s1.active_raw,
                         s2.active_raw,
-                        timeout_ms=timeout_ms,
+                        timeout_ms=t_ms,
+                        rlimit=DEFAULT_MEM64_Z3_RLIMIT,
+                        return_smt2=True,
+                    )
+                if abi == "neon":
+                    return prove_neon_equiv_z3(
+                        s1.active_raw,
+                        s2.active_raw,
+                        timeout_ms=t_ms,
+                        rlimit=DEFAULT_NEON_Z3_RLIMIT,
+                        return_smt2=True,
+                    )
+                if abi == "mem64":
+                    # Soundly detect whether the ORIGINAL baseline writes `in_buf` (`x0`)
+                    # and/or dereferences a 3rd RO buffer in `x2`: only enable `in_rw`/`x2_is_buf`
+                    # when `s1` itself fails `bounds_proved` under stricter modes.
+                    an_base_ro = analyze_mem64_z3(s1.active_raw, timeout_ms=t_ms, in_rw=False, x2_is_buf=False)
+                    if not an_base_ro.get("bounds_proved"):
+                        an_base_rw = analyze_mem64_z3(s1.active_raw, timeout_ms=t_ms, in_rw=True, x2_is_buf=False)
+                        if an_base_rw.get("bounds_proved"):
+                            mem_in_rw = True
+                        else:
+                            an_base_rw3 = analyze_mem64_z3(s1.active_raw, timeout_ms=t_ms, in_rw=True, x2_is_buf=True)
+                            if an_base_rw3.get("bounds_proved"):
+                                mem_in_rw = True
+                                mem_x2_buf = True
+
+                    lp1 = extract_fixed_trip_loop(s1.active_raw)
+                    lp2 = extract_fixed_trip_loop(s2.active_raw) if lp1 is not None else None
+                    if lp1 is not None and lp2 is not None and (lp1.trip_count >= 2 or lp2.trip_count >= 2):
+                        lp_res = prove_mem64_loop_inductive_equiv_z3(
+                            s1.active_raw,
+                            s2.active_raw,
+                            in_rw=mem_in_rw,
+                            timeout_ms=t_ms,
+                            return_smt2=True,
+                            alias_mode=alias_mode,
+                        )
+                        if lp_res.get("proved_equiv"):
+                            used_loop_induction = True
+                            if lp2.rk_reg_idx is not None:
+                                mem_x2_buf = True
+                            return lp_res
+                    return prove_mem64_equiv_z3(
+                        s1.active_raw,
+                        s2.active_raw,
+                        timeout_ms=t_ms,
                         rlimit=DEFAULT_MEM64_Z3_RLIMIT,
                         in_rw=mem_in_rw,
                         x2_is_buf=mem_x2_buf,
                         return_smt2=True,
                         alias_mode=alias_mode,
                     )
-            else:
                 sym_errors.append("unsupported_abi_for_cleanroom_recheck")
+                return {"available": True, "proved_equiv": False, "status": "unsupported_abi"}
+
+            z3_res = _run_abi_z3(timeout_ms)
+            if not z3_res.get("proved_equiv") and "timeout" in str(z3_res.get("status", "")).lower():
+                z3_res = _run_abi_z3(timeout_ms * 2)
 
             if not z3_res.get("proved_equiv"):
                 # Check whether this relocation-free leaf was region-patched in-place (e.g. zero_store_coalesce)

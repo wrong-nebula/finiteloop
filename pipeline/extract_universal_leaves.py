@@ -141,13 +141,20 @@ def parse_macho_functions(
 ) -> dict[str, FuncSlice]:
     """Parse named __TEXT,__text functions with exact LC_FUNCTION_STARTS boundaries."""
     base = slice_off
-    magic, _cputype, _cpusub, _filetype, ncmds, _sizeofcmds, _flags, _res = struct.unpack_from(
+    slice_end = min(len(mm), base + slice_sz)
+    if slice_end - base < 32:
+        return {}
+    magic, _cputype, _cpusub, _filetype, ncmds, sizeofcmds, _flags, _res = struct.unpack_from(
         "<IIIIIIII", mm, base
     )
     if magic != MH_MAGIC_64:
         return {}
+    max_cmds = (slice_end - base - 32) // 8
+    if ncmds > max_cmds or sizeofcmds > (slice_end - base - 32):
+        return {}
 
     pos = base + 32
+    cmds_end = (base + 32 + sizeofcmds) if sizeofcmds > 0 else slice_end
     text_seg_vmaddr = 0
     text_sect_addr = 0
     text_sect_size = 0
@@ -159,12 +166,20 @@ def parse_macho_functions(
     fn_starts_off = fn_starts_size = 0
 
     for _ in range(ncmds):
+        if pos + 8 > cmds_end:
+            return {}
         cmd, cmdsize = struct.unpack_from("<II", mm, pos)
+        if cmdsize < 8 or pos + cmdsize > cmds_end:
+            return {}
         if cmd == LC_SEGMENT_64:
+            if cmdsize < 72:
+                return {}
             segname = bytes(mm[pos + 8 : pos + 24]).split(b"\x00", 1)[0]
             vmaddr, _vmsize, _fileoff, _filesize, _maxp, _initp, nsects, _sflags = struct.unpack_from(
                 "<QQQQIIII", mm, pos + 24
             )
+            if nsects > (cmdsize - 72) // 80:
+                return {}
             if segname == b"__TEXT":
                 text_seg_vmaddr = vmaddr
             spos = pos + 72
@@ -180,12 +195,20 @@ def parse_macho_functions(
                     text_sect_idx = sect_counter
                 spos += 80
         elif cmd == LC_SYMTAB:
+            if cmdsize < 24:
+                return {}
             symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", mm, pos + 8)
         elif cmd == LC_FUNCTION_STARTS:
+            if cmdsize < 16:
+                return {}
             fn_starts_off, fn_starts_size = struct.unpack_from("<II", mm, pos + 8)
         pos += cmdsize
 
     if text_sect_size == 0 or nsyms == 0:
+        return {}
+    if symoff > (slice_end - base) or nsyms > (slice_end - base - symoff) // 16:
+        return {}
+    if stroff > (slice_end - base) or strsize > (slice_end - base - stroff):
         return {}
 
     # Decode function start addresses

@@ -560,6 +560,17 @@ def anc_opt_obj(
     )
 
 
+MAX_MCP_SOURCE_BYTES = 64 * 1024  # 64 KiB cap for c_code / x86_asm / anc_run source
+
+
+def _check_mcp_source_size(text: str | None, field_name: str) -> str | None:
+    if text is None:
+        return None
+    if len(text.encode("utf-8")) > MAX_MCP_SOURCE_BYTES:
+        raise ValueError(f"{field_name} exceeds {MAX_MCP_SOURCE_BYTES}-byte limit")
+    return text
+
+
 @mcp.tool()
 def anc_compile_spec(
     spec: str,
@@ -573,6 +584,9 @@ def anc_compile_spec(
     symbol: str = "_anc_fn",
 ) -> dict[str, Any]:
     """Compile a plain-English leaf function specification directly into M1-verified raw ARM64 machine code."""
+    _check_mcp_source_size(spec, "spec")
+    _check_mcp_source_size(verify_c, "verify_c")
+    _check_mcp_source_size(tests_json, "tests_json")
     n = max(1, min(int(n_samples), MAX_SAFE_N))
     adapter_key = adapter if adapter in ("spec_to_arm64", "spec_para_to_arm64") else "spec_to_arm64"
     inputs, expected, baseline_arm64 = _build_oracle(tests_json, verify_c)
@@ -604,6 +618,12 @@ def anc_compile_x86(
     """Translate a C leaf function (`c_code`) or raw x86_64 AT&T assembly (`x86_asm`) directly into M1-verified raw ARM64."""
     if not c_code and not x86_asm:
         return {"status": "error", "verified": False, "error": "Provide either `c_code` or `x86_asm`."}
+    try:
+        _check_mcp_source_size(c_code, "c_code")
+        _check_mcp_source_size(x86_asm, "x86_asm")
+        _check_mcp_source_size(tests_json, "tests_json")
+    except ValueError as exc:
+        return {"status": "error", "verified": False, "error": str(exc)}
     n = max(1, min(int(n_samples), MAX_SAFE_N))
     inputs = expected = baseline_arm64 = None
     pool = _get_verifier_pool()
@@ -1036,6 +1056,11 @@ def anc_run(code: str, timeout_s: int = 30) -> dict[str, Any]:
 
     Use `return <json-serializable value>` to return structured results (stdout & return capped at 16 KB).
     """
+    if len(str(code).encode("utf-8")) > MAX_MCP_SOURCE_BYTES:
+        return {
+            "ok": False,
+            "error": f"anc_run code exceeds {MAX_MCP_SOURCE_BYTES}-byte limit",
+        }
 
     def _safe_verify(**kw: Any) -> dict[str, Any]:
         if kw.get("emit_obj"):
@@ -1094,5 +1119,9 @@ def anc_run(code: str, timeout_s: int = 30) -> dict[str, Any]:
     )
 
 
-if __name__ == "__main__":
+def main() -> None:
     mcp.run()
+
+
+if __name__ == "__main__":
+    main()

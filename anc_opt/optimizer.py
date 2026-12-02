@@ -55,14 +55,17 @@ from verifier.trust_boundary import get_assumptions_and_departures
 
 
 def _assemble_arm64_text(asm_lines: list[str]) -> bytes:
+    from verifier.toolchain import find_clang, toolchain_env
+
     with tempfile.TemporaryDirectory() as td:
         s_p, o_p = Path(td) / "peep.s", Path(td) / "peep.o"
         body = "\n".join(f"    {ln}" for ln in asm_lines)
         s_p.write_text(f".text\n.global _fn\n.p2align 2\n_fn:\n{body}\n")
         subprocess.check_call(
-            ["/usr/bin/clang", "-arch", "arm64", "-mcpu=apple-m1", "-c", str(s_p), "-o", str(o_p)],
+            [find_clang(), "-arch", "arm64", "-mcpu=apple-m1", "-c", str(s_p), "-o", str(o_p)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
+            env=toolchain_env(),
         )
         return next(iter(extract_obj_symbols(o_p).values()))
 
@@ -289,6 +292,7 @@ def _optimize_mem64_symbol(
             in_rw=in_rw,
             x2_is_buf=x2_is_buf,
             alias_mode=alias_mode,
+            ext_pool=ext_pool,
         )
         if not cert["certified"]:
             continue
@@ -341,7 +345,7 @@ def _optimize_branched_scalar_symbol(
     run_dudect: bool,
     dudect_rounds: int,
     timeout_ms: int,
-    ext_pool: ExtendedVerifierPool,
+    scalar_pool: ARM64VerifierPool | None = None,
 ) -> dict[str, Any]:
     if not repair_ct:
         return {
@@ -352,53 +356,45 @@ def _optimize_branched_scalar_symbol(
             "orig_bytes": len(sym.raw),
             "orig_ct_static": False,
         }
-    from cryptogate.engine import _default_scalar_vectors
-
-    s_vecs = _default_scalar_vectors()
-    # Evaluate branched reference using mem64 runner (accepts branches safely!)
-    # Use small deterministic inputs where x0..x3 match scalar test vectors
-    scalar_pool = ARM64VerifierPool(num_workers=1)
-    try:
-        for cand_name, cand_raw in _get_scalar_bank():
-            if len(cand_raw) > sym.slot_bytes:
-                continue
-            z3_b = prove_scalar_branched_equiv_z3(sym.raw, cand_raw, timeout_ms=timeout_ms)
-            if not z3_b.get("proved_equiv"):
-                continue
-            cert = audit_kernel(
-                cand_raw,
-                abi="scalar",
-                ref_raw=None,
-                name=f"{sym.name}->{cand_name}",
-                run_dudect=run_dudect,
-                dudect_rounds=dudect_rounds,
-                timeout_ms=timeout_ms,
-            )
-            if not cert["certified"]:
-                continue
-            size_delta = len(cand_raw) - len(sym.raw)
-            return {
-                "symbol": sym.name,
-                "abi": "branched_scalar",
-                "status": "patched",
-                "patched": True,
-                "reason": "ct_leak_repaired",
-                "candidate_name": cand_name,
-                "orig_bytes": len(sym.raw),
-                "new_bytes": len(cand_raw),
-                "size_delta_bytes": size_delta,
-                "size_delta_pct": round(100.0 * size_delta / len(sym.raw), 1),
-                "orig_ct_static": False,
-                "orig_violations": ["secret_dependent_branch"],
-                "new_verdict": cert["verdict"],
-                "speedup_x": None,
-                "welch_t": cert["layers"]["layer2_silicon_dudect"].get("welch_t"),
-                "z3_status": z3_b.get("status"),
-                "certificate_sha256": cert["certificate_sha256"],
-                "new_raw": cand_raw,
-            }
-    finally:
-        scalar_pool.close()
+    for cand_name, cand_raw in _get_scalar_bank():
+        if len(cand_raw) > sym.slot_bytes:
+            continue
+        z3_b = prove_scalar_branched_equiv_z3(sym.raw, cand_raw, timeout_ms=timeout_ms)
+        if not z3_b.get("proved_equiv"):
+            continue
+        cert = audit_kernel(
+            cand_raw,
+            abi="scalar",
+            ref_raw=None,
+            name=f"{sym.name}->{cand_name}",
+            run_dudect=run_dudect,
+            dudect_rounds=dudect_rounds,
+            timeout_ms=timeout_ms,
+            scalar_pool=scalar_pool,
+        )
+        if not cert["certified"]:
+            continue
+        size_delta = len(cand_raw) - len(sym.raw)
+        return {
+            "symbol": sym.name,
+            "abi": "branched_scalar",
+            "status": "patched",
+            "patched": True,
+            "reason": "ct_leak_repaired",
+            "candidate_name": cand_name,
+            "orig_bytes": len(sym.raw),
+            "new_bytes": len(cand_raw),
+            "size_delta_bytes": size_delta,
+            "size_delta_pct": round(100.0 * size_delta / len(sym.raw), 1),
+            "orig_ct_static": False,
+            "orig_violations": ["secret_dependent_branch"],
+            "new_verdict": cert["verdict"],
+            "speedup_x": None,
+            "welch_t": cert["layers"]["layer2_silicon_dudect"].get("welch_t"),
+            "z3_status": z3_b.get("status"),
+            "certificate_sha256": cert["certificate_sha256"],
+            "new_raw": cand_raw,
+        }
 
     return {
         "symbol": sym.name,
@@ -416,6 +412,7 @@ def _optimize_neon_symbol(
     run_dudect: bool,
     dudect_rounds: int,
     timeout_ms: int,
+    neon_pool: Any = None,
 ) -> dict[str, Any]:
     cands = _try_neon_xar_fusion(sym.raw)
     if not cands:
@@ -438,6 +435,7 @@ def _optimize_neon_symbol(
             run_dudect=run_dudect,
             dudect_rounds=dudect_rounds,
             timeout_ms=timeout_ms,
+            neon_pool=neon_pool,
         )
         if not cert["certified"]:
             continue
@@ -480,6 +478,7 @@ def _optimize_scalar_symbol(
     timeout_ms: int,
     neural: bool = False,
     neural_n: int = 4,
+    scalar_pool: ARM64VerifierPool | None = None,
 ) -> dict[str, Any]:
     ok_ct, _ = is_constant_time_arm64(sym.raw)
     cands = _try_scalar_peepholes(sym.raw)
@@ -490,7 +489,8 @@ def _optimize_scalar_symbol(
         from cryptogate.engine import _default_scalar_vectors
 
         s_vecs = _default_scalar_vectors()
-        sp = ARM64VerifierPool(num_workers=1)
+        owns_sp = scalar_pool is None
+        sp = scalar_pool if scalar_pool is not None else ARM64VerifierPool(num_workers=1)
         try:
             b_res = sp.verify_one(sym.raw.hex(), s_vecs, bench_iters=0, return_outputs=True)
             if b_res.ok and not b_res.crashed and b_res.outputs is not None:
@@ -501,7 +501,8 @@ def _optimize_scalar_symbol(
                     if c_res.ok and not c_res.crashed and c_res.passed == c_res.total:
                         cands.append((cand_name, cand_raw))
         finally:
-            sp.close()
+            if owns_sp:
+                sp.close()
 
     if neural and len(sym.raw) >= 12:
         cands.extend(_try_neural_scalar_superopt(sym.raw, n_samples=neural_n))
@@ -517,6 +518,7 @@ def _optimize_scalar_symbol(
             run_dudect=run_dudect,
             dudect_rounds=dudect_rounds,
             timeout_ms=timeout_ms,
+            scalar_pool=scalar_pool,
         )
         if not cert["certified"]:
             continue
@@ -664,6 +666,23 @@ def optimize_object_file(
 
     vecs = default_mem64_vectors(12)
     ext_pool = ExtendedVerifierPool(num_workers=1)
+    scalar_pool: ARM64VerifierPool | None = None
+    neon_pool: Any = None
+
+    def _get_scalar_pool() -> ARM64VerifierPool:
+        nonlocal scalar_pool
+        if scalar_pool is None:
+            scalar_pool = ARM64VerifierPool(num_workers=1)
+        return scalar_pool
+
+    def _get_neon_pool() -> Any:
+        nonlocal neon_pool
+        if neon_pool is None:
+            from verifier.neon_client import NeonVerifierPool
+
+            neon_pool = NeonVerifierPool(num_workers=1)
+        return neon_pool
+
     try:
         for sym in syms:
             abi = classify_symbol_abi(sym)
@@ -706,7 +725,7 @@ def optimize_object_file(
                     run_dudect=run_dudect,
                     dudect_rounds=dudect_rounds,
                     timeout_ms=timeout_ms,
-                    ext_pool=ext_pool,
+                    scalar_pool=_get_scalar_pool(),
                 )
             elif abi == "neon":
                 r = _optimize_neon_symbol(
@@ -714,6 +733,7 @@ def optimize_object_file(
                     run_dudect=run_dudect,
                     dudect_rounds=dudect_rounds,
                     timeout_ms=timeout_ms,
+                    neon_pool=_get_neon_pool(),
                 )
             else:
                 r = _optimize_scalar_symbol(
@@ -723,6 +743,7 @@ def optimize_object_file(
                     timeout_ms=timeout_ms,
                     neural=neural,
                     neural_n=neural_n,
+                    scalar_pool=_get_scalar_pool(),
                 )
 
             if not r.get("patched") and enable_regions:
@@ -737,6 +758,10 @@ def optimize_object_file(
             results.append(r)
     finally:
         ext_pool.close()
+        if scalar_pool is not None:
+            scalar_pool.close()
+        if neon_pool is not None:
+            neon_pool.close()
 
     applied = patch_macho_obj(in_path, out_path, patches, allow_reloc_safe=has_reloc_safe_patches)
     out_sha256 = hashlib.sha256(out_path.read_bytes()).hexdigest()
@@ -758,9 +783,11 @@ def optimize_object_file(
             "hardware_map_jit_executed": True,
             "hardware_dudect_executed": bool(run_dudect),
             "z3_smt_proved": True,
+            "alias_mode": alias_mode,
             "neural_enabled": bool(neural),
             "regions_enabled": bool(enable_regions),
         },
+        "alias_mode": alias_mode,
         "in_obj": str(in_path),
         "out_obj": str(out_path),
         "in_sha256": in_sha256,

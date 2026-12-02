@@ -9,8 +9,10 @@ import { parseMachOObject, type MachOSymbol, type ParsedMachO } from './engine/m
 import { autoPatchMachOWithZ3, type MachOAutoPatchResult } from './engine/machoPatcher';
 import {
   connectLocalBridge,
+  loadStoredBridgeToken,
   runBridgeDudect,
   runBridgeOptMachO,
+  saveStoredBridgeToken,
   type BridgeDudectReceipt,
   type BridgeHandshakeInfo,
   type BridgeOptObjResult,
@@ -437,16 +439,55 @@ export default function App() {
       setBridgeError(null);
       return;
     }
+    let token = loadStoredBridgeToken();
+    if (!token) {
+      const entered = window.prompt(
+        'Enter the per-launch session token printed by `./anc bridge` (stored locally in this browser):',
+        '',
+      );
+      if (!entered || !entered.trim()) {
+        setBridgeError('Bridge connection cancelled (session token required).');
+        return;
+      }
+      token = entered.trim();
+      saveStoredBridgeToken(token);
+    }
     setBridgeStatus('connecting');
     setBridgeError(null);
     try {
-      const hs = await connectLocalBridge();
+      const hs = await connectLocalBridge(token);
       setBridge(hs);
       setBridgeStatus('connected');
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('401')) {
+        saveStoredBridgeToken('');
+        const retry = window.prompt(
+          'Saved bridge token was rejected (401). Paste the current token from `./anc bridge`:',
+          '',
+        );
+        if (retry && retry.trim()) {
+          saveStoredBridgeToken(retry.trim());
+          try {
+            const hs = await connectLocalBridge(retry.trim());
+            setBridge(hs);
+            setBridgeStatus('connected');
+            return;
+          } catch (err2) {
+            setBridge(null);
+            setBridgeStatus('offline');
+            setBridgeError(err2 instanceof Error ? err2.message : String(err2));
+            return;
+          }
+        }
+      }
       setBridge(null);
       setBridgeStatus('offline');
-      setBridgeError('Local daemon not detected on 127.0.0.1:8765. Start with `./anc bridge`.');
+      setBridgeError(
+        msg.includes('401')
+          ? 'Bridge rejected session token (401). Click connect again to enter the current token.'
+          : 'Local daemon not detected on 127.0.0.1:8765. Start with `./anc bridge`.',
+      );
     }
   }, [bridge]);
 

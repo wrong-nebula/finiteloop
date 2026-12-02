@@ -55,9 +55,16 @@ Hybrid 12+1 tools:
 - **Neural compile tools (MLX adapters `exp52` & `exp51`):** `anc_compile_spec`, `anc_compile_x86`, `anc_compile_with_repair`.
 - **Code Mode (`anc_run`):** Sandboxed Python runner (`sandbox-exec` Seatbelt: no network, no direct file writes, no fork; parent `socketpair` RPC exposing `anc.verify_batch`, `anc.verify_mem`, `anc.prove_equiv`, `anc.audit_ct`, `anc.cryptogate_audit`, `anc.cryptogate_repair`, `anc.opt_obj`, `anc.lift_c`, `anc.disassemble`, allowlisted `anc.emit_obj`, `anc.compile_spec`, `anc.compile_x86`) for multi-step synthesis, peephole mutation search, Mach-O rewriting, and certification loops in ONE turn.
 
-## Test Suite (CPU-Only, ~2.6s, Zero GPU Load)
+## Test Suite (CPU-Only, Zero GPU Load)
 ```bash
+# Fast unit/security/CLI subset (~10–20s on Apple Silicon)
+pytest -q -m "not slow" tests/test_security_and_hardening.py tests/test_anc.py
+
+# Full tests/test_anc.py including Track 2/3 & Mach-O end-to-end (~1–2 min)
 pytest -q tests/test_anc.py
+
+# Entire repository test suite (~10–12 min across all Z3/M1 suites)
+pytest -q
 ```
 
 ## Key Modules

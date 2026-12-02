@@ -75,6 +75,12 @@ def build_parser(prog: str = "cryptogate") -> argparse.ArgumentParser:
     pa.add_argument("--ref-symbol", type=str, default="fn", help="Symbol name in --ref-c-file (default: fn)")
     pa.add_argument("--ref-hex", type=str, default=None, help="Optional reference raw ARM64 hex for Layer 3 Z3 proof")
     pa.add_argument("--secret-x2", action="store_true", help="Treat `x2` argument as secret in mem64 Layer 1 taint check")
+    pa.add_argument(
+        "--alias-mode",
+        choices=("disjoint", "partitions", "same_or_disjoint", "any"),
+        default="partitions",
+        help="Pointer aliasing model for mem64 Z3 equivalence proof (default: partitions)",
+    )
     pa.add_argument("--no-dudect", action="store_true", help="Skip live Apple Silicon dudect Welch t-test (fast static+Z3 CI mode)")
     pa.add_argument("--dudect-rounds", type=int, default=160, help="Number of dudect measurement rounds (default: 160)")
     pa.add_argument("--cert-out", type=Path, default=None, help="Write JSON CT certificate / CI report to this path")
@@ -89,6 +95,12 @@ def build_parser(prog: str = "cryptogate") -> argparse.ArgumentParser:
     pr.add_argument("--opt", type=str, default="-O1", help="Clang opt level for --c-file (default: -O1)")
     pr.add_argument("--abi", choices=("scalar", "mem64"), default="mem64")
     pr.add_argument("--secret-x2", action="store_true")
+    pr.add_argument(
+        "--alias-mode",
+        choices=("disjoint", "partitions", "same_or_disjoint", "any"),
+        default="partitions",
+        help="Pointer aliasing model for mem64 Z3 equivalence proof (default: partitions)",
+    )
     pr.add_argument("--no-dudect", action="store_true")
     pr.add_argument("--dudect-rounds", type=int, default=160)
     pr.add_argument("--emit-obj", type=Path, default=None, help="Emit linkable Mach-O `.o` for the certified CT repair")
@@ -153,6 +165,7 @@ def main(argv: list[str] | None = None, prog: str = "cryptogate") -> int:
             run_dudect=not args.no_dudect,
             dudect_rounds=args.dudect_rounds,
             secret_x2=args.secret_x2,
+            alias_mode=args.alias_mode,
         )
         if args.cert_out:
             args.cert_out.parent.mkdir(parents=True, exist_ok=True)
@@ -179,6 +192,7 @@ def main(argv: list[str] | None = None, prog: str = "cryptogate") -> int:
             run_dudect=not args.no_dudect,
             dudect_rounds=args.dudect_rounds,
             secret_x2=args.secret_x2,
+            alias_mode=args.alias_mode,
         )
         if res.get("repaired") and args.emit_obj and res.get("repaired_hex"):
             _emit_macho_obj(bytes.fromhex(res["repaired_hex"]), args.emit_obj, symbol=args.emit_symbol)

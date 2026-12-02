@@ -276,8 +276,8 @@ def run_cryptogate_suite(run_dudect: bool = True, dudect_rounds: int = 160) -> d
         audit_kernel(rc_chacha, abi="mem64", ref_raw=rb_chacha, name="chacha20_col_round_64", run_dudect=run_dudect, dudect_rounds=dudect_rounds),
         audit_kernel(rc_xar, abi="mem64", ref_raw=rb_xar, name="sha3_keccak_xar_64", run_dudect=run_dudect, dudect_rounds=dudect_rounds),
         audit_kernel(rc_memcmp, abi="mem64", ref_raw=rb_memcmp, name="ct_memcmp_32_neon", run_dudect=run_dudect, dudect_rounds=dudect_rounds),
-        audit_kernel(rc_cswap, abi="mem64", ref_raw=rb_cswap, name="ct_cswap_32_neon", run_dudect=run_dudect, dudect_rounds=dudect_rounds, secret_x2=True),
-        audit_kernel(rc_sbox, abi="mem64", ref_raw=rb_sbox, name="ct_sbox16_tbl_neon", run_dudect=run_dudect, dudect_rounds=dudect_rounds),
+        audit_kernel(rc_cswap, abi="mem64", ref_raw=rb_cswap, name="ct_cswap_32_neon", run_dudect=run_dudect, dudect_rounds=dudect_rounds, secret_x2=True, alias_mode="disjoint"),
+        audit_kernel(rc_sbox, abi="mem64", ref_raw=rb_sbox, name="ct_sbox16_tbl_neon", run_dudect=run_dudect, dudect_rounds=dudect_rounds, alias_mode="disjoint"),
         audit_kernel(raw_scalar_ct, abi="scalar", ref_raw=raw_scalar_ct, name="ct_poly_select_u64", run_dudect=run_dudect, dudect_rounds=dudect_rounds),
     ]
 
@@ -319,13 +319,13 @@ def run_cryptogate_suite(run_dudect: bool = True, dudect_rounds: int = 160) -> d
     # SUITE C: Automated Leaky-to-CT Repair & Certification (Must REPAIR 4/4)
     # -------------------------------------------------------------------------
     repair_specs = [
-        ("repair_early_exit_memcmp_32", rb_memcmp, "mem64", False),
-        ("repair_secret_sbox_cache_leak", rb_sbox, "mem64", False),
-        ("repair_secret_branch_cswap_32", rb_cswap, "mem64", True),
-        ("repair_branched_scalar_select", raw_scalar_branched, "scalar", False),
+        ("repair_early_exit_memcmp_32", rb_memcmp, "mem64", False, "partitions"),
+        ("repair_secret_sbox_cache_leak", rb_sbox, "mem64", False, "disjoint"),
+        ("repair_secret_branch_cswap_32", rb_cswap, "mem64", True, "disjoint"),
+        ("repair_branched_scalar_select", raw_scalar_branched, "scalar", False, "partitions"),
     ]
     suite_repairs = []
-    for nm, raw, abi, sec_x2 in repair_specs:
+    for nm, raw, abi, sec_x2, a_mode in repair_specs:
         rep = repair_leaky_kernel(
             raw,
             abi=abi,
@@ -333,6 +333,7 @@ def run_cryptogate_suite(run_dudect: bool = True, dudect_rounds: int = 160) -> d
             run_dudect=run_dudect,
             dudect_rounds=dudect_rounds,
             secret_x2=sec_x2,
+            alias_mode=a_mode,
         )
         suite_repairs.append({
             "name": nm,

@@ -53,13 +53,26 @@ class BridgeHandshake:
     def check_client_admission(
         self,
         *,
-        client_protocol_version: str,
+        client_protocol_version: str | None,
         expected_catalog_sha256: str | None = None,
+        require_catalog_sha256: bool = False,
     ) -> tuple[bool, str | None, ErrorCategory | None]:
+        if not client_protocol_version:
+            return (
+                False,
+                f"Missing client protocol_version (expected {self.protocol_version!r}).",
+                "bad_input",
+            )
         if client_protocol_version != self.protocol_version:
             return (
                 False,
                 f"Protocol version mismatch: client={client_protocol_version!r}, server={self.protocol_version!r}",
+                "bad_input",
+            )
+        if require_catalog_sha256 and not expected_catalog_sha256:
+            return (
+                False,
+                "Missing bridge catalog_sha256; complete /handshake before dispatching calls.",
                 "bad_input",
             )
         if expected_catalog_sha256 and expected_catalog_sha256 != self.catalog_sha256:

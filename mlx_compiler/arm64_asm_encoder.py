@@ -562,13 +562,15 @@ def _extract_macho_text(obj_bytes: bytes) -> bytes | None:
 def _assemble_via_clang_cached(asm_src: str) -> tuple[bytes | None, str | None]:
     """Assemble canonical ARM64 assembly via Apple Clang integrated assembler."""
     src = ".text\n.p2align 2\n" + asm_src + "\n"
+    from verifier.toolchain import find_clang
+
     with tempfile.TemporaryDirectory(prefix="anc_asm_") as td:
         s_path = Path(td) / "cand.s"
         o_path = Path(td) / "cand.o"
         s_path.write_text(src, encoding="utf-8")
         proc = subprocess.run(
             [
-                "/usr/bin/clang",
+                find_clang(),
                 "-x", "assembler",
                 "-target", "arm64-apple-macos",
                 "-c", str(s_path),

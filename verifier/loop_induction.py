@@ -51,6 +51,7 @@ from verifier.mem_lifter import (
     OUT_BASE,
     SP_SIZE,
     SP_TOP,
+    VALID_ALIAS_MODES,
     _bv,
     _eval_mem64_paths,
     _extract_in_bytes,
@@ -746,6 +747,7 @@ def prove_mem64_loop_inductive_equiv_z3(
     timeout_ms: int = 15000,
     return_smt2: bool = False,
     max_unroll_ratio: int = 4,
+    alias_mode: str = "disjoint",
 ) -> dict[str, Any]:
     """Formally prove full `K`-iteration equivalence of two fixed-trip ARM64 loops via sound induction.
 
@@ -755,7 +757,16 @@ def prove_mem64_loop_inductive_equiv_z3(
         `max(m_b, m_c) <= max_unroll_ratio`)
       - Read-only round-constant / round-key tables (`x2` pointer advancing by constant stride per step,
         universally quantified over ALL `2^512` round-constant slices `R` and ALL `2^512` states `S`).
+      - `alias_mode`: supports `"disjoint"`, `"partitions"`, `"same_or_disjoint"`, and `"any"`.
+        Obligations (1)–(3) prove that prologue `P` performs zero non-stack stores, loop body `L`
+        performs zero stores, and epilogue `E` performs zero non-stack loads while overwriting all
+        64 bytes of `dst` (`E(P(S)) == S`), so every load from `src`/`rk` strictly precedes every
+        store to `dst`. Obligation (4) then proves grouped-step equivalence under the caller's exact
+        `alias_mode` (`prove_mem64_equiv_z3(..., alias_mode=alias_mode)`), ensuring both pointer-
+        value and aliasing soundness.
     """
+    if alias_mode not in VALID_ALIAS_MODES:
+        raise ValueError(f"Unknown alias_mode {alias_mode!r}; expected one of {VALID_ALIAS_MODES}")
     t0 = time.perf_counter()
     loop_b = extract_fixed_trip_loop(base_raw)
     loop_c = extract_fixed_trip_loop(cand_raw)
@@ -763,6 +774,7 @@ def prove_mem64_loop_inductive_equiv_z3(
         return {
             "available": True,
             "proved_equiv": False,
+            "alias_mode": alias_mode,
             "status": "not_canonical_fixed_trip_loop",
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -774,6 +786,7 @@ def prove_mem64_loop_inductive_equiv_z3(
         return {
             "available": True,
             "proved_equiv": False,
+            "alias_mode": alias_mode,
             "status": f"trip_count_mismatch:{loop_b.trip_count}!={loop_c.trip_count}",
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -784,6 +797,7 @@ def prove_mem64_loop_inductive_equiv_z3(
         return {
             "available": True,
             "proved_equiv": False,
+            "alias_mode": alias_mode,
             "status": "rk_table_usage_mismatch",
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -795,6 +809,7 @@ def prove_mem64_loop_inductive_equiv_z3(
         return {
             "available": True,
             "proved_equiv": False,
+            "alias_mode": alias_mode,
             "status": "prologue_epilogue_io_mismatch",
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -841,7 +856,7 @@ def prove_mem64_loop_inductive_equiv_z3(
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
 
-    # Obligation (4): Grouped-step inductive equivalence:
+    # Obligation (4): Grouped-step inductive equivalence under the caller's exact `alias_mode`:
     # `∀ S ∈ {0,1}^512 [, ∀ R ∈ {0,1}^512]. F_base^{m_b}(S[, R]) == F_cand^{m_c}(S[, R])`
     step_base_raw = loop_b.with_trip_count(m_b)
     step_cand_raw = loop_c.with_trip_count(m_c)
@@ -852,6 +867,7 @@ def prove_mem64_loop_inductive_equiv_z3(
         in_rw=eff_in_rw,
         x2_is_buf=has_rk,
         return_smt2=return_smt2,
+        alias_mode=alias_mode,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     if not step_res.get("proved_equiv"):
@@ -876,6 +892,7 @@ def prove_mem64_loop_inductive_equiv_z3(
     out: dict[str, Any] = {
         **step_res,
         "proved_equiv": True,
+        "alias_mode": alias_mode,
         "proof_method": "rk_table_loop_induction" if has_rk else ("gcd_step_loop_induction" if (m_b > 1 or m_c > 1) else "lockstep_loop_induction"),
         "induction_trip_count": loop_b.trip_count,
         "induction_trip_count_cand": loop_c.trip_count,

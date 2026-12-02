@@ -50,23 +50,23 @@ _INV_COND = {
 
 
 def _assemble_arm64_insns(insns: list[str]) -> bytes | None:
-    env = dict(os.environ)
-    if "DEVELOPER_DIR" not in env and Path("/Library/Developer/CommandLineTools").exists():
-        env["DEVELOPER_DIR"] = "/Library/Developer/CommandLineTools"
+    from verifier.toolchain import find_clang, find_objdump, toolchain_env
+
+    env = toolchain_env()
     with tempfile.TemporaryDirectory(prefix="anc_diamond_asm_") as td:
         s_p = Path(td) / "d.s"
         o_p = Path(td) / "d.o"
         body = ".text\n.p2align 2\n  nop\n.globl _patch\n_patch:\n" + "".join(f"  {i}\n" for i in insns)
         s_p.write_text(body)
         rc = subprocess.run(
-            ["/usr/bin/clang", "-arch", "arm64", "-march=armv8.2-a+crypto+sha3", "-c", str(s_p), "-o", str(o_p)],
+            [find_clang(), "-arch", "arm64", "-march=armv8.2-a+crypto+sha3", "-c", str(s_p), "-o", str(o_p)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
         )
         if rc.returncode != 0:
             return None
-        out = subprocess.check_output(["/usr/bin/objdump", "-d", str(o_p)], text=True, env=env)
+        out = subprocess.check_output([find_objdump(), "-d", str(o_p)], text=True, env=env)
         in_patch = False
         words: list[int] = []
         for ln in out.splitlines():

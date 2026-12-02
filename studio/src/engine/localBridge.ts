@@ -11,9 +11,32 @@
 
 export const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8765';
 export const BRIDGE_PROTOCOL_VERSION = 'anc-bridge-v1';
+export const BRIDGE_TOKEN_STORAGE_KEY = 'finiteloop.anc_bridge_token';
+
+export function loadStoredBridgeToken(): string {
+  try {
+    return window.localStorage.getItem(BRIDGE_TOKEN_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveStoredBridgeToken(token: string): void {
+  try {
+    const trimmed = token.trim();
+    if (trimmed) {
+      window.localStorage.setItem(BRIDGE_TOKEN_STORAGE_KEY, trimmed);
+    } else {
+      window.localStorage.removeItem(BRIDGE_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota/private mode errors
+  }
+}
 
 export interface BridgeHandshakeInfo {
   url: string;
+  token: string;
   protocol_version: string;
   catalog_sha256: string;
   max_frame_bytes: number;
@@ -96,14 +119,27 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-export async function connectLocalBridge(url = DEFAULT_BRIDGE_URL): Promise<BridgeHandshakeInfo> {
+export async function connectLocalBridge(
+  token: string,
+  url = DEFAULT_BRIDGE_URL,
+): Promise<BridgeHandshakeInfo> {
+  const cleanToken = token.trim();
+  if (!cleanToken) {
+    throw new Error('Bridge session token required (copy from `./anc bridge` terminal output).');
+  }
   const ctrl = new AbortController();
   const timer = window.setTimeout(() => ctrl.abort(), 2500);
   try {
     const res = await fetch(`${url.replace(/\/$/, '')}/handshake`, {
       method: 'GET',
+      headers: {
+        'X-ANC-Token': cleanToken,
+      },
       signal: ctrl.signal,
     });
+    if (res.status === 401) {
+      throw new Error('Bridge rejected session token (401 Unauthorized).');
+    }
     if (!res.ok) throw new Error(`Bridge handshake HTTP ${res.status}`);
     const data = await res.json();
     if (!data.ok || data.protocol_version !== BRIDGE_PROTOCOL_VERSION) {
@@ -111,6 +147,7 @@ export async function connectLocalBridge(url = DEFAULT_BRIDGE_URL): Promise<Brid
     }
     return {
       url: url.replace(/\/$/, ''),
+      token: cleanToken,
       protocol_version: String(data.protocol_version),
       catalog_sha256: String(data.catalog_sha256),
       max_frame_bytes: Number(data.max_frame_bytes),
@@ -140,6 +177,7 @@ export async function runBridgeDudect(
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      'X-ANC-Token': bridge.token,
       'X-ANC-Protocol': bridge.protocol_version,
       'X-ANC-Catalog-SHA256': bridge.catalog_sha256,
       'X-ANC-Request-ID': reqId,
@@ -190,6 +228,7 @@ export async function runBridgeOptMachO(
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      'X-ANC-Token': bridge.token,
       'X-ANC-Protocol': bridge.protocol_version,
       'X-ANC-Catalog-SHA256': bridge.catalog_sha256,
       'X-ANC-Request-ID': reqId,
@@ -237,6 +276,7 @@ export async function runBridgeRelationalCTRepair(
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      'X-ANC-Token': bridge.token,
       'X-ANC-Protocol': bridge.protocol_version,
       'X-ANC-Catalog-SHA256': bridge.catalog_sha256,
       'X-ANC-Request-ID': reqId,

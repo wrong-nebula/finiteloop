@@ -1005,11 +1005,14 @@ def selfcheck_lifter_on_corpus(jsonl_path: Path, limit: int = 0) -> dict[str, An
                 c_path = Path(td) / "batch.c"
                 o_path = Path(td) / "batch.o"
                 c_path.write_text("\n".join(c_src) + "\n")
+                from verifier.toolchain import find_clang, toolchain_env
+
                 p = subprocess.run(
-                    ["/usr/bin/clang", "-arch", "arm64", "-O2", "-fno-vectorize", "-mgeneral-regs-only", "-c", str(c_path), "-o", str(o_path)],
+                    [find_clang(), "-arch", "arm64", "-O2", "-fno-vectorize", "-mgeneral-regs-only", "-c", str(c_path), "-o", str(o_path)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     text=True,
+                    env=toolchain_env(),
                 )
                 if p.returncode != 0 or not o_path.exists():
                     compile_err += len(chunk)
