@@ -59,7 +59,11 @@ def _normalize_capstone_arm64(mnem: str, op_str: str) -> str:
     if not ops:
         return m
     if m == "b" or m.startswith("b.") or m in ("cbz", "cbnz", "tbz", "tbnz"):
-        ops = re.sub(r"(^|,\s*)#(0x[0-9a-fA-F]+|-?\d+)\s*$", r"\1\2", ops)
+        def _fmt_branch_target(mt: re.Match[str]) -> str:
+            val = int(mt.group(2), 0)
+            return f"{mt.group(1)}0x{val:x}" if val >= 0 else f"{mt.group(1)}{val}"
+
+        ops = re.sub(r"(^|,\s*)#(0x[0-9a-fA-F]+|-?\d+)\s*$", _fmt_branch_target, ops)
         return f"{m}\t{ops}"
     if "." not in m and not m.startswith(("ld1", "st1", "ld2", "st2", "ld3", "st3", "ld4", "st4")):
         m_arr = re.search(r"\bv\d+\.(16b|8b|8h|4h|4s|2s|2d|1d|b|h|s|d)(?=\[|,|\s|$)", ops, re.I)
@@ -781,9 +785,13 @@ def _eval_mem64_paths(
 
     def resolve_target(tok: str) -> int:
         m = re.search(r"0x([0-9a-fA-F]+)", tok)
-        if not m:
-            raise ValueError(f"Cannot resolve branch target: {tok}")
-        t_addr = int(m.group(1), 16)
+        if m:
+            t_addr = int(m.group(1), 16)
+        else:
+            m_dec = re.match(r"^\s*#?(\d+)\s*$", tok)
+            if not m_dec:
+                raise ValueError(f"Cannot resolve branch target: {tok}")
+            t_addr = int(m_dec.group(1), 10)
         if t_addr not in addr_to_idx:
             raise ValueError(f"Branch target 0x{t_addr:x} outside function")
         return addr_to_idx[t_addr]

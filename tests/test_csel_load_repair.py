@@ -464,3 +464,16 @@ void ct_cmov_xor32(uint8_t *dst, const uint8_t *src, uint64_t cond) {
         assert out.get("recheck_verified") is True, out
         assert out["symbols"][0]["before_ct_proved"] is False
         assert out["symbols"][0]["after_ct_proved"] is True
+
+
+def test_normalize_capstone_arm64_branch_targets_and_neon():
+    """Capstone emits single-digit branch targets without 0x (`#4`, `#8`); normalize to canonical hex."""
+    from verifier.mem_lifter import _normalize_capstone_arm64
+
+    assert _normalize_capstone_arm64("b.ne", "#4") == "b.ne\t0x4"
+    assert _normalize_capstone_arm64("cbnz", "x8, #8") == "cbnz\tx8, 0x8"
+    assert _normalize_capstone_arm64("tbz", "w2, #0, #0x3c") == "tbz\tw2, #0, 0x3c"
+    assert _normalize_capstone_arm64("b", "#0x10") == "b\t0x10"
+    assert _normalize_capstone_arm64("dup", "v4.16b, w8") == "dup.16b\tv4, w8"
+    assert _normalize_capstone_arm64("bsl", "v4.16b, v2.16b, v0.16b") == "bsl.16b\tv4, v2, v0"
+
