@@ -23,9 +23,9 @@ jobs:
           sudo apt-get install -y -qq clang
           python3 -m pip install --quiet --upgrade pip
           python3 -m pip install --quiet -e ".[server,test]"
-      - name: Run platform-independent security & parser hardening tests
+      - name: Run platform-independent security, ELF64 CT repair & parser hardening tests
         run: |
-          pytest -q -m "not silicon and not slow" tests/test_security_and_hardening.py tests/test_csel_load_repair.py
+          pytest -q --durations=10 -m "not silicon and not slow" tests/test_security_and_hardening.py tests/test_csel_load_repair.py
       - name: Verify cross-compiled AArch64 ELF64 clean-room recheck & tamper rejection
         run: |
           python3 - <<'PY'
@@ -78,7 +78,7 @@ jobs:
           python3 -m pip install --quiet -e ".[mcp,server,test]"
       - name: Run fast Apple Silicon security & verifier tests
         run: |
-          pytest -q -m "not slow" tests/test_security_and_hardening.py tests/test_csel_load_repair.py tests/test_anc.py
+          pytest -q --durations=15 -m "not slow" tests/test_security_and_hardening.py tests/test_csel_load_repair.py tests/test_anc.py
       - name: Run full slow Apple Silicon suite (nightly / manual)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |

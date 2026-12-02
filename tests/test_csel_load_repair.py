@@ -82,6 +82,69 @@ def test_detect_csel_load_sites_matches_and_ignores_clean():
     ]
     assert detect_csel_load_sites(clean) == []
 
+    # Linux AArch64 instruction-scheduled interleaved csel->ldr pairs
+    interleaved = [
+        (0x00, "csel\tx10, x0, x1, eq"),
+        (0x04, "csel\tx8, x8, x9, eq"),
+        (0x08, "ldr\tq0, [x10]"),
+        (0x0C, "ldr\tq1, [x8]"),
+        (0x10, "ret"),
+    ]
+    isites = detect_csel_load_sites(interleaved)
+    assert len(isites) == 2
+    assert isites[0]["rd_ptr"] == "x10" and isites[0]["load_rt"] == "q0" and isites[0]["adjacent"] is False
+    assert isites[1]["rd_ptr"] == "x8" and isites[1]["load_rt"] == "q1" and isites[1]["adjacent"] is False
+
+
+@pytest.mark.parametrize("opt_flag", ["-O2", "-O3", "-Os"])
+def test_elf64_optimize_object_file_repairs_csel_load_and_tbz(opt_flag: str):
+    """Cross-platform (Linux + macOS) end-to-end AArch64 ELF64 CT auto-repair + clean-room recheck."""
+    c_src = """
+#include <stdint.h>
+void elf_ct_cmov32(uint8_t *dst, const uint8_t *src, uint64_t cond) {
+    uint8_t mask = (uint8_t)-(cond & 1ULL);
+    for (int i = 0; i < 32; i++) dst[i] ^= (uint8_t)(mask & (dst[i] ^ src[i]));
+}
+void elf_ct_cmov40(uint8_t *dst, const uint8_t *src, uint64_t cond) {
+    uint8_t mask = (uint8_t)-(cond & 1ULL);
+    for (int i = 0; i < 40; i++) dst[i] ^= (uint8_t)(mask & (dst[i] ^ src[i]));
+}
+void elf_ct_cswap32(uint64_t *a, uint64_t *b, uint64_t cond) {
+    uint64_t mask = -(cond & 1ULL);
+    for (int i = 0; i < 4; i++) {
+        uint64_t t = (a[i] ^ b[i]) & mask;
+        a[i] ^= t;
+        b[i] ^= t;
+    }
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        c_path = Path(td) / "elf_ct.c"
+        o_in = Path(td) / "in.elf.o"
+        o_out = Path(td) / "out.elf.o"
+        c_path.write_text(c_src)
+        subprocess.run(
+            [
+                find_clang(),
+                "--target=aarch64-unknown-linux-gnu",
+                "-ffreestanding",
+                opt_flag,
+                "-c",
+                str(c_path),
+                "-o",
+                str(o_in),
+            ],
+            check=True,
+        )
+        m = optimize_object_file(str(o_in), str(o_out), repair_ct=True, alias_mode="partitions")
+        assert m["object_format"] == "elf64"
+        assert o_out.exists()
+        assert m["summary"]["ct_leaks_repaired"] >= 2, f"expected >=2 ELF64 CT repairs at {opt_flag}: {m['summary']}"
+
+        rc = recheck_object_pair(str(o_in), str(o_out), require_ct=True, alias_mode="partitions")
+        assert rc["verdict"] == "VERIFIED_EQUIV", f"ELF64 recheck failed at {opt_flag}: {rc}"
+        assert rc["object_format"] == "elf64"
+
 
 @pytest.mark.silicon
 @pytest.mark.skipif(not _IS_DARWIN_ARM64, reason="Mach-O ARM64 Clang assembler required")
@@ -109,6 +172,77 @@ def test_local_straight_line_csel_load_rewrite_proves_ct_and_equiv():
     assert str(rep["z3_equiv_status"]).startswith("proved_")
     # Confirm repaired machine code has zero csel->ldr sites
     assert detect_csel_load_sites(disassemble_with_addrs(rep["raw"])) == []
+
+
+@pytest.mark.silicon
+@pytest.mark.skipif(not _IS_DARWIN_ARM64, reason="Mach-O ARM64 Clang assembler required")
+def test_cfg_multiblock_loop_csel_load_rewrite_proves_ct_and_equiv():
+    # Custom multi-block counted loop summing 4 selected u64s (NOT in any cmov/cswap bank!):
+    # proves branch-relocating CFG csel->ldr dual-load rewriter works on arbitrary loop bodies.
+    orig = _assemble_arm64(
+        [
+            "mov x8, #0x0",
+            "mov x9, #0x0",
+            "1:",
+            "add x10, x0, x8",
+            "add x11, x1, x8",
+            "tst w2, #0x1",
+            "csel x12, x10, x11, eq",
+            "ldr x12, [x12]",
+            "add x9, x9, x12",
+            "add x8, x8, #0x8",
+            "cmp x8, #0x20",
+            "b.ne 1b",
+            "mov x0, x9",
+            "ret",
+        ]
+    )
+    rep = repair_csel_load_symbol(
+        orig,
+        slot_bytes=len(orig) + 8,
+        alias_mode="partitions",
+        timeout_ms=8000,
+    )
+    assert rep["repaired"] is True, f"expected CFG loop rewrite to succeed: {rep}"
+    assert rep["strategy"].startswith("cfg_dual_load_csel_")
+    assert rep["after_ct_proved"] is True
+    assert str(rep["z3_equiv_status"]).startswith("proved_")
+    assert detect_csel_load_sites(disassemble_with_addrs(rep["raw"])) == []
+
+
+@pytest.mark.silicon
+@pytest.mark.skipif(not _IS_DARWIN_ARM64, reason="Apple Silicon Mach-O toolchain required")
+@pytest.mark.parametrize("opt_flag", ["-O2", "-O3", "-Os"])
+def test_generalized_40b_curve25519_and_48b_p384_ct_repair(opt_flag: str):
+    c_src = """
+#include <stdint.h>
+void curve25519_cmov40(uint8_t *dst, const uint8_t *src, uint64_t cond) {
+    uint8_t mask = (uint8_t)-(cond & 1ULL);
+    for (int i = 0; i < 40; i++) dst[i] ^= (uint8_t)(mask & (dst[i] ^ src[i]));
+}
+void p384_cmov48(uint8_t *dst, const uint8_t *src, uint64_t cond) {
+    uint8_t mask = (uint8_t)-(cond & 1ULL);
+    for (int i = 0; i < 48; i++) dst[i] ^= (uint8_t)(mask & (dst[i] ^ src[i]));
+}
+void curve25519_cswap40(uint64_t *a, uint64_t *b, uint64_t cond) {
+    uint64_t mask = -(cond & 1ULL);
+    for (int i = 0; i < 5; i++) {
+        uint64_t t = (a[i] ^ b[i]) & mask;
+        a[i] ^= t;
+        b[i] ^= t;
+    }
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        c_path = Path(td) / "curves.c"
+        o_in = Path(td) / "in.o"
+        o_out = Path(td) / "out.o"
+        c_path.write_text(c_src)
+        subprocess.run([find_clang(), opt_flag, "-c", str(c_path), "-o", str(o_in)], check=True)
+        m = optimize_object_file(str(o_in), str(o_out), repair_ct=True, alias_mode="partitions")
+        assert m["summary"]["ct_leaks_repaired"] >= 2, f"expected >=2 curve CT repairs at {opt_flag}: {m['summary']}"
+        rc = recheck_object_pair(str(o_in), str(o_out), require_ct=True, alias_mode="partitions")
+        assert rc["verdict"] == "VERIFIED_EQUIV", f"curve recheck failed at {opt_flag}: {rc}"
 
 
 @pytest.mark.silicon

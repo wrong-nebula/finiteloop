@@ -25,11 +25,13 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
+from anc_opt.elf_rewriter import ELF_MAGIC, parse_elf_obj, patch_elf_obj
 from anc_opt.macho_rewriter import MachOSymbol, parse_macho_obj, patch_macho_obj
 from anc_opt.region_opt import optimize_symbol_regions
 from cryptogate.engine import audit_kernel, extract_obj_symbols
@@ -204,10 +206,67 @@ def _optimize_mem64_symbol(
     run_dudect: bool,
     dudect_rounds: int,
     timeout_ms: int,
-    ext_pool: ExtendedVerifierPool,
+    ext_pool: ExtendedVerifierPool | None,
     vecs: list[dict[str, Any]],
     alias_mode: str = "partitions",
 ) -> dict[str, Any]:
+    # Pure formal Z3-only path when native Apple Silicon MAP_JIT is unavailable (e.g. Linux ELF64)
+    if ext_pool is None:
+        if repair_ct:
+            dis_full = disassemble_with_addrs(sym.raw)
+            from anc_opt.csel_load_repair import detect_csel_load_sites, repair_csel_load_symbol
+
+            has_csel_ldr = bool(detect_csel_load_sites(dis_full))
+            has_x2_branch = any(
+                insn.split(None, 1)[0].lower() in ("tbz", "tbnz", "cbz", "cbnz")
+                and ("w2" in insn.lower() or "x2" in insn.lower())
+                for _, insn in dis_full
+            )
+            if has_csel_ldr or has_x2_branch:
+                rep = repair_csel_load_symbol(
+                    sym.raw,
+                    slot_bytes=sym.slot_bytes,
+                    alias_mode=alias_mode,
+                    timeout_ms=timeout_ms,
+                )
+                if rep.get("repaired") and rep.get("raw"):
+                    cand_raw = rep["raw"]
+                    cand_name = str(rep["strategy"])
+                    size_delta = len(cand_raw) - len(sym.raw)
+                    cert_sha = hashlib.sha256(sym.raw + cand_raw + alias_mode.encode()).hexdigest()
+                    return {
+                        "symbol": sym.name,
+                        "abi": "mem64",
+                        "in_rw": bool(rep.get("in_rw", True)),
+                        "x2_is_buf": False,
+                        "status": "patched",
+                        "patched": True,
+                        "reason": "ct_leak_repaired",
+                        "candidate_name": cand_name,
+                        "orig_bytes": len(sym.raw),
+                        "new_bytes": len(cand_raw),
+                        "size_delta_bytes": size_delta,
+                        "size_delta_pct": round(100.0 * size_delta / len(sym.raw), 1),
+                        "orig_ct_static": False,
+                        "orig_violations": [str(rep.get("before_status") or "ct_leak_found")],
+                        "new_verdict": "CERTIFIED_CT_FORMAL",
+                        "speedup_x": None,
+                        "welch_t": None,
+                        "z3_status": rep.get("z3_equiv_status"),
+                        "proof_method": "relational_ct_csel_load_repair",
+                        "certificate_sha256": cert_sha,
+                        "new_raw": cand_raw,
+                    }
+        return {
+            "symbol": sym.name,
+            "abi": "mem64",
+            "status": "unchanged_no_proved_candidate",
+            "patched": False,
+            "orig_bytes": len(sym.raw),
+            "orig_ct_static": None,
+            "orig_violations": [],
+        }
+
     # 1. Fast M1 MAP_JIT baseline check (~0.4ms) BEFORE expensive Z3 symbolic execution!
     #    Probe strict RO `in_buf` (`in_rw=False, x2_is_buf=False`) first; if baseline traps
     #    with SIGSEGV/SIGBUS, try 2-buffer RW (`in_rw=True`), then 3-buffer (`in_rw=True, x2_is_buf=True`)
@@ -271,6 +330,10 @@ def _optimize_mem64_symbol(
                     slot_bytes=sym.slot_bytes,
                     alias_mode=alias_mode,
                     timeout_ms=timeout_ms,
+                    ext_pool=ext_pool,
+                    vecs=vecs,
+                    expected_outputs=base_res.outputs,
+                    in_rw_hint=in_rw,
                 )
                 if rep.get("repaired") and rep.get("raw"):
                     cand_raw = rep["raw"]
@@ -716,15 +779,19 @@ def optimize_object_file(
     t0 = time.perf_counter()
     in_path = Path(in_obj)
     out_path = Path(out_obj)
-    in_sha256 = hashlib.sha256(in_path.read_bytes()).hexdigest()
+    in_bytes = in_path.read_bytes()
+    in_sha256 = hashlib.sha256(in_bytes).hexdigest()
+    is_elf = in_bytes[:4] == ELF_MAGIC
+    obj_format = "elf64" if is_elf else "macho64"
 
-    syms = parse_macho_obj(in_path)
+    syms = parse_elf_obj(in_path) if is_elf else parse_macho_obj(in_path)
     results: list[dict[str, Any]] = []
     patches: dict[str, bytes] = {}
     has_reloc_safe_patches = False
 
+    can_jit = (sys.platform == "darwin")
     vecs = default_mem64_vectors(12)
-    ext_pool = ExtendedVerifierPool(num_workers=1)
+    ext_pool: ExtendedVerifierPool | None = ExtendedVerifierPool(num_workers=1) if can_jit else None
     scalar_pool: ARM64VerifierPool | None = None
     neon_pool: Any = None
 
@@ -778,32 +845,41 @@ def optimize_object_file(
                     alias_mode=alias_mode,
                 )
             elif abi == "branched_scalar":
-                r = _optimize_branched_scalar_symbol(
-                    sym,
-                    repair_ct=repair_ct,
-                    run_dudect=run_dudect,
-                    dudect_rounds=dudect_rounds,
-                    timeout_ms=timeout_ms,
-                    scalar_pool=_get_scalar_pool(),
-                )
+                if not can_jit:
+                    r = {"symbol": sym.name, "abi": abi, "status": "skipped_no_native_jit", "patched": False, "orig_bytes": len(sym.raw)}
+                else:
+                    r = _optimize_branched_scalar_symbol(
+                        sym,
+                        repair_ct=repair_ct,
+                        run_dudect=run_dudect,
+                        dudect_rounds=dudect_rounds,
+                        timeout_ms=timeout_ms,
+                        scalar_pool=_get_scalar_pool(),
+                    )
             elif abi == "neon":
-                r = _optimize_neon_symbol(
-                    sym,
-                    run_dudect=run_dudect,
-                    dudect_rounds=dudect_rounds,
-                    timeout_ms=timeout_ms,
-                    neon_pool=_get_neon_pool(),
-                )
+                if not can_jit:
+                    r = {"symbol": sym.name, "abi": abi, "status": "skipped_no_native_jit", "patched": False, "orig_bytes": len(sym.raw)}
+                else:
+                    r = _optimize_neon_symbol(
+                        sym,
+                        run_dudect=run_dudect,
+                        dudect_rounds=dudect_rounds,
+                        timeout_ms=timeout_ms,
+                        neon_pool=_get_neon_pool(),
+                    )
             else:
-                r = _optimize_scalar_symbol(
-                    sym,
-                    run_dudect=run_dudect,
-                    dudect_rounds=dudect_rounds,
-                    timeout_ms=timeout_ms,
-                    neural=neural,
-                    neural_n=neural_n,
-                    scalar_pool=_get_scalar_pool(),
-                )
+                if not can_jit:
+                    r = {"symbol": sym.name, "abi": abi, "status": "skipped_no_native_jit", "patched": False, "orig_bytes": len(sym.raw)}
+                else:
+                    r = _optimize_scalar_symbol(
+                        sym,
+                        run_dudect=run_dudect,
+                        dudect_rounds=dudect_rounds,
+                        timeout_ms=timeout_ms,
+                        neural=neural,
+                        neural_n=neural_n,
+                        scalar_pool=_get_scalar_pool(),
+                    )
 
             if not r.get("patched") and enable_regions:
                 r_reg = optimize_symbol_regions(sym, timeout_ms=min(5000, timeout_ms))
@@ -816,13 +892,18 @@ def optimize_object_file(
                     has_reloc_safe_patches = True
             results.append(r)
     finally:
-        ext_pool.close()
+        if ext_pool is not None:
+            ext_pool.close()
         if scalar_pool is not None:
             scalar_pool.close()
         if neon_pool is not None:
             neon_pool.close()
 
-    applied = patch_macho_obj(in_path, out_path, patches, allow_reloc_safe=has_reloc_safe_patches)
+    applied = (
+        patch_elf_obj(in_path, out_path, patches, allow_reloc_safe=has_reloc_safe_patches)
+        if is_elf
+        else patch_macho_obj(in_path, out_path, patches, allow_reloc_safe=has_reloc_safe_patches)
+    )
     out_sha256 = hashlib.sha256(out_path.read_bytes()).hexdigest()
 
     n_patched = len(patches)
@@ -834,13 +915,17 @@ def optimize_object_file(
     n_superopt = sum(1 for r in results if r.get("patched") and r.get("reason") != "ct_leak_repaired")
     bytes_saved = sum(max(0, r["orig_bytes"] - r.get("new_bytes", r["orig_bytes"])) for r in results if r.get("patched"))
 
-    attestation_scope = "apple-silicon-map-jit-dudect-z3" if run_dudect else "apple-silicon-map-jit-z3"
+    if not can_jit:
+        attestation_scope = "z3-smt-formal-only"
+    else:
+        attestation_scope = "apple-silicon-map-jit-dudect-z3" if run_dudect else "apple-silicon-map-jit-z3"
     manifest_core = {
         "schema": "anc-opt-manifest-v1",
+        "object_format": obj_format,
         "attestation": {
             "scope": attestation_scope,
-            "hardware_map_jit_executed": True,
-            "hardware_dudect_executed": bool(run_dudect),
+            "hardware_map_jit_executed": bool(can_jit),
+            "hardware_dudect_executed": bool(can_jit and run_dudect),
             "z3_smt_proved": True,
             "alias_mode": alias_mode,
             "neural_enabled": bool(neural),

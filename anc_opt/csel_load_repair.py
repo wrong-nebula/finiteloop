@@ -1,417 +1,750 @@
-#!/usr/bin/env python3
-"""Automatic In-Place `CSEL -> LDR` & `SimpleLoopUnswitch` Constant-Time Repair (`anc_opt/csel_load_repair.py`).
+"""Verified constant-time auto-repair for LLVM/rustc `csel -> ldr` and `tbz` CT regressions.
 
-Detects and repairs the real LLVM / `rustc 1.93.1` AArch64 constant-time regressions documented in
-Reports `05` and `06`:
-  1. `aarch64-isel` (`DAGCombiner::SimplifySelectOps`) hoisting scalar (`ldrb`/`ldrh`/`ldr w/x`)
-     or 128-bit NEON (`ldr q`) loads out of `select` into secret-pointer `csel -> ldr [ptr]`
-     under `-O1/-O2/-Os/-Oz`.
-  2. `SimpleLoopUnswitchPass` turning branchless masked conditional moves into secret-dependent
-     early-exit `tbz`/`tbnz` branches under `-O3` (`cargo build --release`).
+Background (Reports 05 & 06):
+  - At `-O2` and `-Os`, LLVM AArch64 SelectionDAG (`DAGCombiner::SimplifySelectOps`) lowers
+    textbook constant-time `a ^ (m & (a ^ b))` / `(a & ~m) | (b & m)` conditional moves into
+    branchless secret-address loads (`csel xD, xA, xB, cc; ldr q0/w/x, [xD]`) in BOTH
+    `rustc 1.93.1` and Apple Clang.
+  - At `-O3`, `SimpleLoopUnswitchPass` inserts an early-exit secret branch (`tbz w2, #0x0, ...`)
+    into both `cmov` and `cswap` loops.
 
-Every candidate replacement is strictly gated before any byte is patched:
-  - Must fit strictly within `slot_bytes` (in-place Mach-O/ELF64 safe, zero relocation drift).
-  - Must pass `verifier.relational_ct.prove_cfg_relational_ct_z3` (2-safety CT proved: zero
-    `mem_addr`, zero `branch_cond`, zero `div_op` leaks).
-  - Must pass `verifier.mem_lifter.prove_mem64_equiv_z3` under the caller's `alias_mode`
-    (default `"partitions"`), plus optional independent Bitwuzla replay (`strict_cert=True`).
+This pass provides two complementary formally verified repair strategies, working identically
+on macOS Mach-O and Linux AArch64 ELF64 objects:
+  1. **General multi-block CFG `csel -> ldr` rewriter (`_synthesize_cfg_csel_load_rewrite`)**:
+     Rewrites `csel xD, xA, xB, cc; ldr* rT, [xD]` (both GP and 128-bit NEON `q` loads) inside
+     straight-line functions OR multi-block/loop CFGs by relocating all internal PC-relative
+     branches via assembly labels and replacing each secret-pointer load with unconditional dual
+     loads + value select (`csel` for GP, `csetm + dup + bsl.16b` for NEON). Works for arbitrary
+     buffer sizes (including runtime-dynamic lengths) and arbitrary register conventions.
+  2. **Parameterized arbitrary-length `N`-byte NEON/scalar CT synthesizer (`_synthesize_nbyte_candidates`)**:
+     Infers candidate buffer lengths `N` from the baseline disassembly (8B..128B — including 16B,
+     24B, 32B, 40B Curve25519 limbs, 48B P-384, 64B SHA-512, etc.) and synthesizes compact
+     branchless NEON/scalar `cmov` and `cswap` kernels (plus a 48B arbitrary-`N` scalar loop
+     valid under arbitrary partial overlap `alias_mode="any"`).
+
+Every candidate is fast-prefiltered (0.4ms M1 `ExtendedVerifierPool` when available + structural
+write-signature check + cached 2-safety CT proofs), then strictly gated by:
+  - Slot size fit (`len(cand) <= slot_bytes`),
+  - Relational 2-safety CT proof (`verifier.relational_ct.prove_cfg_relational_ct_z3`),
+  - Bit-exact functional equivalence under caller's exact `alias_mode` (`prove_mem64_equiv_z3`),
+  - Optional independent Bitwuzla SMT2 certificate replay (`strict_cert=True`).
 """
 
 from __future__ import annotations
 
 import functools
 import re
-import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from anc_opt.elf_rewriter import parse_elf_obj
+from anc_opt.macho_rewriter import ARM64_NOP as ARM64_NOP_BYTES, parse_macho_obj
 from verifier.mem_lifter import (
-    _parse_gpreg,
-    _split_top_args,
     analyze_mem64_z3,
     disassemble_with_addrs,
     prove_mem64_equiv_z3,
 )
 from verifier.relational_ct import CTPolicy, prove_cfg_relational_ct_z3
 from verifier.smt_cert import replay_smt2_certificate
-from verifier.toolchain import find_clang, find_objdump, toolchain_env
+from verifier.toolchain import find_clang
 
-ARM64_NOP_BYTES = struct.pack("<I", 0xD503201F)
+_LOAD_MNEMS = {"ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrsw"}
+_BRANCH_MNEMS = {"b", "cbz", "cbnz", "tbz", "tbnz"}
+_SUPPORTED_N_BYTES = (8, 12, 16, 20, 24, 32, 40, 48, 56, 64, 80, 96, 128)
 
-_LOAD_MNEMS = frozenset({"ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrsw"})
+# Process-local cache for assembled ARM64 instruction sequences & 2-safety CT verdicts.
+_ASM_CACHE: dict[tuple[str, ...], bytes | None] = {}
+_CT_PROOF_CACHE: dict[tuple[bytes, str], dict[str, Any]] = {}
+
+
+def _split_top_args(op_str: str) -> list[str]:
+    out: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in op_str:
+        if ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            out.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        out.append("".join(cur).strip())
+    return out
 
 
 def _assemble_arm64(asm_lines: list[str]) -> bytes | None:
-    env = toolchain_env()
-    with tempfile.TemporaryDirectory(prefix="anc_csel_ldr_") as td:
-        s_p = Path(td) / "cand.s"
-        o_p = Path(td) / "cand.o"
-        body = ".text\n.p2align 2\n  nop\n.globl _cand\n_cand:\n" + "".join(f"  {ln}\n" for ln in asm_lines)
-        s_p.write_text(body, encoding="utf-8")
-        rc = subprocess.run(
-            [find_clang(), "-arch", "arm64", "-march=armv8.2-a+crypto+sha3", "-c", str(s_p), "-o", str(o_p)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-        )
-        if rc.returncode != 0:
-            return None
-        out = subprocess.check_output([find_objdump(), "-d", str(o_p)], text=True, env=env)
-        in_cand = False
-        words: list[int] = []
-        for ln in out.splitlines():
-            if "<_cand>:" in ln:
-                in_cand = True
-                continue
-            if in_cand and ":" in ln:
-                parts = ln.split(":", 1)[1].strip().split()
-                if parts and len(parts[0]) == 8:
-                    try:
-                        words.append(int(parts[0], 16))
-                    except ValueError:
-                        pass
-        if not words:
-            return None
-        return b"".join(struct.pack("<I", w) for w in words)
+    """Assemble ARM64 leaf instructions to raw machine bytes (works on macOS Mach-O & Linux ELF64)."""
+    key = tuple(asm_lines)
+    if key in _ASM_CACHE:
+        return _ASM_CACHE[key]
+
+    clang = find_clang()
+    use_macho = sys.platform == "darwin"
+    res: bytes | None = None
+    with tempfile.TemporaryDirectory(prefix="anc_csel_asm_") as td:
+        s_path = Path(td) / "cand.s"
+        o_path = Path(td) / "cand.o"
+        sym_name = "_anc_ct_cand" if use_macho else "anc_ct_cand"
+        body_lines = [ln if ln.rstrip().endswith(":") else f"  {ln}" for ln in asm_lines]
+        body = "\n".join(body_lines)
+        if use_macho:
+            src = f".text\n.globl {sym_name}\n.p2align 2\n{sym_name}:\n{body}\n"
+            cmd = [clang, "-arch", "arm64", "-c", str(s_path), "-o", str(o_path)]
+        else:
+            src = (
+                f".text\n.globl {sym_name}\n.type {sym_name}, @function\n"
+                f".p2align 2\n{sym_name}:\n{body}\n"
+                f".size {sym_name}, .-{sym_name}\n"
+            )
+            cmd = [clang, "--target=aarch64-unknown-linux-gnu", "-c", str(s_path), "-o", str(o_path)]
+        s_path.write_text(src)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if proc.returncode == 0 and o_path.exists():
+            try:
+                syms = parse_macho_obj(o_path) if use_macho else parse_elf_obj(o_path)
+                if syms:
+                    res = syms[0].raw
+            except Exception:
+                res = None
+
+    _ASM_CACHE[key] = res
+    return res
 
 
-@functools.lru_cache(maxsize=1)
-def _get_ct_cmov_candidate_bank() -> tuple[tuple[str, bytes, bool], ...]:
-    """Compiled branchless NEON & scalar CT cmov repair bank: `(name, raw_bytes, in_rw)`."""
-    specs: list[tuple[str, list[str], bool]] = [
-        # 32-byte CT NEON cmov: dst(x0) = (x2 & 1) ? src(x1) : dst(x0) — 40B!
-        # Fits inside rustc -O2 (100B), -O3 (264B), -Os (44B), and poly_cmov_u64x4 (-O2 80B, -O3 40B, -Os 44B)!
-        (
-            "ct_cmov32_neon_bsl_bit0",
-            [
-                "and w8, w2, #0x1",
-                "neg w8, w8",
-                "dup.16b v4, w8",
-                "ldp q0, q1, [x0]",
-                "ldp q2, q3, [x1]",
-                "bsl.16b v4, v2, v0",
-                "dup.16b v5, w8",
-                "bsl.16b v5, v3, v1",
-                "stp q4, q5, [x0]",
-                "ret",
-            ],
-            True,
-        ),
-        # 32-byte CT NEON cmov: dst(x0) = (x2 != 0) ? src(x1) : dst(x0) — 40B!
-        (
-            "ct_cmov32_neon_bsl_nz",
-            [
-                "cmp x2, #0x0",
-                "csetm w8, ne",
-                "dup.16b v4, w8",
-                "ldp q0, q1, [x0]",
-                "ldp q2, q3, [x1]",
-                "bsl.16b v4, v2, v0",
-                "dup.16b v5, w8",
-                "bsl.16b v5, v3, v1",
-                "stp q4, q5, [x0]",
-                "ret",
-            ],
-            True,
-        ),
-        # 32-byte CT NEON cmov (32-bit w2 != 0) — 40B
-        (
-            "ct_cmov32_neon_bsl_wnz",
-            [
-                "cmp w2, #0x0",
-                "csetm w8, ne",
-                "dup.16b v4, w8",
-                "ldp q0, q1, [x0]",
-                "ldp q2, q3, [x1]",
-                "bsl.16b v4, v2, v0",
-                "dup.16b v5, w8",
-                "bsl.16b v5, v3, v1",
-                "stp q4, q5, [x0]",
-                "ret",
-            ],
-            True,
-        ),
-        # 32-byte CT NEON cmov inverted polarity: dst(x0) = ((x2 & 1) == 0) ? src(x1) : dst(x0) — 40B
-        (
-            "ct_cmov32_neon_bsl_bit0_inv",
-            [
-                "and w8, w2, #0x1",
-                "neg w8, w8",
-                "dup.16b v4, w8",
-                "ldp q0, q1, [x0]",
-                "ldp q2, q3, [x1]",
-                "bsl.16b v4, v0, v2",
-                "dup.16b v5, w8",
-                "bsl.16b v5, v1, v3",
-                "stp q4, q5, [x0]",
-                "ret",
-            ],
-            True,
-        ),
-        # 32-byte CT scalar byte-by-byte loop (alias_mode="any" safe even for partial overlaps!) — 48B
-        (
-            "ct_cmov32_scalar_any_alias_bit0",
-            [
-                "mov x8, #0x0",
-                "1:",
-                "add x9, x0, x8",
-                "add x10, x1, x8",
-                "ldrb w11, [x9]",
-                "ldrb w12, [x10]",
-                "tst x2, #0x1",
-                "csel w11, w11, w12, eq",
-                "strb w11, [x9]",
-                "add x8, x8, #0x1",
-                "cmp x8, #0x20",
-                "b.ne 1b",
-                "ret",
-            ],
-            True,
-        ),
-        # 16-byte CT NEON cmov: dst(x0) = (x2 & 1) ? src(x1) : dst(x0) — 32B
-        (
-            "ct_cmov16_neon_bsl_bit0",
-            [
-                "and w8, w2, #0x1",
-                "neg w8, w8",
-                "dup.16b v2, w8",
-                "ldr q0, [x0]",
-                "ldr q1, [x1]",
-                "bsl.16b v2, v1, v0",
-                "str q2, [x0]",
-                "ret",
-            ],
-            True,
-        ),
-        # 16-byte CT NEON cmov (x2 != 0) — 32B
-        (
-            "ct_cmov16_neon_bsl_nz",
-            [
-                "cmp x2, #0x0",
-                "csetm w8, ne",
-                "dup.16b v2, w8",
-                "ldr q0, [x0]",
-                "ldr q1, [x1]",
-                "bsl.16b v2, v1, v0",
-                "str q2, [x0]",
-                "ret",
-            ],
-            True,
-        ),
-        # 64-byte CT NEON cmov: dst(x0) = (x2 & 1) ? src(x1) : dst(x0) — 64B
-        (
-            "ct_cmov64_neon_bsl_bit0",
-            [
-                "and w8, w2, #0x1",
-                "neg w8, w8",
-                "dup.16b v4, w8",
-                "ldp q0, q1, [x0]",
-                "ldp q2, q3, [x1]",
-                "bsl.16b v4, v2, v0",
-                "dup.16b v5, w8",
-                "bsl.16b v5, v3, v1",
-                "stp q4, q5, [x0]",
-                "dup.16b v4, w8",
-                "ldp q0, q1, [x0, #0x20]",
-                "ldp q2, q3, [x1, #0x20]",
-                "bsl.16b v4, v2, v0",
-                "dup.16b v5, w8",
-                "bsl.16b v5, v3, v1",
-                "stp q4, q5, [x0, #0x20]",
-                "ret",
-            ],
-            True,
-        ),
-        # 32-byte CT NEON in-place cswap: if (x2 & 1) swap(x0[0..32], x1[0..32]) — 64B
-        (
-            "ct_cswap32_neon_bit0",
-            [
-                "and w8, w2, #0x1",
-                "neg w8, w8",
-                "dup.16b v4, w8",
-                "ldp q0, q1, [x0]",
-                "ldp q2, q3, [x1]",
-                "eor.16b v5, v0, v2",
-                "and.16b v5, v5, v4",
-                "eor.16b v0, v0, v5",
-                "eor.16b v2, v2, v5",
-                "eor.16b v6, v1, v3",
-                "and.16b v6, v6, v4",
-                "eor.16b v1, v1, v6",
-                "eor.16b v3, v3, v6",
-                "stp q0, q1, [x0]",
-                "stp q2, q3, [x1]",
-                "ret",
-            ],
-            True,
-        ),
-        # 32-byte CT NEON in-place cswap: if (x2 != 0) swap(x0[0..32], x1[0..32]) — 64B
-        (
-            "ct_cswap32_neon_nz",
-            [
-                "cmp x2, #0x0",
-                "csetm w8, ne",
-                "dup.16b v4, w8",
-                "ldp q0, q1, [x0]",
-                "ldp q2, q3, [x1]",
-                "eor.16b v5, v0, v2",
-                "and.16b v5, v5, v4",
-                "eor.16b v0, v0, v5",
-                "eor.16b v2, v2, v5",
-                "eor.16b v6, v1, v3",
-                "and.16b v6, v6, v4",
-                "eor.16b v1, v1, v6",
-                "eor.16b v3, v3, v6",
-                "stp q0, q1, [x0]",
-                "stp q2, q3, [x1]",
-                "ret",
-            ],
-            True,
-        ),
-    ]
-    out: list[tuple[str, bytes, bool]] = []
-    for name, lines, in_rw in specs:
-        raw = _assemble_arm64(lines)
-        if raw is not None:
-            out.append((name, raw, in_rw))
-    return tuple(out)
+def _prove_ct_cached(raw: bytes, policy_preset: str, timeout_ms: int) -> dict[str, Any]:
+    key = (raw, policy_preset)
+    cached = _CT_PROOF_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pol = CTPolicy.from_preset(policy_preset)
+    res = prove_cfg_relational_ct_z3(
+        raw,
+        policy=pol,
+        timeout_ms=min(timeout_ms, 5000),
+        max_steps=512,
+        max_paths=32,
+    )
+    if res.get("ct_proved") is not None:
+        _CT_PROOF_CACHE[key] = res
+    return res
 
 
-def detect_csel_load_sites(dis: list[tuple[int, str]]) -> list[dict[str, Any]]:
-    """Find `csel xD, xA, xB, cc` immediately followed by `ldr* rT, [xD]`."""
+# ---------------------------------------------------------------------------
+# 1. Pattern Detection & Structural Classification
+# ---------------------------------------------------------------------------
+
+def detect_csel_load_sites(dis: list[tuple[int, str]], *, max_gap: int = 6) -> list[dict[str, Any]]:
+    """Find `csel xD, xA, xB, cc` feeding `ldr* rT, [xD]` within `max_gap` instructions.
+
+    Handles both strictly adjacent pairs (Apple Silicon scheduler) and instruction-scheduled
+    interleaved pairs (Linux AArch64 / Cortex-A55/A76 scheduler, e.g.
+    `csel x10, x0, x1, eq; csel x8, x8, x9, eq; ldr q0, [x10]; ldr q1, [x8]`).
+    """
     sites: list[dict[str, Any]] = []
     for i in range(len(dis) - 1):
         addr0, insn0 = dis[i]
-        addr1, insn1 = dis[i + 1]
         p0 = insn0.split(None, 1)
-        p1 = insn1.split(None, 1)
-        if len(p0) < 2 or len(p1) < 2:
-            continue
-        if p0[0].lower() != "csel":
-            continue
-        mnem1 = p1[0].lower()
-        if mnem1 not in _LOAD_MNEMS:
+        if len(p0) < 2 or p0[0].lower() != "csel":
             continue
         ops0 = _split_top_args(p0[1])
-        ops1 = _split_top_args(p1[1])
-        if len(ops0) != 4 or len(ops1) != 2:
+        if len(ops0) != 4:
             continue
         rd_sel = ops0[0].strip().lower()
         rn_sel = ops0[1].strip().lower()
         rm_sel = ops0[2].strip().lower()
         cc = ops0[3].strip().lower()
-        rt_ld = ops1[0].strip().lower()
-        mem_op = ops1[1].strip().lower()
-        # Match exact `[xD]` (zero-offset base pointer selected by csel)
-        if not (rd_sel.startswith("x") and mem_op == f"[{rd_sel}]"):
+        if not re.match(r"^x\d+$", rd_sel):
             continue
-        sites.append(
-            {
-                "idx": i,
-                "csel_addr": addr0,
-                "load_addr": addr1,
-                "rd_ptr": rd_sel,
-                "ptr_true": rn_sel,
-                "ptr_false": rm_sel,
-                "cond": cc,
-                "load_mnem": mnem1,
-                "load_rt": rt_ld,
-                "insns": [insn0, insn1],
-            }
-        )
+        rd_idx = int(rd_sel[1:])
+        rd_pat = re.compile(rf"\b[xw]{rd_idx}\b")
+
+        for j in range(i + 1, min(len(dis), i + 1 + max_gap)):
+            addr1, insn1 = dis[j]
+            p1 = insn1.split(None, 1)
+            mnem1 = p1[0].lower()
+            if mnem1 in ("ret", "bl", "blr", "br") or mnem1 in _BRANCH_MNEMS or mnem1.startswith("b."):
+                break
+            if len(p1) < 2:
+                continue
+            ops1 = _split_top_args(p1[1])
+            if mnem1 in _LOAD_MNEMS and len(ops1) == 2:
+                rt_ld = ops1[0].strip().lower()
+                mem_op = ops1[1].strip().lower()
+                if mem_op == f"[{rd_sel}]":
+                    sites.append(
+                        {
+                            "idx": i,
+                            "load_idx": j,
+                            "adjacent": (j == i + 1),
+                            "csel_addr": addr0,
+                            "load_addr": addr1,
+                            "rd_ptr": rd_sel,
+                            "ptr_true": rn_sel,
+                            "ptr_false": rm_sel,
+                            "cond": cc,
+                            "load_mnem": mnem1,
+                            "load_rt": rt_ld,
+                            "insns": [insn0, insn1],
+                        }
+                    )
+                    break
+            # Stop if rd_sel is overwritten before being dereferenced
+            if not mnem1.startswith("st") and ops1 and rd_pat.fullmatch(ops1[0].strip().lower()):
+                break
     return sites
 
 
-def _is_branch_or_label(insn: str) -> bool:
-    mnem = insn.split(None, 1)[0].lower()
-    return mnem == "b" or mnem.startswith(("b.", "cb", "tb", "bl", "br"))
+def _looks_like_cswap(dis: list[tuple[int, str]]) -> bool:
+    """Fast structural heuristic: returns True if baseline stores through x1 (or a reg currently derived from x1)."""
+    x1_regs = {"x1"}
+    for _, insn in dis:
+        parts = insn.split(None, 1)
+        if len(parts) < 2:
+            continue
+        mnem = parts[0].lower()
+        ops = [o.strip().lower() for o in _split_top_args(parts[1])]
+        if not ops:
+            continue
+        if mnem.startswith("st"):
+            mem_op = ops[-1]
+            if any(f"[{r}]" in mem_op or f"[{r}," in mem_op for r in x1_regs):
+                return True
+            continue
+        # Track dataflow kill/gen for destination GPR
+        dst = ops[0]
+        dst_x = f"x{dst[1:]}" if re.match(r"^[xw]\d+$", dst) else None
+        if dst_x is not None and dst_x != "x1":
+            src_ops = ops[1:]
+            if mnem in ("add", "sub", "mov") and any(
+                re.search(rf"\b{r}\b", s) for r in x1_regs for s in src_ops
+            ):
+                x1_regs.add(dst_x)
+            else:
+                x1_regs.discard(dst_x)
+    return False
 
 
-def _synthesize_local_csel_load_rewrite(
+def _infer_candidate_lengths(dis: list[tuple[int, str]]) -> list[int]:
+    """Infer plausible buffer byte lengths `N` from disassembly immediates & offsets."""
+    found: list[int] = []
+
+    def _add(n: int) -> None:
+        if n in _SUPPORTED_N_BYTES and n not in found:
+            found.append(n)
+
+    max_end = 0
+    for _, insn in dis:
+        parts = insn.split(None, 1)
+        if len(parts) < 2:
+            continue
+        mnem = parts[0].lower()
+        op_s = parts[1].lower()
+        # Look for `cmp x8, #0x20`, `add x8, x0, #0x20`, `mov w8, #0x28`, `subs x8, x8, #0x20`
+        if mnem in ("cmp", "subs", "sub", "add", "mov"):
+            for m in re.finditer(r"#(0x[0-9a-f]+|\d+)", op_s):
+                val = int(m.group(1), 0)
+                _add(val)
+                # 4-limb / 5-limb / 6-limb u64 or u32 loop trip counts
+                _add(val * 8)
+                _add(val * 4)
+        # Track max immediate offset in loads/stores (e.g. `[x0, #0x20]` with `ldr x`/`ldr q`)
+        m_off = re.search(r"\[x[01],\s*#(0x[0-9a-f]+|\d+)\]", op_s)
+        if m_off:
+            off = int(m_off.group(1), 0)
+            ops = _split_top_args(op_s)
+            rt = ops[0].strip() if ops else ""
+            width = 16 if rt.startswith("q") else (8 if rt.startswith(("x", "d")) else (4 if rt.startswith(("w", "s")) else 1))
+            if mnem in ("ldp", "stp"):
+                width *= 2
+            max_end = max(max_end, off + width)
+        elif re.search(r"\[x[01]\]", op_s):
+            ops = _split_top_args(op_s)
+            rt = ops[0].strip() if ops else ""
+            width = 16 if rt.startswith("q") else (8 if rt.startswith(("x", "d")) else (4 if rt.startswith(("w", "s")) else 1))
+            if mnem in ("ldp", "stp"):
+                width *= 2
+            max_end = max(max_end, width)
+
+    _add(max_end)
+    # Always prioritize 32B, 16B, 64B as standard cryptographic defaults if not already first
+    for default_n in (32, 16, 64, 40, 48, 24):
+        if default_n not in found:
+            found.append(default_n)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# 2. General Multi-Block CFG `csel -> ldr` Rewriter
+# ---------------------------------------------------------------------------
+
+def _parse_branch_target(insn: str) -> tuple[str, int] | None:
+    """If `insn` is a PC-relative branch, return `(prefix_without_target, target_addr)`."""
+    parts = insn.split(None, 1)
+    if len(parts) < 2:
+        return None
+    mnem = parts[0].lower()
+    if mnem == "bl" or mnem == "blr" or mnem == "br" or mnem == "ret":
+        return None
+    if not (mnem in _BRANCH_MNEMS or mnem.startswith("b.")):
+        return None
+    ops = _split_top_args(parts[1])
+    if not ops:
+        return None
+    last = ops[-1].strip()
+    m = re.match(r"^(0x[0-9a-fA-F]+|\d+)", last)
+    if not m:
+        return None
+    target = int(m.group(1), 0)
+    prefix = f"{mnem} " + (", ".join(ops[:-1]) + ", " if len(ops) > 1 else "")
+    return prefix, target
+
+
+def _strip_objdump_annotations(insn: str) -> str:
+    """Remove trailing `<symbol+0x...>` annotations emitted by objdump."""
+    return re.sub(r"\s*<[^>]+>\s*$", "", insn).strip()
+
+
+def _is_reg_dead_after(dis: list[tuple[int, str]], start_idx: int, reg_idx: int) -> bool:
+    """Conservative forward scan: returns True if GPR `reg_idx` is not read before being
+    overwritten (or reaching `ret`) in the straight-line fallthrough after `start_idx`."""
+    pat = re.compile(rf"\b[xw]{reg_idx}\b")
+    for j in range(start_idx, len(dis)):
+        _, insn = dis[j]
+        parts = insn.split(None, 1)
+        mnem = parts[0].lower()
+        if mnem == "ret":
+            # Caller-saved scratch x8..x17 are dead at ret; x0 is live (return value).
+            return reg_idx >= 8
+        if mnem in _BRANCH_MNEMS or mnem.startswith("b."):
+            # Conservative: assume live across back-edges unless clearly overwritten before branch
+            return reg_idx >= 8 and j > start_idx
+        if len(parts) < 2:
+            continue
+        ops = [o.strip().lower() for o in _split_top_args(parts[1])]
+        if not ops:
+            continue
+        # Check if read in source operands first
+        is_store = mnem.startswith("st")
+        src_ops = ops if is_store else ops[1:]
+        if any(pat.search(o) for o in src_ops):
+            return False
+        # Overwritten as destination?
+        if not is_store and pat.fullmatch(ops[0]):
+            return True
+    return reg_idx >= 8
+
+
+def _synthesize_cfg_csel_load_rewrite(
     dis: list[tuple[int, str]],
     slot_bytes: int,
 ) -> list[tuple[str, bytes]]:
-    """For straight-line leaf functions with `csel xD, xA, xB, cc; ldr* rT, [xD]`, synthesize
-    unconditional dual loads + `csel` on the loaded value.
+    """General multi-block CFG rewriter for `csel xD, xA, xB, cc; ldr* rT, [xD]`.
 
-    Only rewrites straight-line (branch-free) functions so PC-relative branch targets are never shifted.
+    Handles BOTH straight-line functions and multi-block/loop CFGs (e.g., `-O2` vectorized
+    alias-check + scalar fallback, `-Os` loops, arbitrary dynamic-`N` functions):
+      - Relocates all internal PC-relative branches via assembly labels (`L_<addr>:`).
+      - Rewrites GP loads (`ldr/ldrb/ldrh/ldrsb/ldrsh/ldrsw`) into unconditional dual loads + `csel`.
+      - Rewrites 128-bit NEON loads (`ldr qT, [xD]`) into `csetm + dup.16b + ldr + ldr + bsl.16b`.
     """
-    if any(_is_branch_or_label(insn) for _, insn in dis):
-        return []
     sites = detect_csel_load_sites(dis)
     if not sites:
         return []
 
-    # Collect all GPR indices referenced anywhere in the function to pick a clean scratch reg
+    valid_addrs = {addr for addr, _ in dis}
+    branch_targets: dict[int, tuple[str, int]] = {}
+    label_addrs: set[int] = set()
+
+    for idx, (addr, insn) in enumerate(dis):
+        mnem = insn.split(None, 1)[0].lower()
+        if mnem in ("bl", "blr", "br", "adr", "adrp"):
+            return []  # Refuse PC-relative data/call instructions safely
+        br = _parse_branch_target(insn)
+        if br is not None:
+            prefix, target = br
+            if target not in valid_addrs:
+                return []  # External branch target — refuse safely
+            branch_targets[idx] = (prefix, target)
+            label_addrs.add(target)
+
+    # Collect used GPRs and SIMD regs to pick clean scratch registers
     used_gprs: set[int] = set()
+    used_simds: set[int] = set()
     for _, insn in dis:
-        for tok in re.findall(r"\b[xw](\d+)\b", insn.lower()):
+        low = insn.lower()
+        for tok in re.findall(r"\b[xw](\d+)\b", low):
             used_gprs.add(int(tok))
-    scratch_candidates = [r for r in (16, 17, 15, 14, 13, 12, 11, 10, 9, 8) if r not in used_gprs]
-    if not scratch_candidates:
+        for tok in re.findall(r"\b[vqdsb](\d+)\b", low):
+            used_simds.add(int(tok))
+
+    free_gprs = [r for r in (16, 17, 15, 14, 13, 12, 11, 10, 9, 8) if r not in used_gprs]
+    free_simds = [r for r in range(31, 7, -1) if r not in used_simds]
+    if not free_gprs:
         return []
-    tmp_r = scratch_candidates[0]
+    tmp_gpr = free_gprs[0]
 
     new_lines: list[str] = []
-    skip_next = False
-    site_by_idx = {s["idx"]: s for s in sites}
+    site_by_idx = {s["idx"]: s for s in sites if s.get("adjacent", True)}
+    if not site_by_idx:
+        return []
     replaced = 0
+    skip_next = False
 
-    for i, (_, insn) in enumerate(dis):
+    for i, (addr, insn) in enumerate(dis):
         if skip_next:
             skip_next = False
             continue
+        if addr in label_addrs:
+            new_lines.append(f"L_{addr:x}:")
+
         site = site_by_idx.get(i)
         if site is None:
-            new_lines.append(insn)
+            if i in branch_targets:
+                prefix, target = branch_targets[i]
+                new_lines.append(f"{prefix}L_{target:x}")
+            else:
+                new_lines.append(_strip_objdump_annotations(insn))
             continue
 
-        rt = site["load_rt"]
+        # Ensure the second instruction of the pair is not itself a branch target
+        load_addr = dis[i + 1][0]
+        if load_addr in label_addrs:
+            new_lines.append(_strip_objdump_annotations(insn))
+            continue
+
         mnem = site["load_mnem"]
+        rt = site["load_rt"]
         ptr_t = site["ptr_true"]
         ptr_f = site["ptr_false"]
         cc = site["cond"]
         rd_ptr = site["rd_ptr"]
+        rd_idx = int(rd_ptr[1:])
+        need_keep_ptr = (rd_ptr != rt) and not _is_reg_dead_after(dis, i + 2, rd_idx)
 
-        # Only rewrite scalar GPR loads (`w*`/`x*`) where `rd_ptr` is overwritten by `rt` or dead afterward
-        if not (rt.startswith("w") or rt.startswith("x")):
-            new_lines.append(insn)
+        if rt.startswith(("q", "d")) and mnem == "ldr":
+            if len(free_simds) < 2:
+                new_lines.append(_strip_objdump_annotations(insn))
+                continue
+            vt_idx = int(rt[1:])
+            va_idx, vb_idx = free_simds[0], free_simds[1]
+            is_128 = rt.startswith("q")
+            reg_pfx = "q" if is_128 else "d"
+            bsl_op = "bsl.16b" if is_128 else "bsl.8b"
+            dup_op = "dup.16b" if is_128 else "dup.8b"
+            # Unconditional dual SIMD load + branchless NEON bsl
+            new_lines.append(f"csetm w{tmp_gpr}, {cc}")
+            new_lines.append(f"{dup_op} v{vt_idx}, w{tmp_gpr}")
+            new_lines.append(f"ldr {reg_pfx}{va_idx}, [{ptr_t}]")
+            new_lines.append(f"ldr {reg_pfx}{vb_idx}, [{ptr_f}]")
+            new_lines.append(f"{bsl_op} v{vt_idx}, v{va_idx}, v{vb_idx}")
+            if need_keep_ptr:
+                new_lines.append(f"csel {rd_ptr}, {ptr_t}, {ptr_f}, {cc}")
+            replaced += 1
+            skip_next = True
             continue
-        rt_idx, rt_bits = _parse_gpreg(rt)
-        rd_idx, _ = _parse_gpreg(rd_ptr)
-        # Check whether rd_ptr is read by any subsequent instruction after the load
-        rd_used_later = any(
-            re.search(rf"\b[xw]{rd_idx}\b", later_insn.lower())
-            for _, later_insn in dis[i + 2 :]
-        )
-        if rd_used_later and rt_idx != rd_idx:
-            new_lines.append(insn)
+
+        if rt.startswith(("w", "x")):
+            rt_idx = int(rt[1:])
+            is_64 = rt.startswith("x")
+            tmp_reg = f"x{tmp_gpr}" if is_64 else f"w{tmp_gpr}"
+            if re.search(rf"\b[xw]{rt_idx}\b", ptr_f):
+                new_lines.append(f"{mnem} {tmp_reg}, [{ptr_f}]")
+                new_lines.append(f"{mnem} {rt}, [{ptr_t}]")
+                new_lines.append(f"csel {rt}, {rt}, {tmp_reg}, {cc}")
+            else:
+                new_lines.append(f"{mnem} {tmp_reg}, [{ptr_t}]")
+                new_lines.append(f"{mnem} {rt}, [{ptr_f}]")
+                new_lines.append(f"csel {rt}, {tmp_reg}, {rt}, {cc}")
+            if need_keep_ptr:
+                new_lines.append(f"csel {rd_ptr}, {ptr_t}, {ptr_f}, {cc}")
+            replaced += 1
+            skip_next = True
             continue
 
-        tmp_reg = f"x{tmp_r}" if rt_bits == 64 else f"w{tmp_r}"
-        # Both loads execute unconditionally BEFORE selecting the value!
-        # Load into tmp_reg first from ptr_t, then into rt from ptr_f, then csel rt, tmp_reg, rt, cc
-        if re.search(rf"\b[xw]{rt_idx}\b", ptr_f):
-            # If rt aliases ptr_f, load ptr_f into tmp_reg first so we don't clobber ptr_f before reading ptr_t
-            new_lines.append(f"{mnem} {tmp_reg}, [{ptr_f}]")
-            new_lines.append(f"{mnem} {rt}, [{ptr_t}]")
-            new_lines.append(f"csel {rt}, {rt}, {tmp_reg}, {cc}")
-        else:
-            new_lines.append(f"{mnem} {tmp_reg}, [{ptr_t}]")
-            new_lines.append(f"{mnem} {rt}, [{ptr_f}]")
-            new_lines.append(f"csel {rt}, {tmp_reg}, {rt}, {cc}")
-        replaced += 1
-        skip_next = True
+        new_lines.append(_strip_objdump_annotations(insn))
 
-    if replaced == 0 or len(new_lines) * 4 > slot_bytes:
+    if replaced == 0:
         return []
     raw = _assemble_arm64(new_lines)
     if raw is None or len(raw) > slot_bytes:
         return []
-    return [(f"local_dual_load_csel_x{replaced}", raw)]
+    tag = "cfg_dual_load_csel" if label_addrs else "local_dual_load_csel"
+    return [(f"{tag}_x{replaced}", raw)]
 
+
+# ---------------------------------------------------------------------------
+# 3. Parameterized Arbitrary-Length N-Byte CT `cmov` / `cswap` Synthesizer
+# ---------------------------------------------------------------------------
+
+def _mask_setup_lines(pred: str) -> list[str]:
+    """Generate 2-instruction `w8` all-1s/all-0s mask setup for a predicate on `x2`/`w2`."""
+    if pred == "bit0":
+        return ["and w8, w2, #0x1", "neg w8, w8"]
+    if pred == "bit0_inv":
+        return ["and w8, w2, #0x1", "sub w8, w8, #0x1"]
+    if pred == "nz":
+        return ["cmp x2, #0x0", "csetm w8, ne"]
+    if pred == "wnz":
+        return ["cmp w2, #0x0", "csetm w8, ne"]
+    raise ValueError(f"unknown predicate: {pred}")
+
+
+def _synthesize_nbyte_cmov_neon(n_bytes: int, pred: str) -> list[str]:
+    """Synthesize branchless NEON+scalar CT `cmov(dst=x0, src=x1, cond=x2)` for any `n_bytes` (multiple of 4)."""
+    lines = _mask_setup_lines(pred)
+    off = 0
+    rem = n_bytes
+
+    # 32-byte NEON ldp/bsl/stp chunks
+    while rem >= 32:
+        addr0 = "[x0]" if off == 0 else f"[x0, #{off}]"
+        addr1 = "[x1]" if off == 0 else f"[x1, #{off}]"
+        lines.extend(
+            [
+                "dup.16b v4, w8",
+                f"ldp q0, q1, {addr0}",
+                f"ldp q2, q3, {addr1}",
+                "bsl.16b v4, v2, v0",
+                "dup.16b v5, w8",
+                "bsl.16b v5, v3, v1",
+                f"stp q4, q5, {addr0}",
+            ]
+        )
+        off += 32
+        rem -= 32
+
+    # 16-byte NEON ldr/bsl/str chunk
+    if rem >= 16:
+        addr0 = "[x0]" if off == 0 else f"[x0, #{off}]"
+        addr1 = "[x1]" if off == 0 else f"[x1, #{off}]"
+        lines.extend(
+            [
+                "dup.16b v2, w8",
+                f"ldr q0, {addr0}",
+                f"ldr q1, {addr1}",
+                "bsl.16b v2, v1, v0",
+                f"str q2, {addr0}",
+            ]
+        )
+        off += 16
+        rem -= 16
+
+    # 8-byte scalar chunk (handles 24B, 40B Curve25519, 56B, etc.!)
+    if rem >= 8:
+        addr0 = "[x0]" if off == 0 else f"[x0, #{off}]"
+        addr1 = "[x1]" if off == 0 else f"[x1, #{off}]"
+        lines.extend(
+            [
+                f"ldr x9, {addr0}",
+                f"ldr x10, {addr1}",
+                "cmp w8, #0x0",
+                "csel x9, x10, x9, ne",
+                f"str x9, {addr0}",
+            ]
+        )
+        off += 8
+        rem -= 8
+
+    # 4-byte scalar tail (handles 12B, 20B, etc.)
+    if rem >= 4:
+        addr0 = "[x0]" if off == 0 else f"[x0, #{off}]"
+        addr1 = "[x1]" if off == 0 else f"[x1, #{off}]"
+        lines.extend(
+            [
+                f"ldr w9, {addr0}",
+                f"ldr w10, {addr1}",
+                "cmp w8, #0x0",
+                "csel w9, w10, w9, ne",
+                f"str w9, {addr0}",
+            ]
+        )
+        off += 4
+        rem -= 4
+
+    lines.append("ret")
+    return lines
+
+
+def _synthesize_nbyte_cmov_scalar_loop(n_bytes: int, pred: str) -> list[str]:
+    """Compact 48-byte arbitrary-`N` byte-wise CT `cmov` loop (safe under ANY partial pointer overlap!)."""
+    if pred == "bit0":
+        test_ln, cc = "tst x2, #0x1", "eq"
+    elif pred == "bit0_inv":
+        test_ln, cc = "tst x2, #0x1", "ne"
+    elif pred == "nz":
+        test_ln, cc = "cmp x2, #0x0", "eq"
+    else:
+        test_ln, cc = "cmp w2, #0x0", "eq"
+    return [
+        "mov x8, #0x0",
+        "1:",
+        "add x9, x0, x8",
+        "add x10, x1, x8",
+        "ldrb w11, [x9]",
+        "ldrb w12, [x10]",
+        test_ln,
+        f"csel w11, w11, w12, {cc}",
+        "strb w11, [x9]",
+        "add x8, x8, #0x1",
+        f"cmp x8, #{n_bytes}",
+        "b.ne 1b",
+        "ret",
+    ]
+
+
+def _synthesize_nbyte_cswap_neon(n_bytes: int, pred: str) -> list[str]:
+    """Synthesize branchless NEON+scalar CT in-place `cswap(a=x0, b=x1, cond=x2)` for `n_bytes` (multiple of 8)."""
+    lines = _mask_setup_lines(pred)
+    lines.append("dup.16b v4, w8")
+    off = 0
+    rem = n_bytes
+
+    while rem >= 32:
+        addr0 = "[x0]" if off == 0 else f"[x0, #{off}]"
+        addr1 = "[x1]" if off == 0 else f"[x1, #{off}]"
+        lines.extend(
+            [
+                f"ldp q0, q1, {addr0}",
+                f"ldp q2, q3, {addr1}",
+                "eor.16b v5, v0, v2",
+                "and.16b v5, v5, v4",
+                "eor.16b v0, v0, v5",
+                "eor.16b v2, v2, v5",
+                "eor.16b v6, v1, v3",
+                "and.16b v6, v6, v4",
+                "eor.16b v1, v1, v6",
+                "eor.16b v3, v3, v6",
+                f"stp q0, q1, {addr0}",
+                f"stp q2, q3, {addr1}",
+            ]
+        )
+        off += 32
+        rem -= 32
+
+    if rem >= 16:
+        addr0 = "[x0]" if off == 0 else f"[x0, #{off}]"
+        addr1 = "[x1]" if off == 0 else f"[x1, #{off}]"
+        lines.extend(
+            [
+                f"ldr q0, {addr0}",
+                f"ldr q2, {addr1}",
+                "eor.16b v5, v0, v2",
+                "and.16b v5, v5, v4",
+                "eor.16b v0, v0, v5",
+                "eor.16b v2, v2, v5",
+                f"str q0, {addr0}",
+                f"str q2, {addr1}",
+            ]
+        )
+        off += 16
+        rem -= 16
+
+    if rem >= 8:
+        addr0 = "[x0]" if off == 0 else f"[x0, #{off}]"
+        addr1 = "[x1]" if off == 0 else f"[x1, #{off}]"
+        lines.extend(
+            [
+                "sxtw x11, w8",
+                f"ldr x9, {addr0}",
+                f"ldr x10, {addr1}",
+                "eor x12, x9, x10",
+                "and x12, x12, x11",
+                "eor x9, x9, x12",
+                "eor x10, x10, x12",
+                f"str x9, {addr0}",
+                f"str x10, {addr1}",
+            ]
+        )
+        off += 8
+        rem -= 8
+
+    lines.append("ret")
+    return lines
+
+
+def _synthesize_nbyte_cmov_compact_flag_loop(n_bytes: int, pred: str, *, word_u64: bool) -> list[str]:
+    """Exact 36-byte (9-instruction!) arbitrary-`N` branchless CT `cmov` loop.
+
+    Hoists the predicate test (`tst`/`cmp`) OUTSIDE the loop — `sub`, `ldr*`, `csel`,
+    `str*`, and `cbnz` all preserve NZCV flags! Fits comfortably inside Clang/rustc `-Os`
+    (44B -> 36B, -18.2%) for ANY `N` (40B Curve25519, 48B P-384, 64B, 128B, ...).
+    """
+    if pred == "bit0":
+        test_ln, cc = "tst w2, #0x1", "eq"
+    elif pred == "bit0_inv":
+        test_ln, cc = "tst w2, #0x1", "ne"
+    elif pred == "nz":
+        test_ln, cc = "cmp x2, #0x0", "eq"
+    else:
+        test_ln, cc = "cmp w2, #0x0", "eq"
+    step = 8 if word_u64 else 1
+    ld = "ldr" if word_u64 else "ldrb"
+    st = "str" if word_u64 else "strb"
+    r9, r10 = ("x9", "x10") if word_u64 else ("w9", "w10")
+    return [
+        test_ln,
+        f"mov x8, #{n_bytes}",
+        "1:",
+        f"sub x8, x8, #{step}",
+        f"{ld} {r9}, [x0, x8]",
+        f"{ld} {r10}, [x1, x8]",
+        f"csel {r9}, {r9}, {r10}, {cc}",
+        f"{st} {r9}, [x0, x8]",
+        "cbnz x8, 1b",
+        "ret",
+    ]
+
+
+@functools.lru_cache(maxsize=64)
+def _get_ct_candidates_for_length(n_bytes: int, is_cswap: bool) -> tuple[tuple[str, bytes, bool], ...]:
+    """Lazily assemble and cache CT candidates for `(n_bytes, is_cswap)`."""
+    out: list[tuple[str, bytes, bool]] = []
+    if is_cswap:
+        for pred in ("bit0", "nz", "wnz"):
+            raw = _assemble_arm64(_synthesize_nbyte_cswap_neon(n_bytes, pred))
+            if raw is not None:
+                out.append((f"ct_cswap{n_bytes}_neon_{pred}", raw, True))
+    else:
+        for pred in ("bit0", "nz", "wnz", "bit0_inv"):
+            raw = _assemble_arm64(_synthesize_nbyte_cmov_neon(n_bytes, pred))
+            if raw is not None:
+                out.append((f"ct_cmov{n_bytes}_neon_bsl_{pred}", raw, True))
+        # Ultra-compact 40-byte (10-insn) hoisted-flag arbitrary-N CT loops (fits inside 44B -Os!)
+        if n_bytes % 8 == 0:
+            for pred in ("bit0", "nz", "wnz"):
+                raw = _assemble_arm64(_synthesize_nbyte_cmov_compact_flag_loop(n_bytes, pred, word_u64=True))
+                if raw is not None:
+                    out.append((f"ct_cmov{n_bytes}_u64_loop_{pred}", raw, True))
+        for pred in ("bit0", "nz"):
+            raw_b = _assemble_arm64(_synthesize_nbyte_cmov_compact_flag_loop(n_bytes, pred, word_u64=False))
+            if raw_b is not None:
+                out.append((f"ct_cmov{n_bytes}_byte_loop_{pred}", raw_b, True))
+        # Scalar upward byte-loop fallback (handles arbitrary partial overlap `alias_mode="any"`)
+        for pred in ("bit0", "nz"):
+            raw = _assemble_arm64(_synthesize_nbyte_cmov_scalar_loop(n_bytes, pred))
+            if raw is not None:
+                out.append((f"ct_cmov{n_bytes}_scalar_any_alias_{pred}", raw, True))
+    return tuple(out)
+
+
+def _get_ct_cmov_candidate_bank() -> tuple[tuple[str, bytes, bool], ...]:
+    """Backward-compatible helper returning default 32B/16B/64B cmov + 32B cswap candidates."""
+    out: list[tuple[str, bytes, bool]] = []
+    for n in (32, 16, 64):
+        out.extend(_get_ct_candidates_for_length(n, is_cswap=False))
+    out.extend(_get_ct_candidates_for_length(32, is_cswap=True))
+    return tuple(out)
+
+
+# ---------------------------------------------------------------------------
+# 4. Main Formally Verified Repair Entry Point
+# ---------------------------------------------------------------------------
 
 def repair_csel_load_symbol(
     orig_raw: bytes,
@@ -421,8 +754,12 @@ def repair_csel_load_symbol(
     timeout_ms: int = 8000,
     strict_cert: bool = False,
     policy_preset: str = "abi_secret_all_args",
+    ext_pool: Any = None,
+    vecs: list[dict[str, Any]] | None = None,
+    expected_outputs: list[dict[str, Any]] | None = None,
+    in_rw_hint: bool | None = None,
 ) -> dict[str, Any]:
-    """Attempt formally verified in-place CT repair for `csel -> ldr` or `tbz` cmov leaks.
+    """Attempt formally verified in-place CT repair for `csel -> ldr` or `tbz` CT leaks.
 
     Returns dict with `repaired: bool`, `strategy`, `raw`, `before_ct`, `after_ct`, `z3_equiv`,
     and optional `smt2_replay`.
@@ -456,30 +793,62 @@ def repair_csel_load_symbol(
         }
 
     # Determine whether baseline writes x0 (`in_rw`)
-    an_ro = analyze_mem64_z3(orig_raw, timeout_ms=min(timeout_ms, 4000), in_rw=False)
-    in_rw = not bool(an_ro.get("bounds_proved"))
+    if in_rw_hint is not None:
+        in_rw = bool(in_rw_hint)
+    else:
+        an_ro = analyze_mem64_z3(orig_raw, timeout_ms=min(timeout_ms, 3000), in_rw=False)
+        in_rw = not bool(an_ro.get("bounds_proved"))
 
+    is_cswap = _looks_like_cswap(dis)
+    candidate_lengths = _infer_candidate_lengths(dis)
+
+    # Build ordered candidate list:
+    #   1. General multi-block CFG `csel -> ldr` dual-load rewrite (zero templates!)
+    #   2. Synthesized `N`-byte branchless NEON/scalar candidates matching inferred lengths & cmov/cswap shape
     candidates: list[tuple[str, bytes, bool]] = []
-    # 1. Try local straight-line dual-load + csel rewrite first (general!)
-    for name, raw in _synthesize_local_csel_load_rewrite(dis, eff_slot):
-        candidates.append((name, raw, in_rw))
-    # 2. Try verified NEON & scalar CT cmov bank (handles vectorized -O2, unswitched -O3, and -Os loops!)
-    for name, raw, c_in_rw in _get_ct_cmov_candidate_bank():
-        if len(raw) <= eff_slot:
-            candidates.append((name, raw, c_in_rw))
+    seen_raw: set[bytes] = set()
+
+    for name, raw in _synthesize_cfg_csel_load_rewrite(dis, eff_slot):
+        if raw not in seen_raw:
+            seen_raw.add(raw)
+            candidates.append((name, raw, in_rw))
+
+    # Prioritize matching structural shape (`is_cswap` first, then inferred lengths)
+    for n in candidate_lengths:
+        for name, raw, c_in_rw in _get_ct_candidates_for_length(n, is_cswap=is_cswap):
+            if len(raw) <= eff_slot and raw not in seen_raw:
+                seen_raw.add(raw)
+                candidates.append((name, raw, c_in_rw))
+
+    # Fast 0.4ms M1 concrete JIT pre-filter when caller supplies `ext_pool` + `expected_outputs`
+    use_jit_prefilter = (
+        ext_pool is not None
+        and vecs is not None
+        and expected_outputs is not None
+    )
 
     for cand_name, cand_raw, c_in_rw in candidates:
         if len(cand_raw) > eff_slot:
             continue
 
-        # Gate 1: Relational 2-safety CT proof on candidate
-        after_ct = prove_cfg_relational_ct_z3(
-            cand_raw,
-            policy=pol,
-            timeout_ms=min(timeout_ms, 5000),
-            max_steps=512,
-            max_paths=32,
-        )
+        eff_in_rw = bool(in_rw or c_in_rw)
+
+        # Gate 0 (fast ~0.4ms): concrete M1 JIT pre-filter rejects non-matching shapes immediately
+        # without spending Z3 time on mismatched buffer sizes / predicates / cmov-vs-cswap.
+        if use_jit_prefilter:
+            jit_chk = ext_pool.verify_mem64(
+                cand_raw.hex(),
+                vecs,
+                expected=expected_outputs,
+                bench_iters=1,
+                in_rw=eff_in_rw,
+                x2_is_buf=False,
+            )
+            if not jit_chk.ok or jit_chk.crashed or jit_chk.passed != jit_chk.total:
+                continue
+
+        # Gate 1: Relational 2-safety CT proof on candidate (cached for static/synthesized bytes)
+        after_ct = _prove_ct_cached(cand_raw, policy_preset, timeout_ms)
         if not after_ct.get("ct_proved"):
             continue
 
@@ -488,7 +857,7 @@ def repair_csel_load_symbol(
             orig_raw,
             cand_raw,
             timeout_ms=timeout_ms,
-            in_rw=(in_rw or c_in_rw),
+            in_rw=eff_in_rw,
             return_smt2=strict_cert,
             alias_mode=alias_mode,
         )
@@ -516,7 +885,7 @@ def repair_csel_load_symbol(
             "raw": cand_raw,
             "orig_bytes": len(orig_raw),
             "new_bytes": len(cand_raw),
-            "in_rw": bool(in_rw or c_in_rw),
+            "in_rw": eff_in_rw,
             "alias_mode": alias_mode,
             "csel_load_sites_found": len(csel_sites),
             "before_status": before_ct.get("status"),
