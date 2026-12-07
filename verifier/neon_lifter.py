@@ -226,6 +226,40 @@ def _fp_src_lanes(op: str, v_regs: list[Any], cnt: int, w: int, is_scalar: bool,
     return _lanes(v_regs[rn], cnt, w)
 
 
+def _fp_to_int_arm64(a_fp: Any, fp_w: int, rm: Any, int_w: int, signed: bool) -> Any:
+    """Exact ARMv8-A `FCVT{Z,N,M,P,A}{S,U}` semantics (saturating + NaN -> 0, portable SMT-LIB2 v2.6)."""
+    fp_sort = _fp_sort(fp_w)
+    r = z3.fpRoundToIntegral(rm, a_fp)
+    if signed:
+        lo_bound = z3.FPVal(-float(1 << (int_w - 1)), fp_sort)
+        hi_bound = z3.FPVal(float(1 << (int_w - 1)), fp_sort)
+        int_min = _bv(1 << (int_w - 1), int_w)
+        int_max = _bv((1 << (int_w - 1)) - 1, int_w)
+        in_range = z3.fpToSBV(rm, a_fp, z3.BitVecSort(int_w))
+        return z3.If(
+            z3.fpIsNaN(a_fp),
+            _bv(0, int_w),
+            z3.If(
+                z3.fpLT(r, lo_bound),
+                int_min,
+                z3.If(z3.fpGEQ(r, hi_bound), int_max, in_range),
+            ),
+        )
+    zero_fp = z3.fpPlusZero(fp_sort)
+    hi_bound = z3.FPVal(float(1 << int_w), fp_sort)
+    uint_max = _bv((1 << int_w) - 1, int_w)
+    in_range = z3.fpToUBV(rm, a_fp, z3.BitVecSort(int_w))
+    return z3.If(
+        z3.fpIsNaN(a_fp),
+        _bv(0, int_w),
+        z3.If(
+            z3.fpLT(r, zero_fp),
+            _bv(0, int_w),
+            z3.If(z3.fpGEQ(r, hi_bound), uint_max, in_range),
+        ),
+    )
+
+
 def _eval_neon_symbolic(
     raw: bytes,
     v_in: list[Any],
@@ -234,8 +268,10 @@ def _eval_neon_symbolic(
     fp_axioms: dict[str, Any] | None = None,
     fp_bv_cache: dict[tuple[int, int], Any] | None = None,
     dis_override: list[str] | None = None,
+    x_in: list[Any] | None = None,
+    return_gpr: int | None = None,
 ) -> Any:
-    """Symbolically execute a straight-line NEON leaf function in Z3, returning `v[0]` or a tuple of `v[r]`."""
+    """Symbolically execute a straight-line NEON/scalar-FP leaf function in Z3, returning `v[0]`, a tuple of `v[r]`, or `x[return_gpr]`."""
     dis = dis_override if dis_override is not None else disassemble_arm64(raw)
     if not dis:
         raise ValueError("Failed to disassemble NEON bytes")
@@ -265,6 +301,10 @@ def _eval_neon_symbolic(
     v = [v_in[i] if i < n_in else z3.BitVec(f"{uninit_tag}_v{i}", 128) for i in range(32)]
     x = [_bv(0, 64) for _ in range(32)]
     x_written: set[int] = set()
+    if x_in is not None:
+        for i, xv in enumerate(x_in):
+            x[i] = xv
+            x_written.add(i)
     flag_n: Any = z3.Bool(f"{uninit_tag}_N")
     flag_z: Any = z3.Bool(f"{uninit_tag}_Z")
     flag_c: Any = z3.Bool(f"{uninit_tag}_C")
@@ -338,6 +378,8 @@ def _eval_neon_symbolic(
 
         if mnem in ("ret", "nop", "bti"):
             if mnem == "ret":
+                if return_gpr is not None:
+                    return x[return_gpr]
                 return v[ret_regs[0]] if len(ret_regs) == 1 else tuple(v[r] for r in ret_regs)
             continue
 
@@ -828,8 +870,8 @@ def _eval_neon_symbolic(
             v[rd] = _pack(_lanes(v[rn], cnt, w))
             continue
 
-        # IEEE-754 FP unary ops (`fneg`, `fabs`, `fsqrt`, `frintn`, `frintp`, `frintm`, `frintz`, `frinta`)
-        if mnem in ("fneg", "fabs", "fsqrt", "frintn", "frintp", "frintm", "frintz", "frinta") and len(ops) == 2:
+        # IEEE-754 FP unary ops (`fneg`, `fabs`, `fsqrt`, `frintn`, `frintp`, `frintm`, `frintz`, `frinta`, `frintx`, `frinti`)
+        if mnem in ("fneg", "fabs", "fsqrt", "frintn", "frintp", "frintm", "frintz", "frinta", "frintx", "frinti") and len(ops) == 2:
             rd, _, _ = vreg(ops[0])
             cnt, w, is_sc = _fp_lane_spec(ops[0], default_arr)
             la = _fp_src_lanes(ops[1], v, cnt, w, is_sc, default_arr)
@@ -840,6 +882,8 @@ def _eval_neon_symbolic(
                 "frintm": z3.RTN(),
                 "frintz": z3.RTZ(),
                 "frinta": z3.RNA(),
+                "frintx": z3.RNE(),
+                "frinti": z3.RNE(),
             }
             out_fu: list[Any] = []
             for a in la:
@@ -854,8 +898,8 @@ def _eval_neon_symbolic(
             v[rd] = _pack(out_fu)
             continue
 
-        # IEEE-754 FP binary ops (`fadd`, `fsub`, `fmul`, `fdiv`, `fminnm`, `fmaxnm`, `fmin`, `fmax`)
-        if mnem in ("fadd", "fsub", "fmul", "fdiv", "fminnm", "fmaxnm", "fmin", "fmax") and len(ops) == 3:
+        # IEEE-754 FP binary ops (`fadd`, `fsub`, `fmul`, `fnmul`, `fdiv`, `fminnm`, `fmaxnm`, `fmin`, `fmax`)
+        if mnem in ("fadd", "fsub", "fmul", "fnmul", "fdiv", "fminnm", "fmaxnm", "fmin", "fmax") and len(ops) == 3:
             rd, _, _ = vreg(ops[0])
             cnt, w, is_sc = _fp_lane_spec(ops[0], default_arr)
             la = _fp_src_lanes(ops[1], v, cnt, w, is_sc, default_arr)
@@ -870,6 +914,8 @@ def _eval_neon_symbolic(
                     r = z3.fpSub(rne, a, b)
                 elif mnem == "fmul":
                     r = z3.fpMul(rne, a, b)
+                elif mnem == "fnmul":
+                    r = z3.fpNeg(z3.fpMul(rne, a, b))
                 elif mnem == "fdiv":
                     r = z3.fpDiv(rne, a, b)
                 elif mnem in ("fminnm", "fmin"):
@@ -1018,6 +1064,71 @@ def _eval_neon_symbolic(
             flag_v = unord
             continue
 
+        # Scalar/Vector Int -> IEEE-754 FP conversion (`scvtf`, `ucvtf`)
+        if mnem in ("scvtf", "ucvtf") and len(ops) == 2:
+            rd, _, _ = vreg(ops[0])
+            cnt, wd, is_sc = _fp_lane_spec(ops[0], default_arr)
+            o1 = ops[1].strip().lower()
+            to_fp = z3.fpSignedToFP if mnem == "scvtf" else z3.fpUnsignedToFP
+            if is_sc and o1.startswith(("w", "x")):
+                iw = 32 if o1.startswith("w") else 64
+                src_bv = read_gpr(o1, iw)
+                v[rd] = _pack([_fp_to_bv(to_fp(z3.RNE(), src_bv, _fp_sort(wd)), wd)])
+                continue
+            rn, _, _ = vreg(o1)
+            la = _lanes(v[rn], cnt, wd)
+            v[rd] = _pack([_fp_to_bv(to_fp(z3.RNE(), a, _fp_sort(wd)), wd) for a in la])
+            continue
+
+        # Scalar/Vector IEEE-754 FP -> Int conversion (`fcvt{z,n,m,p,a}{s,u}`)
+        if mnem in (
+            "fcvtzs", "fcvtzu", "fcvtns", "fcvtnu",
+            "fcvtms", "fcvtmu", "fcvtps", "fcvtpu",
+            "fcvtas", "fcvtau",
+        ) and len(ops) == 2:
+            rm_char, sign_char = mnem[4], mnem[5]
+            rm_tbl = {"z": z3.RTZ(), "n": z3.RNE(), "m": z3.RTN(), "p": z3.RTP(), "a": z3.RNA()}
+            rm = rm_tbl[rm_char]
+            signed = sign_char == "s"
+            o0 = ops[0].strip().lower()
+            o1 = ops[1].strip().lower()
+            if o0.startswith(("w", "x")):
+                rd_x = int(o0[1:])
+                iw = 32 if o0.startswith("w") else 64
+                _, wn, _ = _fp_lane_spec(o1, default_arr)
+                la = _fp_src_lanes(o1, v, 1, wn, True, default_arr)
+                res_iv = _fp_to_int_arm64(_bv_to_fp(la[0], wn), wn, rm, iw, signed)
+                x[rd_x] = z3.ZeroExt(64 - iw, res_iv) if iw == 32 else res_iv
+                x_written.add(rd_x)
+                continue
+            rd, _, _ = vreg(o0)
+            cnt, w, is_sc = _fp_lane_spec(o0, default_arr)
+            la = _fp_src_lanes(o1, v, cnt, w, is_sc, default_arr)
+            v[rd] = _pack([_fp_to_int_arm64(_bv_to_fp(a, w), w, rm, w, signed) for a in la])
+            continue
+
+        # Scalar FP conditional compare (`fccmp d0, d1, #nzcv, cond`) -> ARMv8 NZCV flags
+        if mnem in ("fccmp", "fccmpe") and len(ops) == 4:
+            _, w, _ = _fp_lane_spec(ops[0], default_arr)
+            la = _fp_src_lanes(ops[0], v, 1, w, True, default_arr)
+            lb = _fp_src_lanes(ops[1], v, 1, w, True, default_arr)
+            nzcv_imm = _parse_imm(ops[2]) & 0xF
+            cond = eval_cond(ops[3])
+            a, b = _bv_to_fp(la[0], w), _bv_to_fp(lb[0], w)
+            unord = z3.Or(z3.fpIsNaN(a), z3.fpIsNaN(b))
+            lt = z3.And(z3.Not(unord), z3.fpLT(a, b))
+            eq = z3.And(z3.Not(unord), z3.fpEQ(a, b))
+            gt = z3.And(z3.Not(unord), z3.fpGT(a, b))
+            imm_n = z3.BoolVal(bool((nzcv_imm >> 3) & 1))
+            imm_z = z3.BoolVal(bool((nzcv_imm >> 2) & 1))
+            imm_c = z3.BoolVal(bool((nzcv_imm >> 1) & 1))
+            imm_v = z3.BoolVal(bool(nzcv_imm & 1))
+            flag_n = z3.If(cond, lt, imm_n)
+            flag_z = z3.If(cond, eq, imm_z)
+            flag_c = z3.If(cond, z3.Or(eq, gt, unord), imm_c)
+            flag_v = z3.If(cond, unord, imm_v)
+            continue
+
         # Scalar FP conditional select (`fcsel d0, d1, d2, gt`)
         if mnem == "fcsel" and len(ops) == 4:
             rd, _, _ = vreg(ops[0])
@@ -1028,16 +1139,32 @@ def _eval_neon_symbolic(
             v[rd] = _pack([z3.If(cond, la[0], lb[0])])
             continue
 
-        # Scalar GPR `cset` / `csel` after `fcmp` (writes GPR; tracks x_written)
-        if mnem == "cset" and len(ops) == 2 and ops[0].startswith(("w", "x")):
+        # Scalar GPR `cset` / `csetm` / `csel` after `fcmp` (writes GPR; tracks x_written)
+        if mnem in ("cset", "csetm") and len(ops) == 2 and ops[0].startswith(("w", "x")):
             rd_x = int(ops[0][1:])
+            iw = 32 if ops[0].startswith("w") else 64
             cond = eval_cond(ops[1])
-            x[rd_x] = z3.If(cond, _bv(1, 64), _bv(0, 64))
+            true_v = _bv(1, iw) if mnem == "cset" else _bv((1 << iw) - 1, iw)
+            res = z3.If(cond, true_v, _bv(0, iw))
+            x[rd_x] = z3.ZeroExt(64 - iw, res) if iw == 32 else res
+            x_written.add(rd_x)
+            continue
+
+        if mnem == "csel" and len(ops) == 4 and ops[0].startswith(("w", "x")):
+            rd_x = int(ops[0][1:])
+            iw = 32 if ops[0].startswith("w") else 64
+            a_g = read_gpr(ops[1], iw)
+            b_g = read_gpr(ops[2], iw)
+            cond = eval_cond(ops[3])
+            res = z3.If(cond, a_g, b_g)
+            x[rd_x] = z3.ZeroExt(64 - iw, res) if iw == 32 else res
             x_written.add(rd_x)
             continue
 
         raise NotImplementedError(f"Unsupported NEON instruction: `{clean}`")
 
+    if return_gpr is not None:
+        return x[return_gpr]
     return v[ret_regs[0]] if len(ret_regs) == 1 else tuple(v[r] for r in ret_regs)
 
 

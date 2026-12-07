@@ -1,0 +1,37 @@
+diff --git a/scipy/stats/_binned_statistic.py b/scipy/stats/_binned_statistic.py
+index 1111111..2222222 100644
+--- a/scipy/stats/_binned_statistic.py
++++ b/scipy/stats/_binned_statistic.py
+@@ -644,11 +644,17 @@ def binned_statistic_dd(sample, values, statistic='mean',
+             mid_b = values[vv, i][np.ceil(mid).astype(int)]
+             medians = (mid_a + mid_b) / 2
+             result[vv, binnumbers[i][j]] = medians
++            if np.issubdtype(values.dtype, np.floating):
++                nan_mask = np.isnan(values[vv])
++                result[vv, binnumbers[nan_mask]] = np.nan
+     elif statistic in {'min', np.min}:
+         result.fill(np.nan)
+         for vv in builtins.range(Vdim):
+             i = np.argsort(values[vv])[::-1]  # Reversed so the min is last
+             result[vv, binnumbers[i]] = values[vv, i]
++            if np.issubdtype(values.dtype, np.floating):
++                nan_mask = np.isnan(values[vv])
++                result[vv, binnumbers[nan_mask]] = np.nan
+     elif statistic in {'max', np.max}:
+         result.fill(np.nan)
+         for vv in builtins.range(Vdim):
+diff --git a/scipy/stats/tests/test_binned_statistic.py b/scipy/stats/tests/test_binned_statistic.py
+index 3333333..4444444 100644
+--- a/scipy/stats/tests/test_binned_statistic.py
++++ b/scipy/stats/tests/test_binned_statistic.py
+@@ -1,3 +1,11 @@
++@pytest.mark.parametrize("statistic", ["min", np.min, "median", np.median, "max", np.max])
++def test_binned_statistic_nan_propagation(statistic):
++    x = [0.5, 0.5, 0.5, 1.5, 1.5, 1.5]
++    v = [1.0, 2.0, np.nan, 10.0, 20.0, 30.0]
++    res = binned_statistic(x, v, statistic=statistic, bins=[0, 1, 2]).statistic
++    assert np.isnan(res[0])
++    expected_clean = {"min": 10.0, "median": 20.0, "max": 30.0}[
++        statistic if isinstance(statistic, str) else statistic.__name__
++    ]
++    assert_equal(res[1], expected_clean)

@@ -1,0 +1,70 @@
+diff --git a/include/xsf/cephes/gamma.h b/include/xsf/cephes/gamma.h
+index 1111111..2222222 100644
+--- a/include/xsf/cephes/gamma.h
++++ b/include/xsf/cephes/gamma.h
+@@ -148,7 +148,6 @@ namespace cephes {
+ 
+     XSF_HOST_DEVICE inline double Gamma(double x) {
+         double p, q, z;
+-        int i;
+         int sgngam = 1;
+ 
+         if (!cxx::isfinite(x)) {
+@@ -177,8 +176,9 @@ namespace cephes {
+                     set_error("Gamma", SF_ERROR_SINGULAR, NULL);
+                     return (cxx::numeric_limits::quiet_NaN());
+                 }
+-                i = p;
+-                if ((i & 1) == 0) {
++                // For any non-integer IEEE-754 double (p != q), 0 < p < 2^52 < INT64_MAX.
++                std::int64_t i = static_cast<std::int64_t>(p);
++                if ((i & 1) == 0) {
+                     sgngam = -1;
+                 }
+                 z = q - p;
+@@ -282,7 +282,6 @@ namespace cephes {
+ 
+         XSF_HOST_DEVICE inline double lgam_sgn(double x, int *sign) {
+             double p, q, u, w, z;
+-            int i;
+ 
+             *sign = 1;
+ 
+@@ -299,8 +298,9 @@ namespace cephes {
+                     set_error("lgam", SF_ERROR_SINGULAR, NULL);
+                     return (cxx::numeric_limits::infinity());
+                 }
+-                i = p;
+-                if ((i & 1) == 0) {
++                // For any non-integer IEEE-754 double (p != q), 0 < p < 2^52 < INT64_MAX.
++                std::int64_t i = static_cast<std::int64_t>(p);
++                if ((i & 1) == 0) {
+                     *sign = -1;
+                 } else {
+                     *sign = 1;
+@@ -399,7 +399,8 @@ namespace cephes {
+             return cxx::numeric_limits::quiet_NaN();
+         }
+         // sign of gamma for x in (-n, -n+1) for positive integer n is (-1)^n.
+-        if (static_cast<int>(fx) % 2) {
++        // For any non-integer IEEE-754 double (x - fx != 0), -2^52 < fx <= -1, which fits exactly in int64_t.
++        if (static_cast<std::int64_t>(fx) & 1) {
+             return -1.0;
+         }
+         return 1.0;
+
+---
+# Companion SciPy regression tests (`scipy/special/tests/test_basic.py` / `test_gamma.py`):
+#
+# def test_gammasgn_large_negative_non_integers():
+#     # Regression test: floor(x) < INT32_MIN must not overflow 32-bit int cast.
+#     xs = np.array([-2147483647.5, -2147483648.5, -2147483649.5, -2147483650.5,
+#                    -274844352500.00006, -1e12 - 0.5, -1e12 - 1.5])
+#     expected = np.array([1.0, -1.0, 1.0, -1.0, -1.0, -1.0, 1.0])
+#     assert_equal(special.gammasgn(xs), expected)
+#
+# def test_beta_sign_large_negative_a():
+#     # Analytically B(a, 1) = 1/a < 0 and B(a, 2) = 1/(a*(a+1)) > 0 for a < -1.
+#     for a in (-2147483648.5, -2147483649.5, -1e12 - 0.5, -1e12 - 1.5):
+#         assert special.beta(a, 1.0) < 0
+#         assert special.beta(a, 2.0) > 0

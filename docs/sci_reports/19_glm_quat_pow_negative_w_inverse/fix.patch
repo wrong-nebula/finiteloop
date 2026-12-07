@@ -1,0 +1,27 @@
+diff --git a/glm/ext/quaternion_exponential.inl b/glm/ext/quaternion_exponential.inl
+index 1111111..2222222 100644
+--- a/glm/ext/quaternion_exponential.inl
++++ b/glm/ext/quaternion_exponential.inl
+@@ -66,6 +66,8 @@ namespace glm
+ 			}
+ 
+ 			Angle = asin(sqrt(VectorMagnitude) / magnitude);
++			if(x.w < static_cast<T>(0))
++				Angle = pi<T>() - Angle;
+ 		}
+ 		else
+ 		{
+diff --git a/test/ext/ext_quaternion_exponential.cpp b/test/ext/ext_quaternion_exponential.cpp
+index 3333333..4444444 100644
+--- a/test/ext/ext_quaternion_exponential.cpp
++++ b/test/ext/ext_quaternion_exponential.cpp
+@@ -1,3 +1,11 @@
++	{
++		glm::quat const Q(-0.95f, std::sqrt(1.0f - 0.95f * 0.95f), 0.0f, 0.0f);
++		glm::quat const P1 = glm::pow(Q, 1.0f);
++		glm::quat const P2 = glm::pow(Q, 2.0f);
++		glm::quat const Sq = glm::sqrt(Q);
++		Error += glm::all(glm::equal(P1, Q, Eps)) ? 0 : 1;
++		Error += glm::all(glm::equal(P2, Q * Q, Eps)) ? 0 : 1;
++		Error += glm::all(glm::equal(Sq * Sq, Q, Eps)) ? 0 : 1;
++	}

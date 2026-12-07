@@ -1,0 +1,36 @@
+diff --git a/include/xsf/log_exp.h b/include/xsf/log_exp.h
+index 1111111..2222222 100644
+--- a/include/xsf/log_exp.h
++++ b/include/xsf/log_exp.h
+@@ -19,10 +19,17 @@ inline double exprel(double x) {
+         return x < -eps / 2 ? 1 - eps / 2 : 1;
+     }
+ 
+-    if (x > 717) { // near log(DBL_MAX)
++    if (x > 717) { // above largest x where exp(x)/x <= DBL_MAX (~716.356)
+         return std::numeric_limits<double>::infinity();
+     }
+ 
++    if (x > 709) {
++        // Avoid premature overflow in expm1(x) for x in (709.78, 716.356];
++        // here exp(x) > 1e307 so the -1 term is negligible, and x - 10 is exact.
++        constexpr double exp10 = 22026.465794806718; // exp(10.0)
++        return std::exp(x - 10.0) * (exp10 / x);
++    }
++
+     return std::expm1(x) / x;
+ }
+ 
+diff --git a/tests/test_log_exp.cpp b/tests/test_log_exp.cpp
+index 3333333..4444444 100644
+--- a/tests/test_log_exp.cpp
++++ b/tests/test_log_exp.cpp
+@@ -1,3 +1,11 @@
++TEST_CASE("exprel avoids premature overflow for x in (709.78, 716.356]", "[log_exp]") {
++    // Values computed with 50-digit mpmath: expm1(x) / x
++    CHECK_THAT(xsf::exprel(710.0), Catch::Matchers::WithinRel(3.1464715016362125e+305, 1e-15));
++    CHECK_THAT(xsf::exprel(715.0), Catch::Matchers::WithinRel(4.637121967338202e+307, 1e-15));
++    CHECK_THAT(xsf::exprel(716.356), Catch::Matchers::WithinRel(1.7960936420298844e+308, 1e-15));
++    REQUIRE(std::isinf(xsf::exprel(716.357)));
++    REQUIRE(xsf::exprel(716.357) > 0);
++}

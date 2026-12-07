@@ -1,0 +1,62 @@
+diff --git a/numpy/_core/src/multiarray/compiled_base.c b/numpy/_core/src/multiarray/compiled_base.c
+index 1111111..2222222 100644
+--- a/numpy/_core/src/multiarray/compiled_base.c
++++ b/numpy/_core/src/multiarray/compiled_base.c
+@@ -647,16 +647,36 @@ arr_interp(PyObject *NPY_UNUSED(self),
+                 dres[i] = dy[j];
+             }
+             else {
++                const npy_double x0 = dx[j], x1 = dx[j+1];
++                const npy_double y0 = dy[j], y1 = dy[j+1];
+                 const npy_double slope =
+                         (slopes != NULL) ? slopes[j] :
+-                        (dy[j+1] - dy[j]) / (dx[j+1] - dx[j]);
+-
+-                /* If we get nan in one direction, try the other */
+-                dres[i] = slope*(x_val - dx[j]) + dy[j];
+-                if (NPY_UNLIKELY(npy_isnan(dres[i]))) {
+-                    dres[i] = slope*(x_val - dx[j+1]) + dy[j+1];
+-                    if (NPY_UNLIKELY(npy_isnan(dres[i])) && dy[j] == dy[j+1]) {
+-                        dres[i] = dy[j];
++                        (y1 - y0) / (x1 - x0);
++
++                if (NPY_UNLIKELY(npy_isfinite(x0) && npy_isfinite(x1) &&
++                                 npy_isfinite(y0) && npy_isfinite(y1) &&
++                                 (!npy_isfinite(x1 - x0) || !npy_isfinite(y1 - y0)))) {
++                    /* Rescaled parameter t in [0, 1] + closer-endpoint lerp (P0811R3),
++                     * formally proved overflow-free for all finite float64 (t, y0, y1). */
++                    const npy_double dxh = 0.5 * x1 - 0.5 * x0;
++                    const npy_double t = npy_isfinite(x1 - x0)
++                            ? (x_val - x0) / (x1 - x0)
++                            : (0.5 * x_val - 0.5 * x0) / dxh;
++                    if ((y0 <= 0.0 && y1 >= 0.0) || (y0 >= 0.0 && y1 <= 0.0)) {
++                        dres[i] = (1.0 - t) * y0 + t * y1;
++                    }
++                    else if (t >= 0.5) {
++                        dres[i] = y1 - (1.0 - t) * (y1 - y0);
++                    }
++                    else {
++                        dres[i] = y0 + t * (y1 - y0);
++                    }
++                }
++                else {
++                    /* Existing fast path: if we get nan in one direction, try the other */
++                    dres[i] = slope*(x_val - x0) + y0;
++                    if (NPY_UNLIKELY(npy_isnan(dres[i]))) {
++                        dres[i] = slope*(x_val - x1) + y1;
++                        if (NPY_UNLIKELY(npy_isnan(dres[i])) && y0 == y1) {
++                            dres[i] = y0;
++                        }
+                     }
+                 }
+             }
+
+---
+# Companion pytest regression test (`numpy/lib/tests/test_function_base.py`):
+#
+# def test_interp_large_finite_span_no_overflow():
+#     assert_allclose(np.interp(0.0, [-1e308, 1e308], [0.0, 1.0]), 0.5)
+#     assert_allclose(np.interp(9e307, [-1e308, 1e308], [0.0, 1.0]), 0.95)
+#     assert_allclose(np.interp(0.5, [0.0, 1.0], [-1e308, 1e308]), 0.0, atol=1e293)
+#     assert_allclose(np.interp(0.25, [0.0, 1.0], [-1e308, 1e308]), -5e307)
+#     assert_allclose(np.interp(0.0, [-1e308, 1e308], [-1e308, 1e308]), 0.0, atol=1e293)

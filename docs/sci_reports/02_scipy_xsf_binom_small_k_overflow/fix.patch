@@ -1,0 +1,38 @@
+diff --git a/include/xsf/binom.h b/include/xsf/binom.h
+index 45c003c..c02d6ca 100644
+--- a/include/xsf/binom.h
++++ b/include/xsf/binom.h
+@@ -43,11 +43,14 @@ XSF_HOST_DEVICE inline double binom(double n, double k) {
+             num = 1.0;
+             den = 1.0;
+             for (int i = 1; i < 1 + static_cast<int>(kx); i++) {
+-                num *= i + n - kx;
++                const double factor = i + n - kx;
+                 den *= i;
+                 if (cxx::abs(num) > 1E50) {
+-                    num /= den;
++                    // Apply the denominator before the next product can overflow.
++                    num *= factor / den;
+                     den = 1.0;
++                } else {
++                    num *= factor;
+                 }
+             }
+             return num / den;
+diff --git a/tests/xsf_tests/test_binom.cpp b/tests/xsf_tests/test_binom.cpp
+index f4701da..ed57b86 100644
+--- a/tests/xsf_tests/test_binom.cpp
++++ b/tests/xsf_tests/test_binom.cpp
+@@ -31,3 +31,12 @@ TEST_CASE("binom k > 1e8 * abs(n)", "[binom][xsf_tests]") {
+     CAPTURE(n, k, out, desired, error, rtol);
+     REQUIRE(error <= rtol);
+ }
++
++TEST_CASE("binom small integer k with a large numerator", "[binom][xsf_tests]") {
++    // Correctly rounded from math.comb(int(n), 2) with the exact binary64 input.
++    CHECK(xsf::binom(1.5e154, 2.0) == 0x1.40691f6a941b5p+1023);
++    CHECK(xsf::binom(0x1p+512, 2.0) == 0x1p+1023);
++    CHECK(xsf::binom(0x1p+513, 2.0) == std::numeric_limits<double>::infinity());
++    // For k = 3 the exact answer is also finite although the unscaled product overflows.
++    CHECK(std::abs(xsf::binom(8e102, 3.0) / 0x1.e613262da158bp+1022 - 1.0) <= 2e-15);
++}

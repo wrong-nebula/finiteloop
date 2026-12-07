@@ -1,0 +1,43 @@
+diff --git a/include/xsf/convex_analysis.h b/include/xsf/convex_analysis.h
+index 1111111..2222222 100644
+--- a/include/xsf/convex_analysis.h
++++ b/include/xsf/convex_analysis.h
+@@ -83,7 +83,9 @@ XSF_HOST_DEVICE inline float rel_entr(float x, float y) {
+ 
+ // Huber loss function.
+ XSF_HOST_DEVICE inline double huber(double delta, double r) {
+-    if (delta < 0) {
++    if (cxx::isnan(delta) || cxx::isnan(r)) {
++        return cxx::numeric_limits<double>::quiet_NaN();
++    } else if (delta < 0) {
+         return cxx::numeric_limits<double>::infinity();
+     } else if (cxx::fabs(r) <= delta) {
+         return 0.5 * r * r;
+@@ -98,7 +100,9 @@ XSF_HOST_DEVICE inline float huber(float delta, float r) {
+ 
+ // Pseudo-Huber loss function.
+ XSF_HOST_DEVICE inline double pseudo_huber(double delta, double r) {
+-    if (delta < 0) {
++    if (cxx::isnan(delta) || cxx::isnan(r)) {
++        return cxx::numeric_limits<double>::quiet_NaN();
++    } else if (delta < 0) {
+         return cxx::numeric_limits<double>::infinity();
+     } else if (delta == 0 || r == 0) {
+         return 0;
+diff --git a/tests/test_convex_analysis.cpp b/tests/test_convex_analysis.cpp
+index 3333333..4444444 100644
+--- a/tests/test_convex_analysis.cpp
++++ b/tests/test_convex_analysis.cpp
+@@ -1,3 +1,14 @@
++TEST_CASE("huber and pseudo_huber propagate NaN", "[convex_analysis]") {
++    constexpr double nan_v = std::numeric_limits<double>::quiet_NaN();
++    constexpr double inf_v = std::numeric_limits<double>::infinity();
++    REQUIRE(std::isnan(xsf::huber(-1.0, nan_v)));
++    REQUIRE(std::isnan(xsf::huber(-inf_v, nan_v)));
++    REQUIRE(std::isnan(xsf::huber(nan_v, 0.0)));
++    REQUIRE(std::isnan(xsf::huber(0.0, nan_v)));
++    REQUIRE(std::isnan(xsf::pseudo_huber(nan_v, 0.0)));
++    REQUIRE(std::isnan(xsf::pseudo_huber(0.0, nan_v)));
++    REQUIRE(std::isnan(xsf::pseudo_huber(-1.0, nan_v)));
++    REQUIRE(std::isnan(xsf::pseudo_huber(-inf_v, nan_v)));
++}

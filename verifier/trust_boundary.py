@@ -29,6 +29,7 @@ def get_assumptions_and_departures() -> dict[str, Any]:
             "verifier/neon_lifter.py (128-bit AdvSIMD/FP Z3 QF_BV/QF_FPBV lifter)",
             "verifier/mem_lifter.py (bounded-memory/loop Z3 QF_BV/QF_ABV lifter)",
             "verifier/recheck_obj.py (clean-room standalone Mach-O .o re-checker)",
+            "verifier/sci_fp_z3.py (scalar/vector IEEE-754 QF_BVFP scientific correctness verifier & SAT witness synthesizer)",
             "verifier/smt_cert.py (portable SMT-LIB2 certificate exporter & external solver replay)",
             "Z3 SMT solver (plus optional independent secondary solver: bitwuzla / cvc5)",
         ],

@@ -1,0 +1,26 @@
+diff --git a/scipy/stats/_survival.py b/scipy/stats/_survival.py
+index 1111111..2222222 100644
+--- a/scipy/stats/_survival.py
++++ b/scipy/stats/_survival.py
+@@ -64,7 +64,9 @@ class EmpiricalDistributionFunction:
+         y : ndarray
+             The CDF/SF evaluated at the input
+         """
+-        return self._f(x)
++        x = np.asarray(x)
++        res = self._f(x)
++        return np.where(np.isnan(x), np.nan, res)
+ 
+     def plot(self, ax=None, **matplotlib_kwargs):
+diff --git a/scipy/stats/tests/test_survival.py b/scipy/stats/tests/test_survival.py
+index 3333333..4444444 100644
+--- a/scipy/stats/tests/test_survival.py
++++ b/scipy/stats/tests/test_survival.py
+@@ -1,3 +1,10 @@
++def test_ecdf_evaluate_nan():
++    res = stats.ecdf([1.0, 2.0, 3.0])
++    assert_allclose(res.cdf.evaluate([0.0, np.nan, 2.0]), [0.0, np.nan, 2 / 3])
++    assert_allclose(res.sf.evaluate([0.0, np.nan, 2.0]), [1.0, np.nan, 1 / 3])
++    ci = res.cdf.confidence_interval()
++    assert np.isnan(ci.low.evaluate(np.nan))
++    assert np.isnan(ci.high.evaluate(np.nan))

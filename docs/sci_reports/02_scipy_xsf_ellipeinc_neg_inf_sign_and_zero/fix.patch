@@ -1,0 +1,25 @@
+diff --git a/include/xsf/cephes/ellie.h b/include/xsf/cephes/ellie.h
+index 1111111..2222222 100644
+--- a/include/xsf/cephes/ellie.h
++++ b/include/xsf/cephes/ellie.h
+@@ -200,7 +200,7 @@ namespace cephes {
+         if (cxx::isinf(phi))
+             return phi;
+         if (cxx::isinf(m))
+-            return -m;
++            return (phi == 0.0) ? phi : cxx::copysign(-m, phi);
+         if (m == 0.0)
+             return (phi);
+ 
+---
+# Companion C++ regression test (`tests/xsf_tests/test_ellie.cpp` or `scipy/special/tests/test_ellip_harm.py`):
+#
+# TEST_CASE("ellie m = -inf preserves oddness and zero", "[ellie][xsf_tests]") {
+#     double ninf = -std::numeric_limits<double>::infinity();
+#     REQUIRE(xsf::cephes::ellie(-1.0, ninf) == ninf);
+#     REQUIRE(xsf::cephes::ellie(1.0, ninf) == -ninf);
+#     REQUIRE(xsf::cephes::ellie(0.0, ninf) == 0.0);
+#     REQUIRE(!std::signbit(xsf::cephes::ellie(0.0, ninf)));
+#     REQUIRE(xsf::cephes::ellie(-0.0, ninf) == 0.0);
+#     REQUIRE(std::signbit(xsf::cephes::ellie(-0.0, ninf)));
+# }

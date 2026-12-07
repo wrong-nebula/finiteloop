@@ -211,6 +211,7 @@ _CANONICAL_MCP_TOOLS = sorted([
     "anc_opt_obj",
     "anc_prove_equiv",
     "anc_run",
+    "anc_sci_audit",
     "anc_verify",
     "anc_verify_mem",
 ])
@@ -229,6 +230,7 @@ _CANONICAL_CODE_MODE_METHODS = sorted([
     "opt_obj",
     "prove_equiv",
     "prove_neon_equiv",
+    "sci_audit",
     "verify",
     "verify_batch",
     "verify_mem",
@@ -1110,6 +1112,7 @@ def anc_run(code: str, timeout_s: int = 30) -> dict[str, Any]:
         "emit_obj": _rpc_emit_obj,
         "verify_neon": _rpc_verify_neon,
         "prove_neon_equiv": _rpc_prove_neon_equiv,
+        "sci_audit": anc_sci_audit,
         "cegis_rescue": _rpc_cegis_rescue,
         "compile_spec": _safe_compile_spec,
         "compile_x86": _safe_compile_x86,
@@ -1123,6 +1126,95 @@ def anc_run(code: str, timeout_s: int = 30) -> dict[str, Any]:
         mlx_sample_counter=_script_mlx_cost,
         max_output_chars=16000,
     )
+
+
+@mcp.tool()
+def anc_sci_audit(
+    mode: str = "check-spec",
+    c_code: str | None = None,
+    ref_c: str | None = None,
+    tgt_c: str | None = None,
+    ref_obj: str | None = None,
+    tgt_obj: str | None = None,
+    symbol: str | None = None,
+    spec: str | None = None,
+    ref_flags: str = "-O1 -fno-fast-math -ffp-contract=off",
+    tgt_flags: str = "-O3 -ffast-math",
+    flags: str = "-O2",
+    cmp_mode: str = "ieee_strict",
+    n_fp_args: int = 2,
+    fp_width: int = 64,
+    n_gpr_args: int = 0,
+    ret_type: str = "f64",
+    bound: float = 1e150,
+    finite_only: bool = False,
+    solver: str = "auto",
+    timeout_ms: int = 10000,
+    replay_bitwuzla: bool = False,
+    strict_cert: bool = False,
+) -> dict[str, Any]:
+    """Run TCB-isolated ARM64 scalar/vector IEEE-754 scientific correctness auditing (`diff-c`, `diff-obj`, or `check-spec`)."""
+    import subprocess as _sp
+
+    if mode not in ("diff-c", "diff-obj", "check-spec"):
+        return {"ok": False, "error": f"Invalid mode `{mode}` (expected diff-c, diff-obj, or check-spec)"}
+    for label, txt in (("c_code", c_code), ("ref_c", ref_c), ("tgt_c", tgt_c)):
+        if txt is not None and len(txt.encode("utf-8")) > MAX_MCP_SOURCE_BYTES:
+            return {"ok": False, "error": f"{label} exceeds {MAX_MCP_SOURCE_BYTES}-byte limit"}
+
+    cmd = [
+        sys.executable,
+        str(ROOT / "verifier" / "sci_fp_z3.py"),
+        mode,
+        "--n-fp-args", str(int(n_fp_args)),
+        "--fp-width", str(int(fp_width)),
+        "--n-gpr-args", str(int(n_gpr_args)),
+        "--ret-type", str(ret_type),
+        "--solver", str(solver),
+        "--timeout-ms", str(max(200, min(int(timeout_ms), 30000))),
+        "--json",
+    ]
+    if symbol:
+        cmd.extend(["--symbol", symbol])
+    if replay_bitwuzla:
+        cmd.append("--replay-bitwuzla")
+    if strict_cert:
+        cmd.append("--strict-cert")
+
+    if mode == "diff-c":
+        if c_code:
+            cmd.extend(["--c-code", c_code])
+        if ref_c:
+            cmd.extend(["--ref-c", ref_c])
+        if tgt_c:
+            cmd.extend(["--tgt-c", tgt_c])
+        cmd.extend([f"--ref-flags={ref_flags}", f"--tgt-flags={tgt_flags}", "--cmp-mode", cmp_mode])
+        if finite_only:
+            cmd.append("--finite-only")
+    elif mode == "diff-obj":
+        if not ref_obj or not tgt_obj:
+            return {"ok": False, "error": "diff-obj requires ref_obj and tgt_obj"}
+        cmd.extend([str(ref_obj), str(tgt_obj), "--cmp-mode", cmp_mode])
+        if finite_only:
+            cmd.append("--finite-only")
+    else:
+        if not spec:
+            return {"ok": False, "error": "check-spec requires spec"}
+        if c_code:
+            cmd.extend(["--c-code", c_code, f"--flags={flags}"])
+        elif ref_obj:
+            cmd.extend(["--obj", str(ref_obj)])
+        else:
+            return {"ok": False, "error": "check-spec requires c_code or ref_obj"}
+        cmd.extend(["--spec", spec, "--bound", str(float(bound))])
+
+    p = _sp.run(cmd, capture_output=True, text=True, timeout=max(5.0, min(timeout_ms / 1000.0, 30.0) + 10.0))
+    if p.stdout.strip():
+        try:
+            return json.loads(p.stdout)
+        except json.JSONDecodeError:
+            pass
+    return {"ok": False, "returncode": p.returncode, "stderr": p.stderr.strip()[:400], "stdout": p.stdout.strip()[:400]}
 
 
 def main() -> None:

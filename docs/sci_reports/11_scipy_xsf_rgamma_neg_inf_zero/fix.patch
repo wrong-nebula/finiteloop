@@ -1,0 +1,24 @@
+diff --git a/include/xsf/cephes/rgamma.h b/include/xsf/cephes/rgamma.h
+index 1111111..2222222 100644
+--- a/include/xsf/cephes/rgamma.h
++++ b/include/xsf/cephes/rgamma.h
+@@ -80,7 +80,7 @@ namespace cephes {
+             return x;
+         }
+ 
+-        if (x < 0 && x == cxx::floor(x)) {
++        if (cxx::isfinite(x) && x < 0 && x == cxx::floor(x)) {
+             // Gamma poles.
+             return 0.0;
+         }
+diff --git a/tests/test_gamma.cpp b/tests/test_gamma.cpp
+index 3333333..4444444 100644
+--- a/tests/test_gamma.cpp
++++ b/tests/test_gamma.cpp
+@@ -1,3 +1,8 @@
++TEST_CASE("rgamma(-inf) returns NaN rather than 0.0", "[gamma]") {
++    constexpr double inf_v = std::numeric_limits<double>::infinity();
++    REQUIRE(std::isnan(xsf::cephes::rgamma(-inf_v)));
++    REQUIRE(xsf::cephes::rgamma(inf_v) == 0.0);
++    REQUIRE(xsf::cephes::rgamma(-1.0) == 0.0);
++}

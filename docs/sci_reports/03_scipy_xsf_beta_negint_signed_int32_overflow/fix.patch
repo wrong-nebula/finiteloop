@@ -1,0 +1,79 @@
+diff --git a/include/xsf/cephes/beta.h b/include/xsf/cephes/beta.h
+index 1111111..2222222 100644
+--- a/include/xsf/cephes/beta.h
++++ b/include/xsf/cephes/beta.h
+@@ -91,22 +91,22 @@ namespace cephes {
+          * Special case for a negative integer argument
+          */
+ 
+-        XSF_HOST_DEVICE inline double beta_negint(int a, double b) {
++        XSF_HOST_DEVICE inline double beta_negint(double a, double b) {
+             int sgn;
+-            if (b == static_cast<int>(b) && 1 - a - b > 0) {
+-                sgn = (static_cast<int>(b) % 2 == 0) ? 1 : -1;
+-                return sgn * xsf::cephes::beta(1 - a - b, b);
++            if (b >= 1.0 && b == cxx::floor(b) && (1.0 - b) - a > 0.0) {
++                sgn = (cxx::fmod(b, 2.0) == 0.0) ? 1 : -1;
++                return sgn * xsf::cephes::beta((1.0 - b) - a, b);
+             } else {
+                 set_error("lbeta", SF_ERROR_OVERFLOW, NULL);
+                 return cxx::numeric_limits<double>::infinity();
+             }
+         }
+ 
+-        XSF_HOST_DEVICE inline double lbeta_negint(int a, double b) {
++        XSF_HOST_DEVICE inline double lbeta_negint(double a, double b) {
+             double r;
+-            if (b == static_cast<int>(b) && 1 - a - b > 0) {
+-                r = xsf::cephes::lbeta(1 - a - b, b);
++            if (b >= 1.0 && b == cxx::floor(b) && (1.0 - b) - a > 0.0) {
++                r = xsf::cephes::lbeta((1.0 - b) - a, b);
+                 return r;
+             } else {
+                 set_error("lbeta", SF_ERROR_OVERFLOW, NULL);
+@@ -120,21 +120,13 @@ namespace cephes {
+ 
+         if (a <= 0.0) {
+             if (a == cxx::floor(a)) {
+-                if (a == static_cast<int>(a)) {
+-                    return detail::beta_negint(static_cast<int>(a), b);
+-                } else {
+-                    goto overflow;
+-                }
++                return detail::beta_negint(a, b);
+             }
+         }
+ 
+         if (b <= 0.0) {
+             if (b == cxx::floor(b)) {
+-                if (b == static_cast<int>(b)) {
+-                    return detail::beta_negint(static_cast<int>(b), a);
+-                } else {
+-                    goto overflow;
+-                }
++                return detail::beta_negint(b, a);
+             }
+         }
+@@ -197,21 +189,13 @@ namespace cephes {
+ 
+         if (a <= 0.0) {
+             if (a == cxx::floor(a)) {
+-                if (a == static_cast<int>(a)) {
+-                    return detail::lbeta_negint(static_cast<int>(a), b);
+-                } else {
+-                    goto over;
+-                }
++                return detail::lbeta_negint(a, b);
+             }
+         }
+ 
+         if (b <= 0.0) {
+             if (b == cxx::floor(b)) {
+-                if (b == static_cast<int>(b)) {
+-                    return detail::lbeta_negint(static_cast<int>(b), a);
+-                } else {
+-                    goto over;
+-                }
++                return detail::lbeta_negint(b, a);
+             }
+         }

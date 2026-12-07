@@ -1,0 +1,44 @@
+diff --git a/include/xsf/cephes/shichi.h b/include/xsf/cephes/shichi.h
+index 1111111..2222222 100644
+--- a/include/xsf/cephes/shichi.h
++++ b/include/xsf/cephes/shichi.h
+@@ -219,9 +219,20 @@ namespace cephes {
+         }
+ 
+     asymp:
+-        if (x > 1000) {
++        if (x > 718) {
+             si = cxx::numeric_limits<double>::infinity();
+             ci = cxx::numeric_limits<double>::infinity();
++        } else if (x > 709) {
++            // Avoid premature overflow in cosh(x)/sinh(x) for x in (710.476, 717.049];
++            // here cosh(x) == sinh(x) == 0.5*exp(x) to full double precision, and x - 10 is exact.
++            constexpr double half_exp10 = 11013.232897403359; // 0.5 * exp(10.0)
++            a = detail::hyp3f0(0.5, 1, 1, 4.0 / (x * x));
++            b = detail::hyp3f0(1, 1, 1.5, 4.0 / (x * x));
++            double scale = cxx::exp(x - 10.0) * (half_exp10 / x);
++            double val = scale * (a + b / x);
++            si = val;
++            ci = val;
+         } else {
+             /* Asymptotic expansions
+              * http://functions.wolfram.com/GammaBetaErf/CoshIntegral/06/02/
+diff --git a/tests/test_sici.cpp b/tests/test_sici.cpp
+index 3333333..4444444 100644
+--- a/tests/test_sici.cpp
++++ b/tests/test_sici.cpp
+@@ -1,3 +1,14 @@
++TEST_CASE("shichi avoids premature overflow for |x| in (710.476, 717.049]", "[cephes][shichi]") {
++    double si, ci;
++    xsf::cephes::shichi(715.0, si, ci);
++    CHECK_THAT(si, Catch::Matchers::WithinRel(2.3218128351852855e+307, 1e-15));
++    CHECK_THAT(ci, Catch::Matchers::WithinRel(2.3218128351852855e+307, 1e-15));
++    xsf::cephes::shichi(-715.0, si, ci);
++    CHECK_THAT(si, Catch::Matchers::WithinRel(-2.3218128351852855e+307, 1e-15));
++    CHECK_THAT(ci, Catch::Matchers::WithinRel(2.3218128351852855e+307, 1e-15));
++    xsf::cephes::shichi(717.048, si, ci);
++    CHECK_THAT(si, Catch::Matchers::WithinRel(1.7948095738098468e+308, 1e-15));
++    xsf::cephes::shichi(717.05, si, ci);
++    REQUIRE(std::isinf(si));
++    REQUIRE(std::isinf(ci));
++}

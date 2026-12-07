@@ -1,0 +1,45 @@
+diff --git a/glm/gtx/rotate_vector.inl b/glm/gtx/rotate_vector.inl
+index 1111111..2222222 100644
+--- a/glm/gtx/rotate_vector.inl
++++ b/glm/gtx/rotate_vector.inl
+@@ -11,12 +11,15 @@ namespace glm
+ 	)
+ 	{
+ 		// get cosine of angle between vectors (-1 -> 1)
+-		T CosAlpha = dot(x, y);
++		T CosAlpha = clamp(dot(x, y), static_cast<T>(-1), static_cast<T>(1));
++		// fall back to normalized linear interpolation when vectors are nearly parallel
++		if(CosAlpha > static_cast<T>(1) - epsilon<T>())
++			return normalize(mix(x, y, a));
+ 		// get angle (0 -> pi)
+ 		T Alpha = acos(CosAlpha);
+ 		// get sine of angle between vectors (0 -> 1)
+ 		T SinAlpha = sin(Alpha);
+-		// this breaks down when SinAlpha = 0, i.e. Alpha = 0 or pi
++		if(SinAlpha <= epsilon<T>())
++			return mix(x, y, a);
+ 		T t1 = sin((static_cast<T>(1) - a) * Alpha) / SinAlpha;
+ 		T t2 = sin(a * Alpha) / SinAlpha;
+ 
+diff --git a/glm/gtx/closest_point.inl b/glm/gtx/closest_point.inl
+index 3333333..4444444 100644
+--- a/glm/gtx/closest_point.inl
++++ b/glm/gtx/closest_point.inl
+@@ -11,6 +11,8 @@ namespace glm
+ 	)
+ 	{
+ 		T LineLength = distance(a, b);
++		if(LineLength == static_cast<T>(0))
++			return a;
+ 		vec<3, T, Q> Vector = point - a;
+ 		vec<3, T, Q> LineDirection = (b - a) / LineLength;
+ 
+@@ -31,6 +33,8 @@ namespace glm
+ 	)
+ 	{
+ 		T LineLength = distance(a, b);
++		if(LineLength == static_cast<T>(0))
++			return a;
+ 		vec<2, T, Q> Vector = point - a;
+ 		vec<2, T, Q> LineDirection = (b - a) / LineLength;
+ 

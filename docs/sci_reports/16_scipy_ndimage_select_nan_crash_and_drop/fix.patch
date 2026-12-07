@@ -1,0 +1,70 @@
+diff --git a/scipy/ndimage/_measurements.py b/scipy/ndimage/_measurements.py
+index 1111111..2222222 100644
+--- a/scipy/ndimage/_measurements.py
++++ b/scipy/ndimage/_measurements.py
+@@ -1198,11 +1198,11 @@ def _select(input, labels=None, index=None, find_min=False, find_max=False,
+         if find_min:
+             result += [vals.min()]
+         if find_min_positions:
+-            result += [positions[vals == vals.min()][0]]
++            result += [positions.ravel()[np.argmin(vals)]]
+         if find_max:
+             result += [vals.max()]
+         if find_max_positions:
+-            result += [positions[vals == vals.max()][0]]
++            result += [positions.ravel()[np.argmax(vals)]]
+         if find_median:
+             result += [np.median(vals)]
+         return result
+@@ -1253,13 +1253,20 @@ def _select(input, labels=None, index=None, find_min=False, find_max=False,
+     if find_positions:
+         positions = positions.ravel()[order]
+ 
++    nan_labels = None
++    if np.issubdtype(input.dtype, np.floating):
++        nan_mask = np.isnan(input)
++        if np.any(nan_mask):
++            nan_labels = labels[nan_mask]
++
+     result = []
+     if find_min:
+         mins = np.zeros(labels.max() + 2, input.dtype)
+         mins[labels[::-1]] = input[::-1]
++        if nan_labels is not None:
++            mins[nan_labels] = np.nan
+         result += [mins[idxs]]
+     if find_min_positions:
+         minpos = np.zeros(labels.max() + 2, int)
+         minpos[labels[::-1]] = positions[::-1]
++        if nan_labels is not None:
++            minpos[nan_labels] = positions[nan_mask]
+         result += [minpos[idxs]]
+@@ -1287,7 +1294,11 @@ def _select(input, labels=None, index=None, find_min=False, find_max=False,
+             # avoid integer overflow or boolean addition (gh-12836)
+             result += [(input[lo].astype('d') + input[hi].astype('d')) / 2.0]
+         else:
+-            result += [(input[lo] + input[hi]) / 2.0]
++            meds = (input[lo] + input[hi]) / 2.0
++            if nan_labels is not None:
++                has_nan = np.zeros(labels.max() + 2, dtype=bool)
++                has_nan[nan_labels] = True
++                meds = np.where(has_nan[idxs], np.nan, meds)
++            result += [meds]
+ 
+     return result
+diff --git a/scipy/ndimage/tests/test_measurements.py b/scipy/ndimage/tests/test_measurements.py
+index 3333333..4444444 100644
+--- a/scipy/ndimage/tests/test_measurements.py
++++ b/scipy/ndimage/tests/test_measurements.py
+@@ -1,3 +1,14 @@
++def test_measurements_nan_handling():
++    arr = np.array([1.0, 2.0, np.nan])
++    lbl = np.array([1, 1, 1])
++    assert ndimage.minimum_position(arr) == (2,)
++    assert ndimage.maximum_position(arr) == (2,)
++    mn, mx, mn_pos, mx_pos = ndimage.extrema(arr)
++    assert np.isnan(mn) and np.isnan(mx)
++    assert mn_pos == (2,) and mx_pos == (2,)
++    assert np.isnan(ndimage.minimum(arr, lbl, index=[1])[0])
++    assert np.isnan(ndimage.median(arr, lbl, index=[1])[0])
++    assert np.isnan(ndimage.maximum(arr, lbl, index=[1])[0])

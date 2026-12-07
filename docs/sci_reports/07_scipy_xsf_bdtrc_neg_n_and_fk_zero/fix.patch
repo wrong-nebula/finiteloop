@@ -1,0 +1,36 @@
+diff --git a/include/xsf/cephes/bdtr.h b/include/xsf/cephes/bdtr.h
+index 1111111..2222222 100644
+--- a/include/xsf/cephes/bdtr.h
++++ b/include/xsf/cephes/bdtr.h
+@@ -168,7 +168,7 @@ namespace cephes {
+             return cxx::numeric_limits<double>::quiet_NaN();
+         }
+ 
+-        if (p < 0.0 || p > 1.0 || n < fk) {
++        if (p < 0.0 || p > 1.0 || n < 0 || n < fk) {
+             set_error("bdtrc", SF_ERROR_DOMAIN, NULL);
+             return cxx::numeric_limits<double>::quiet_NaN();
+         }
+@@ -182,7 +182,7 @@ namespace cephes {
+         }
+ 
+         dn = n - fk;
+-        if (k == 0) {
++        if (fk == 0) {
+             if (p < .01)
+                 dk = -expm1(dn * cxx::log1p(-p));
+             else
+diff --git a/tests/test_cephes_bdtr.cpp b/tests/test_cephes_bdtr.cpp
+index 3333333..4444444 100644
+--- a/tests/test_cephes_bdtr.cpp
++++ b/tests/test_cephes_bdtr.cpp
+@@ -1,3 +1,11 @@
++TEST_CASE("bdtrc rejects negative n and uses fk == 0 branch", "[cephes][bdtr]") {
++    REQUIRE(std::isnan(xsf::cephes::bdtrc(-1.0, -1, 0.5)));
++    REQUIRE(std::isnan(xsf::cephes::bdtrc(-10.0, -5, 0.5)));
++    REQUIRE(std::isnan(xsf::cephes::bdtrc(-1.5, -2, 1.0)));
++    // Valid negative k with non-negative n still returns 1.0
++    REQUIRE(xsf::cephes::bdtrc(-1.0, 5, 0.5) == 1.0);
++    // Fractional k in [0, 1) must match k == 0.0 exactly
++    REQUIRE(xsf::cephes::bdtrc(0.5, 1000000, 1e-15) == xsf::cephes::bdtrc(0.0, 1000000, 1e-15));
++}

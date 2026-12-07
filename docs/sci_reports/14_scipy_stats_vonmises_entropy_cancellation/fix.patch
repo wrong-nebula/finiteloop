@@ -1,0 +1,31 @@
+diff --git a/scipy/stats/_continuous_distns.py b/scipy/stats/_continuous_distns.py
+index 1111111..2222222 100644
+--- a/scipy/stats/_continuous_distns.py
++++ b/scipy/stats/_continuous_distns.py
+@@ -11361,8 +11361,16 @@ class vonmises_gen(rv_continuous):
+         #                           I[0](kappa) * exp(-kappa) / exp(-kappa))
+         #                         = -kappa * sc.i1e(kappa) / sc.i0e(kappa) +
+         #                           log(2 * np.pi * i0e(kappa)) + kappa
+-        return (-kappa * sc.i1e(kappa) / sc.i0e(kappa) +
+-                np.log(2 * np.pi * sc.i0e(kappa)) + kappa)
++        def _large_kappa(k):
++            inv_k = 1.0 / k
++            return (0.5 * np.log(2 * np.pi * np.e / k)
++                    + inv_k * (0.25 + inv_k * (0.1875 + inv_k * (47.0 / 192.0 + inv_k * (61.0 / 128.0)))))
++
++        def _moderate_kappa(k):
++            i0e = sc.i0e(k)
++            return np.log(2 * np.pi * i0e) + k * (1.0 - sc.i1e(k) / i0e)
++
++        return _lazywhere(kappa >= 1e4, (kappa,), f=_large_kappa, f2=_moderate_kappa)
+ 
+     @extend_notes_in_docstring(rv_continuous, notes="""\
+diff --git a/scipy/stats/tests/test_distributions.py b/scipy/stats/tests/test_distributions.py
+index 3333333..4444444 100644
+--- a/scipy/stats/tests/test_distributions.py
++++ b/scipy/stats/tests/test_distributions.py
+@@ -1,3 +1,7 @@
++    @pytest.mark.parametrize("kappa", [1e4, 1e6, 1e12, 1e16, 1e20, 1e100, 1e200])
++    def test_vonmises_entropy_large_kappa(self, kappa):
++        expected = 0.5 * np.log(2 * np.pi * np.e / kappa) + 0.25 / kappa + 0.1875 / kappa**2
++        assert_allclose(stats.vonmises.entropy(kappa), expected, rtol=1e-12)
