@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "finiteloop"
-version = "0.2.0"
+version = "1.5.0"
 description = "Formally verified ARM64 binary superoptimizer and constant-time repair engine for Apple Silicon"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -50,9 +50,10 @@ anc-opt = "anc_opt.cli:main"
 anc-cc = "anc_opt.cc_wrapper:main"
 anc-mcp = "mlx_compiler.mcp_server:main"
 anc-cryptogate = "cryptogate.cli:main"
+anc-ct-hunter = "ct_hunter.runner:main"
 
 [tool.setuptools.packages.find]
-include = ["verifier*", "anc_opt*", "cryptogate*", "mlx_compiler*"]
+include = ["verifier*", "anc_opt*", "cryptogate*", "mlx_compiler*", "ct_hunter*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
