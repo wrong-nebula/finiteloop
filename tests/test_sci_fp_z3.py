@@ -172,12 +172,22 @@ def test_check_spec_synthesizes_real_scientific_bugs():
         r_sym = check_scientific_spec_z3(s_min, "symmetric_2", n_fp_args=2, confirm_m1=True)
         assert r_sym["verdict"] == "spec_violated_sat"
 
-        # 2. Naive `sqrt(x*x + y*y)` overflows for finite inputs <= 1e200
-        o_hyp = compile_c_to_macho(
-            "double naive_hypot(double x, double y) { return __builtin_sqrt(x*x + y*y); }", ["-O2"], tdp / "hyp.o"
-        )
-        s_hyp = parse_macho_sci_obj(o_hyp)[0]
-        r_hyp = check_scientific_spec_z3(s_hyp, "finite_on_bounded", n_fp_args=2, bound=1e200, confirm_m1=True)
+        # 2. Naive `sqrt(x*x + y*y)` overflows for finite inputs (f64 w/ Bitwuzla; f32 fallback on Z3-only hosts)
+        has_bw = shutil.which("bitwuzla") is not None
+        if has_bw:
+            o_hyp = compile_c_to_macho(
+                "double naive_hypot(double x, double y) { return __builtin_sqrt(x*x + y*y); }", ["-O2"], tdp / "hyp.o"
+            )
+            s_hyp = parse_macho_sci_obj(o_hyp)[0]
+            r_hyp = check_scientific_spec_z3(s_hyp, "finite_on_bounded", n_fp_args=2, bound=1e200, confirm_m1=True)
+        else:
+            o_hyp = compile_c_to_macho(
+                "float naive_hypot_f32(float x, float y) { return __builtin_sqrtf(x*x + y*y); }", ["-O2"], tdp / "hyp32.o"
+            )
+            s_hyp = parse_macho_sci_obj(o_hyp)[0]
+            r_hyp = check_scientific_spec_z3(
+                s_hyp, "finite_on_bounded", n_fp_args=2, fp_width=32, ret_type="f32", bound=1e25, confirm_m1=True
+            )
         assert r_hyp["verdict"] == "spec_violated_sat"
         assert r_hyp["witness"]["output_smt"]["kind"] == "+inf"
         if is_apple_silicon_oracle_supported():
@@ -233,22 +243,24 @@ def test_diff_c_catches_fma_contraction_and_fast_math_nan_drop():
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         # 1. FMA contraction (`a*b + c`) differs between `-ffp-contract=off` and `-ffp-contract=fast`
-        fma_c = "float fma_test(float a, float b, float c) { return a * b + c; }"
-        ref_o = compile_c_to_macho(fma_c, ["-O2", "-ffp-contract=off"], tdp / "ref_fma.o")
-        tgt_o = compile_c_to_macho(fma_c, ["-O2", "-ffp-contract=fast"], tdp / "tgt_fma.o")
-        res = diff_symbols_z3(
-            parse_macho_sci_obj(ref_o)[0],
-            parse_macho_sci_obj(tgt_o)[0],
-            n_fp_args=3,
-            fp_width=32,
-            ret_type="f32",
-            cmp_mode="ieee_val",
-            finite_inputs_only=True,
-            confirm_m1=True,
-        )
-        assert res["verdict"] == "divergence_witness_sat"
-        if is_apple_silicon_oracle_supported():
-            assert res["witness"]["m1_silicon"]["disagreement_confirmed"] is True
+        #    (nonlinear f32 QF_BVFP multiplication+FMA needs Bitwuzla for sub-second solving)
+        if shutil.which("bitwuzla") is not None:
+            fma_c = "float fma_test(float a, float b, float c) { return a * b + c; }"
+            ref_o = compile_c_to_macho(fma_c, ["-O2", "-ffp-contract=off"], tdp / "ref_fma.o")
+            tgt_o = compile_c_to_macho(fma_c, ["-O2", "-ffp-contract=fast"], tdp / "tgt_fma.o")
+            res = diff_symbols_z3(
+                parse_macho_sci_obj(ref_o)[0],
+                parse_macho_sci_obj(tgt_o)[0],
+                n_fp_args=3,
+                fp_width=32,
+                ret_type="f32",
+                cmp_mode="ieee_val",
+                finite_inputs_only=True,
+                confirm_m1=True,
+            )
+            assert res["verdict"] == "divergence_witness_sat"
+            if is_apple_silicon_oracle_supported():
+                assert res["witness"]["m1_silicon"]["disagreement_confirmed"] is True
 
         # 2. `-O2` vs `-O3 -ffast-math` on `min(a, b)` drops NaN via `fminnm`
         min_c = "double min2(double a, double b) { return (a != a || b != b) ? (a + b) : (a < b ? a : b); }"

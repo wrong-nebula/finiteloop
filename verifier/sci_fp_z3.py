@@ -1123,7 +1123,17 @@ def lift_arm64_fp_cfg(
                             z3.If(any_neg_zero, z3.fpMinusZero(fp_sort), z3.fpPlusZero(fp_sort)),
                             z3.fpMin(a, b),
                         )
-                        r = z3.If(z3.Or(z3.fpIsNaN(a), z3.fpIsNaN(b)), z3.fpNaN(fp_sort), base_r) if mnem == "fmin" else base_r
+                        if mnem == "fmin":
+                            r = z3.If(z3.Or(z3.fpIsNaN(a), z3.fpIsNaN(b)), z3.fpNaN(fp_sort), base_r)
+                        else:
+                            # ARMv8-A FMINNM (IEEE 754-2008 minNum): drops qNaN when paired with a number,
+                            # but propagates/quietens any signaling NaN (quiet bit == 0).
+                            qbit = {16: 9, 32: 22, 64: 51}[w]
+                            any_snan = z3.Or(
+                                z3.And(z3.fpIsNaN(a), z3.Extract(qbit, qbit, a_bv) == z3.BitVecVal(0, 1)),
+                                z3.And(z3.fpIsNaN(b), z3.Extract(qbit, qbit, b_bv) == z3.BitVecVal(0, 1)),
+                            )
+                            r = z3.If(any_snan, z3.fpNaN(fp_sort), base_r)
                     else:
                         both_zero = z3.And(z3.fpIsZero(a), z3.fpIsZero(b))
                         any_pos_zero = z3.Or(
@@ -1135,7 +1145,15 @@ def lift_arm64_fp_cfg(
                             z3.If(any_pos_zero, z3.fpPlusZero(fp_sort), z3.fpMinusZero(fp_sort)),
                             z3.fpMax(a, b),
                         )
-                        r = z3.If(z3.Or(z3.fpIsNaN(a), z3.fpIsNaN(b)), z3.fpNaN(fp_sort), base_r) if mnem == "fmax" else base_r
+                        if mnem == "fmax":
+                            r = z3.If(z3.Or(z3.fpIsNaN(a), z3.fpIsNaN(b)), z3.fpNaN(fp_sort), base_r)
+                        else:
+                            qbit = {16: 9, 32: 22, 64: 51}[w]
+                            any_snan = z3.Or(
+                                z3.And(z3.fpIsNaN(a), z3.Extract(qbit, qbit, a_bv) == z3.BitVecVal(0, 1)),
+                                z3.And(z3.fpIsNaN(b), z3.Extract(qbit, qbit, b_bv) == z3.BitVecVal(0, 1)),
+                            )
+                            r = z3.If(any_snan, z3.fpNaN(fp_sort), base_r)
                     out_fb.append(_fp_to_bv(r, w))
                 st.v[rd] = _pack(out_fb)
                 st.pc = next_pc

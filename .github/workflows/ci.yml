@@ -72,8 +72,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install package with mcp, server & test extras
+      - name: Install Bitwuzla & package with mcp, server & test extras
         run: |
+          brew install --quiet bitwuzla
           python3 -m pip install --quiet --upgrade pip
           python3 -m pip install --quiet -e ".[mcp,server,test]"
       - name: Run fast Apple Silicon security, verifier, sci-audit & ct_hunter tests
