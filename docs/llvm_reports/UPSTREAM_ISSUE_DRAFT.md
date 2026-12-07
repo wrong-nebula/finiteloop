@@ -17,7 +17,7 @@
 
 ## Summary
 
-Compiling textbook constant-time conditional-move / conditional-swap idioms (`dst[i] ^= mask & (dst[i] ^ src[i])` and `(dst[i] & ~mask) | (src[i] & mask)`) — across **32-byte ML-KEM buffers, 40-byte Curve25519 5×`u64` limbs, and 48-byte P-384 6×`u64` limbs** — on **AArch64** with **Apple Clang 16 (`arm64-apple-darwin`), Linux Clang 18 (`aarch64-unknown-linux-gnu`), and `rustc 1.93.1`** breaks constant-time execution across **all standard release optimization levels (`-O2`, `-O3`, `-Os`)**:
+Compiling textbook constant-time conditional-move / conditional-swap idioms (`dst[i] ^= mask & (dst[i] ^ src[i])` and `(dst[i] & ~mask) | (src[i] & mask)`) — across **32-byte ML-KEM buffers, 40-byte Curve25519 5×`u64` limbs, and 48-byte P-384 6×`u64` limbs** — on **AArch64** with **Apple Clang 16 (`arm64-apple-darwin`), Linux Clang 18 (`aarch64-unknown-linux-gnu`), `rustc 1.93.1`, and `rustc 1.100.1 (20ddd0171 2026-11-25)`** breaks constant-time execution across **all standard release optimization levels (`-O2`, `-O3`, `-Os`)**:
 
 1. **At `-O2` (Clang 16/18 and `rustc 1.93.1`)**: LLVM emits **branchless** 128-bit NEON secret-address loads (`csel x10, x0, x1, eq; ldr q0, [x10]` and `csel x8, x8, x9, eq; ldr q1, [x8]`, or interleaved `csel`/`csel`/`ldr`/`ldr` on Linux Clang 18). Because the emitted code contains **zero conditional branches**, it evades branch-only CT scanners and LLVM-IR CT passes (both 128-bit loads are still unconditional in the final IR pass before `aarch64-isel`). On Apple M1 with `PSTATE.DIT=1` enabled, `dudect` measures a statistically significant timing leak (**Welch's `t = +5.62`**, `+1.95 ns` delta).
 2. **At `-Os` (Clang 16/18 and `rustc 1.93.1`)**: `DAGCombiner::SimplifySelectOps` hoists the scalar byte/word load into a pointer select (`csel x10, x9, x10, eq; [add x8, x8, #1;] ldrb w10, [x10]`).
@@ -49,7 +49,7 @@ void ct_cswap_u64x4(uint64_t *a, uint64_t *b, uint64_t choice) {
 }
 ```
 
-### Rust (`rustc 1.93.1 --crate-type=lib -C opt-level=2/3/s --emit=asm`)
+### Rust (`rustc 1.93.1` & `rustc 1.100.1` `--crate-type=lib -C opt-level=2/3/s --emit=asm`)
 
 ```rust
 #![no_std]

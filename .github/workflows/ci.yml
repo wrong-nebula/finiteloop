@@ -13,8 +13,8 @@ jobs:
     name: Linux AArch64 ELF64 + Z3 Lifter, Clean-Room Recheck & Security Suite
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install clang & Python verifier deps
@@ -68,8 +68,8 @@ jobs:
     name: macOS Apple Silicon Fast & Nightly Verifier Suite
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install Bitwuzla & package with mcp, server & test extras
@@ -86,11 +86,11 @@ jobs:
           pytest -q tests/test_anc.py tests/test_alias_aware_mem_lifter.py tests/test_loop_induction_and_regions.py
 
   studio-build-and-soundness:
-    name: Studio Build & Z3-Wasm Soundness (48 cases)
+    name: Studio Build & Z3-Wasm Soundness (54 cases)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
       - name: Install & build Studio
@@ -98,14 +98,14 @@ jobs:
         run: |
           npm ci
           npm run build
-      - name: Run 48-case Node + Z3-Wasm + ELF64/Mach-O + ANE soundness harness
+      - name: Run 54-case Node + Z3-Wasm + ELF64/Mach-O + ANE + Sci-Audit soundness harness
         run: |
           python3 - <<'PY'
           import os, subprocess, tempfile
           from pathlib import Path
           with tempfile.TemporaryDirectory() as td:
               td_p = Path(td)
-              for mod in ("z3Prover", "macho", "ctAudit", "arm64Decoder", "aneNumerics"):
+              for mod in ("z3Prover", "macho", "ctAudit", "arm64Decoder", "aneNumerics", "sciAudit"):
                   subprocess.run([
                       "npx", "--prefix", "studio", "esbuild",
                       f"studio/src/engine/{mod}.ts",
