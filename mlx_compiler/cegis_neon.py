@@ -565,7 +565,7 @@ def _replay_strict_cert(smt2: str | None) -> dict[str, Any] | None:
 
 def make_mlx_cegis_proposer(
     *,
-    adapter_key: str = "surgical_patch",
+    adapter_key: str = "auto",
     max_tokens: int = 160,
     temperature: float = 0.80,
     system_msg: str = SYSTEM_MSG_NEON_CEGIS,
@@ -573,13 +573,19 @@ def make_mlx_cegis_proposer(
 ) -> tuple[NeuralProposer, Any]:
     """Build a KV-prefix-cached `NeuralProposer` for multi-round NEON/`mem64` CEGIS.
 
+    When `adapter_key == "auto"`, uses the Round 9 `neon_cegis` (`exp80_r9_neon_cegis`)
+    adapter if installed locally, otherwise falls back cleanly to `surgical_patch` (`exp70`).
     Returns `(proposer_fn, kv_cache)` where `kv_cache.summary()` reports per-round
     prefix hit rates and prefill/decode latency across append-only Z3 CEGIS turns.
     """
-    from mlx_compiler.anc_cli import load_fused_mlx_compiler
+    from mlx_compiler.anc_cli import ADAPTERS, load_fused_mlx_compiler
     from mlx_compiler.kv_prefix_cache import MLXPrefixKVCache
 
-    model, tok = load_fused_mlx_compiler(adapter_key, quiet=quiet)
+    resolved_key = adapter_key
+    if resolved_key == "auto":
+        resolved_key = "neon_cegis" if ADAPTERS["neon_cegis"].exists() else "surgical_patch"
+
+    model, tok = load_fused_mlx_compiler(resolved_key, quiet=quiet)
     kv = MLXPrefixKVCache(model, tok)
 
     def _propose(prompt: str, _round_idx: int, n_samples: int) -> list[str]:

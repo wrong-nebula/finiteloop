@@ -179,6 +179,11 @@ def score_neon_mem64_cegis_completion(completion: str, row: dict[str, Any], *, t
 def main() -> int:
     ap = argparse.ArgumentParser(description="Round 9 (`exp80`) NEON & mem64 CEGIS Dataset & Colab GPU Trainer")
     ap.add_argument("--build-dataset-only", action="store_true", help="Only synthesize Z3 CEGIS dataset JSONL on CPU")
+    ap.add_argument(
+        "--dry-run-reward",
+        action="store_true",
+        help="Validate Z3 GRPO reward oracle on val rows (gold pass, noop/bad rejected) on CPU and exit",
+    )
     ap.add_argument("--out-dir", default=str(ROOT / "runs" / "round9_exp80_neon_cegis"))
     ap.add_argument("--base-model", default="Qwen/Qwen2.5-Coder-0.5B-Instruct")
     ap.add_argument("--warm-adapter", default="", help="Optional path to `exp60` NEON LoRA adapter to merge first")
@@ -211,10 +216,36 @@ def main() -> int:
         "seed_kernels": len(seeds),
         "train_rows": len(train_rows),
         "val_rows": len(val_rows),
+        "neon128_rows": sum(1 for r in rows if r.get("abi") == "neon128"),
+        "mem64_rows": sum(1 for r in rows if r.get("abi") == "mem64"),
         "dataset_build_s": round(time.perf_counter() - t0, 2),
-        "mode": "dataset_only" if args.build_dataset_only else "full_gpu_train",
+        "mode": "dry_run_reward" if args.dry_run_reward else ("dataset_only" if args.build_dataset_only else "full_gpu_train"),
     }
+    if args.dry_run_reward:
+        sample_rows = val_rows[:12] if val_rows else train_rows[:12]
+        gold_ok = noop_rej = bad_rej = 0
+        for r in sample_rows:
+            g_score = score_neon_mem64_cegis_completion(r["target_patch"], r)
+            if g_score >= 1.25:
+                gold_ok += 1
+            n_score = score_neon_mem64_cegis_completion("PATCH 0 0\nEND", r)
+            if n_score < 0:
+                noop_rej += 1
+            b_score = score_neon_mem64_cegis_completion("not a patch", r)
+            if b_score < 0:
+                bad_rej += 1
+        summary["reward_dry_run"] = {
+            "checked": len(sample_rows),
+            "gold_pass": f"{gold_ok}/{len(sample_rows)}",
+            "noop_rejected": f"{noop_rej}/{len(sample_rows)}",
+            "malformed_rejected": f"{bad_rej}/{len(sample_rows)}",
+            "all_ok": gold_ok == len(sample_rows) and noop_rej == len(sample_rows) and bad_rej == len(sample_rows),
+        }
+        (out_dir / "exp80_preflight.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print(json.dumps(summary, indent=2))
+        return 0 if summary["reward_dry_run"]["all_ok"] else 2
     if args.build_dataset_only:
+        (out_dir / "exp80_preflight.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary, indent=2))
         return 0
 

@@ -71,6 +71,7 @@ ADAPTERS = {
     "sse_to_neon": ROOT / "mlx_adapters" / "exp60_r7_sse_to_neon",
     "cegis_repair": ROOT / "mlx_adapters" / "exp61_r7_cegis_repair",
     "surgical_patch": ROOT / "mlx_adapters" / "exp70_r8_surgical_patch_sft",
+    "neon_cegis": ROOT / "mlx_adapters" / "exp80_r9_neon_cegis",
 }
 OBJDUMP_INSN_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s*\t(.*)$")
 _HW_INFO_CACHE: dict[str, Any] | None = None
