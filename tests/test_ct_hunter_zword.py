@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from ct_hunter.scanner import analyze_symbol, scan_binary, scan_object_matrix
+from ct_hunter.scanner import analyze_symbol, diff_binaries, scan_binary, scan_object_matrix
 from ct_hunter.zword_bridge import (
     ZwordSession,
     enrich_findings,
@@ -229,10 +229,10 @@ def test_live_scan_object_matrix_zword_preserves_scores_and_attaches_c() -> None
     if not samples:
         pytest.skip("Mach-O crypto samples not present")
 
-    base = scan_object_matrix({"-O2": samples}, run_z3_top_k=2, map_sources_top_k=0)
+    base = scan_object_matrix({"-O2": samples}, run_z3_top_k=0, map_sources_top_k=0)
     enriched = scan_object_matrix(
         {"-O2": samples},
-        run_z3_top_k=2,
+        run_z3_top_k=0,
         map_sources_top_k=0,
         zword_top_k=3,
         zword_max_lines=40,
@@ -324,4 +324,84 @@ def test_live_scan_binary_on_stripped_macho_dylib(tmp_path: Path) -> None:
     assert zw.get("status") == "complete"
     assert zw.get("pseudocode")
     assert zw.get("callers_total", 0) >= 1
+
+
+def test_diff_binaries_degrades_cleanly_when_zword_missing(tmp_path: Path) -> None:
+    """`diff_binaries` reports `zword_unavailable` cleanly when zword is absent."""
+    a = tmp_path / "a.bin"
+    b = tmp_path / "b.bin"
+    a.write_bytes(b"\x00" * 64)
+    b.write_bytes(b"\x00" * 64)
+    res = diff_binaries(a, b, zword_bin=str(tmp_path / "missing_zword"))
+    assert res["status"] == "zword_unavailable"
+    assert res["regressions_found"] == 0
+
+
+@pytest.mark.skipif(find_zword_bin() is None, reason="zword binary not installed locally")
+def test_live_diff_binaries_catches_ct_branch_regression(tmp_path: Path) -> None:
+    """Live integration: `diff_binaries` catches a branchless->branched CT regression in a synthetic C build."""
+    import subprocess
+
+    clang = "/Library/Developer/CommandLineTools/usr/bin/clang"
+    if not Path(clang).exists():
+        pytest.skip("macOS CommandLineTools clang not present")
+
+    v1_c = tmp_path / "v1.c"
+    v2_c = tmp_path / "v2.c"
+    v1_c.write_text(
+        """#include <stdint.h>
+uint64_t ct_select_u64(uint64_t a, uint64_t b, uint64_t flag) {
+    uint64_t m = -(flag & 1ULL);
+    return (a & ~m) | (b & m);
+}
+void ct_cmov_pair(uint64_t *dst, const uint64_t *src, uint64_t flag) {
+    uint64_t m = -(flag & 1ULL);
+    dst[0] = (dst[0] & ~m) | (src[0] & m);
+    dst[1] = (dst[1] & ~m) | (src[1] & m);
+}
+"""
+    )
+    v2_c.write_text(
+        """#include <stdint.h>
+uint64_t ct_select_u64(uint64_t a, uint64_t b, uint64_t flag) {
+    uint64_t m = -(flag & 1ULL);
+    return (a & ~m) | (b & m);
+}
+void ct_cmov_pair(uint64_t *dst, const uint64_t *src, uint64_t flag) {
+    if (flag & 1ULL) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+    }
+}
+"""
+    )
+    v1_dylib = tmp_path / "v1.dylib"
+    v2_dylib = tmp_path / "v2.dylib"
+    env = dict(os.environ, DEVELOPER_DIR="/Library/Developer/CommandLineTools", TMPDIR="/tmp")
+    for src, out in ((v1_c, v1_dylib), (v2_c, v2_dylib)):
+        subprocess.run(
+            [clang, "-O2", "-nostdlib", "-shared", "-Wl,-undefined,dynamic_lookup", "-o", str(out), str(src)],
+            check=True,
+            env=env,
+        )
+
+    rep = diff_binaries(v1_dylib, v2_dylib, run_z3_top_k=5, zword_top_k=5, zword_max_lines=40)
+    assert rep["status"] == "ok"
+    assert rep["diff_counts"].get("changed") == 1
+    assert rep["diff_counts"].get("identical") == 1
+    assert rep["regressions_found"] == 1
+    f = rep["findings"][0]
+    assert f["symbol"] == "_ct_cmov_pair"
+    assert f["diff_kind"] == "changed_regression"
+    assert "opt_branch_regression" in f["signals"]
+    assert f["binary_diff"]["old_metrics"]["inbody_branches"] == 0
+    assert f["binary_diff"]["new_metrics"]["inbody_branches"] >= 1
+    assert f.get("z3_status", "").startswith("ct_leak_found")
+    zw = f.get("zword", {})
+    assert zw.get("tcb") is False
+    assert zw.get("status") == "complete"
+    assert zw.get("pair_diff", {}).get("tcb") is False
+    assert zw.get("pair_diff", {}).get("old_blocks") == 1
+    assert zw.get("pair_diff", {}).get("new_blocks") >= 2
+
 

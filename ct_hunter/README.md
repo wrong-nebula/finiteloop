@@ -47,10 +47,17 @@ python3 ct_hunter/runner.py scan-binary \
 
 # Apple macOS dyld_shared_cache image (zero-copy __TEXT read + sparse Zword enrichment)
 python3 ct_hunter/runner.py scan-binary \
-  --target libcorecrypto \
-  --binary /System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e \
-  --image libcorecrypto \
+  --target my_framework \
+  --binary /path/to/dyld_shared_cache_arm64e \
+  --image my_framework \
   --assume-crypto --zword --zword-top-k 5 --zword-store ~/zword/store
+
+# Compare two builds of your own library for newly introduced CT regressions (CI gate exits 2 on regression)
+python3 ct_hunter/runner.py diff-binary \
+  --target my_crypto_ci \
+  --old build/v1/libmycrypto.dylib \
+  --new build/v2/libmycrypto.dylib \
+  --zword --fail-on-regression
 ```
 - **TCB boundary (`SPEC_LIMITS.md`):** Zword output is strictly informational (`"tcb": false`, `"provenance": "inferred_decompilation"`). It never alters CT scores, detector signals, or Z3 2-safety verdicts, and `scan-objs` degrades cleanly if `zword` is absent.
 - **Object-file handling:** ELF64 `.o` (`ET_REL`) files are laid out natively by Zword; relocatable Mach-O `.o` (`MH_OBJECT`) files are automatically linked into a throwaway temp dylib (`clang -nostdlib -shared -Wl,-undefined,dynamic_lookup`) inside the session's private `0700` temp directory.

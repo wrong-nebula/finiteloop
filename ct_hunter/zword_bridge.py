@@ -804,6 +804,137 @@ class ZwordSession:
             "functions": functions,
         }
 
+    def diff_binaries(
+        self,
+        old_path: str | Path,
+        new_path: str | Path,
+        *,
+        include_added: bool = True,
+        no_names: bool = False,
+        name_contains: str | None = None,
+        max_rows: int = 512,
+    ) -> dict[str, Any]:
+        """Compare two ARM64 binaries/objects using `zword diff` and return changed/added pairs."""
+        if not self.available:
+            return {"status": "unavailable", "message": "zword binary not found", "changed": [], "added": []}
+
+        old_target, old_mode, old_err = self._prepare_target(old_path)
+        if not old_target:
+            return {"status": old_mode, "message": old_err or "old target preparation failed", "changed": [], "added": []}
+        new_target, new_mode, new_err = self._prepare_target(new_path)
+        if not new_target:
+            return {"status": new_mode, "message": new_err or "new target preparation failed", "changed": [], "added": []}
+
+        def _collect_view(view: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            rows: list[dict[str, Any]] = []
+            offset = 0
+            first_meta: dict[str, Any] = {}
+            while len(rows) < max_rows:
+                page_limit = min(256, max_rows - len(rows))
+                args = [
+                    "diff",
+                    old_target,
+                    new_target,
+                    "--view",
+                    view,
+                    "--offset",
+                    str(offset),
+                    "--limit",
+                    str(page_limit),
+                    "--budget-ms",
+                    str(self.budget_ms),
+                ]
+                if no_names:
+                    args.append("--no-names")
+                if name_contains:
+                    args.extend(["--name-contains", name_contains])
+                res = self._run_json(args, retry_preparing=6, timeout_s=max(self.timeout_s, 60.0))
+                if not first_meta:
+                    first_meta = res
+                if res.get("status") not in ("complete", "partial"):
+                    return res, rows
+                page_rows = res.get("rows") or []
+                rows.extend(page_rows)
+                nxt = res.get("next_offset")
+                if nxt is None or not page_rows:
+                    break
+                offset = int(nxt)
+            return first_meta, rows
+
+        meta, changed_rows = _collect_view("changed")
+        if meta.get("status") not in ("complete", "partial"):
+            return {
+                "status": str(meta.get("status", "error")),
+                "message": str(meta.get("message", "zword diff failed")),
+                "old_mode": old_mode,
+                "new_mode": new_mode,
+                "changed": [],
+                "added": [],
+            }
+
+        added_rows: list[dict[str, Any]] = []
+        if include_added and len(changed_rows) < max_rows:
+            _, added_rows = _collect_view("added")
+
+        return {
+            "status": str(meta.get("status", "complete")),
+            "diff_id": meta.get("diff_id"),
+            "counts": meta.get("counts") or {},
+            "old_mode": old_mode,
+            "new_mode": new_mode,
+            "old_binary_id": (meta.get("old") or {}).get("binary_id"),
+            "new_binary_id": (meta.get("new") or {}).get("binary_id"),
+            "changed": changed_rows,
+            "added": added_rows,
+        }
+
+    def diff_pair_detail(
+        self,
+        old_target: str | Path,
+        new_target: str | Path,
+        function_ref: str,
+        *,
+        side: str = "new",
+        no_names: bool = False,
+        max_lines: int = 64,
+    ) -> dict[str, Any]:
+        """Fetch Zword block/instruction/pseudocode diff summary for one matched pair (non-TCB)."""
+        args = [
+            "diff",
+            str(old_target),
+            str(new_target),
+            "--view",
+            "pair",
+            "--function",
+            str(function_ref),
+            "--side",
+            side,
+            "--limit",
+            str(max(1, min(256, max_lines))),
+            "--budget-ms",
+            str(self.budget_ms),
+        ]
+        if no_names:
+            args.append("--no-names")
+        res = self._run_json(args, retry_preparing=4)
+        code = res.get("code") or {}
+        blocks = code.get("blocks") or {}
+        insns = code.get("instructions") or {}
+        calls = code.get("calls") or {}
+        return {
+            "tcb": False,
+            "provenance": "inferred_diff",
+            "status": str(res.get("status", "error")),
+            "old_blocks": blocks.get("old_blocks"),
+            "new_blocks": blocks.get("new_blocks"),
+            "blocks_added": blocks.get("added_total"),
+            "blocks_removed": blocks.get("removed_total"),
+            "old_instructions": insns.get("old"),
+            "new_instructions": insns.get("new"),
+            "calls_added": [c for c in ((calls.get("added") or {}).get("items") or [])[:8]],
+            "calls_removed": [c for c in ((calls.get("removed") or {}).get("items") or [])[:8]],
+        }
+
     def _call_with_symbol_fallback(
         self,
         subcmd: str,

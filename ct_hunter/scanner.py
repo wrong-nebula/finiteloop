@@ -772,3 +772,291 @@ def scan_binary(
     if zword_summary is not None:
         report["zword"] = zword_summary
     return report
+
+
+def diff_binaries(
+    old_path: Path | str,
+    new_path: Path | str,
+    *,
+    symbol_filter: str | None = None,
+    assume_crypto: bool = False,
+    include_added: bool = True,
+    no_names: bool = False,
+    max_pairs: int = 256,
+    max_func_bytes: int = 65536,
+    run_z3_top_k: int = 20,
+    z3_timeout_ms: int = 3500,
+    zword_top_k: int = 10,
+    zword_bin: str | None = None,
+    zword_store: Path | str | None = None,
+    zword_max_lines: int = 80,
+    zword_timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Compare two linked/stripped ARM64 builds and flag newly introduced CT regressions.
+
+    Uses `zword diff` outside the TCB to identify changed/added functions and optional
+    pair-diff/pseudocode triage context; all CT regression checks and formal 2-safety
+    proofs run inside FiniteLoop's Capstone + Z3 pipeline.
+    """
+    from ct_hunter.zword_bridge import ZwordSession, enrich_findings
+
+    rules = load_rules()
+    old_p = Path(old_path)
+    new_p = Path(new_path)
+    sym_re = re.compile(symbol_filter, re.IGNORECASE) if symbol_filter else None
+
+    with ZwordSession(
+        zword_bin=zword_bin,
+        store_dir=zword_store,
+        timeout_s=zword_timeout_s,
+    ) as session:
+        if not session.available:
+            return {
+                "status": "zword_unavailable",
+                "rules_version": rules.get("version", 1),
+                "old_path": str(old_p),
+                "new_path": str(new_p),
+                "regressions_found": 0,
+                "added_ct_found": 0,
+                "total_flagged": 0,
+                "z3_verified_count": 0,
+                "findings": [],
+                "message": "diff-binary requires the optional `zword` CLI binary on PATH or via --zword-bin",
+            }
+
+        diff_res = session.diff_binaries(
+            old_p,
+            new_p,
+            include_added=include_added,
+            no_names=no_names,
+            max_rows=max_pairs,
+        )
+        if diff_res.get("status") not in ("complete", "partial"):
+            return {
+                "status": str(diff_res.get("status", "error")),
+                "rules_version": rules.get("version", 1),
+                "old_path": str(old_p),
+                "new_path": str(new_p),
+                "message": diff_res.get("message", "zword diff failed"),
+                "regressions_found": 0,
+                "added_ct_found": 0,
+                "total_flagged": 0,
+                "z3_verified_count": 0,
+                "findings": [],
+            }
+
+        old_disc = session.discover_binary_functions(old_p, max_func_bytes=max_func_bytes)
+        new_disc = session.discover_binary_functions(new_p, max_func_bytes=max_func_bytes)
+        if old_disc.get("status") != "complete" or new_disc.get("status") != "complete":
+            return {
+                "status": "discovery_failed",
+                "rules_version": rules.get("version", 1),
+                "old_path": str(old_p),
+                "new_path": str(new_p),
+                "message": (
+                    old_disc.get("message")
+                    if old_disc.get("status") != "complete"
+                    else new_disc.get("message", "new binary discovery failed")
+                ),
+                "regressions_found": 0,
+                "added_ct_found": 0,
+                "total_flagged": 0,
+                "z3_verified_count": 0,
+                "findings": [],
+            }
+
+        def _norm_addr(addr: Any) -> int | None:
+            if isinstance(addr, int):
+                return addr
+            if isinstance(addr, str) and addr.strip():
+                try:
+                    return int(addr, 16) if addr.lower().startswith("0x") else int(addr)
+                except ValueError:
+                    return None
+            return None
+
+        old_by_addr = {
+            _norm_addr(fn.get("address")): fn
+            for fn in (old_disc.get("functions") or [])
+            if _norm_addr(fn.get("address")) is not None
+        }
+        new_by_addr = {
+            _norm_addr(fn.get("address")): fn
+            for fn in (new_disc.get("functions") or [])
+            if _norm_addr(fn.get("address")) is not None
+        }
+
+        regressions: list[dict[str, Any]] = []
+        added_findings: list[dict[str, Any]] = []
+        changed_inspected = 0
+
+        for row in diff_res.get("changed") or []:
+            old_meta = row.get("old") or {}
+            new_meta = row.get("new") or {}
+            old_addr = _norm_addr(old_meta.get("address"))
+            new_addr = _norm_addr(new_meta.get("address"))
+            old_sym = old_by_addr.get(old_addr) if old_addr is not None else None
+            new_sym = new_by_addr.get(new_addr) if new_addr is not None else None
+            if not old_sym or not new_sym:
+                continue
+
+            old_name = str(old_meta.get("name") or old_sym["name"])
+            new_name = str(new_meta.get("name") or new_sym["name"])
+            if sym_re and not (sym_re.search(old_name) or sym_re.search(new_name)):
+                continue
+
+            changed_inspected += 1
+            old_rec = analyze_symbol(old_sym, "old", assume_crypto=assume_crypto)
+            new_rec = analyze_symbol(new_sym, "new", assume_crypto=assume_crypto)
+
+            added_signals: list[str] = []
+            added_motifs: list[str] = []
+            diff_notes: list[str] = []
+
+            if old_rec["inbody_branch_count"] == 0 and new_rec["inbody_branch_count"] > 0:
+                added_signals.append("opt_branch_regression")
+                added_motifs.append("o2_branchless->o3_tbz" if new_rec["tbz_count"] > 0 else "branchless->branched_opt_diff")
+                diff_notes.append(
+                    f"0 in-body branches in old -> {new_rec['inbody_branch_count']} in new (tbz={new_rec['tbz_count']})"
+                )
+            elif new_rec["is_crypto"] and old_rec["tbz_count"] == 0 and new_rec["tbz_count"] > 0:
+                added_signals.append("opt_branch_regression")
+                added_motifs.append("new_tbz_at_high_opt")
+                diff_notes.append(f"0 tbz/tbnz in old -> {new_rec['tbz_count']} in new")
+
+            if new_rec["csel_load_count"] > old_rec["csel_load_count"]:
+                added_signals.append("opt_csel_load_regression")
+                added_motifs.append("clean->csel_load_opt_diff")
+                diff_notes.append(
+                    f"csel->ldr increased {old_rec['csel_load_count']} -> {new_rec['csel_load_count']}"
+                )
+
+            if new_rec["is_crypto"] and new_rec["indexed_load_count"] > old_rec["indexed_load_count"]:
+                added_signals.append("diff_table_load_regression")
+                diff_notes.append(
+                    f"indexed table loads increased {old_rec['indexed_load_count']} -> {new_rec['indexed_load_count']}"
+                )
+
+            if new_rec["is_crypto"] and new_rec["var_div_count"] > old_rec["var_div_count"]:
+                added_signals.append("diff_var_div_regression")
+                diff_notes.append(
+                    f"variable-time divisions increased {old_rec['var_div_count']} -> {new_rec['var_div_count']}"
+                )
+
+            if added_signals:
+                merged = dict(new_rec)
+                merged["diff_kind"] = "changed_regression"
+                merged["signals"] = list(dict.fromkeys(new_rec["signals"] + added_signals))
+                merged["motifs"] = list(dict.fromkeys(new_rec["motifs"] + added_motifs))
+                merged["binary_diff"] = {
+                    "old_symbol": old_name,
+                    "old_address": hex(old_addr) if old_addr is not None else None,
+                    "new_symbol": new_name,
+                    "new_address": hex(new_addr) if new_addr is not None else None,
+                    "basis": row.get("basis"),
+                    "similarity": row.get("similarity"),
+                    "changes": row.get("changes") or [],
+                    "summary": "; ".join(diff_notes),
+                    "old_metrics": {
+                        "size": old_rec["size"],
+                        "inbody_branches": old_rec["inbody_branch_count"],
+                        "tbz": old_rec["tbz_count"],
+                        "csel_load": old_rec["csel_load_count"],
+                        "indexed_loads": old_rec["indexed_load_count"],
+                        "var_divs": old_rec["var_div_count"],
+                    },
+                    "new_metrics": {
+                        "size": new_rec["size"],
+                        "inbody_branches": new_rec["inbody_branch_count"],
+                        "tbz": new_rec["tbz_count"],
+                        "csel_load": new_rec["csel_load_count"],
+                        "indexed_loads": new_rec["indexed_load_count"],
+                        "var_divs": new_rec["var_div_count"],
+                    },
+                }
+                regressions.append(merged)
+
+        if include_added:
+            for row in diff_res.get("added") or []:
+                new_meta = row.get("new") if isinstance(row.get("new"), dict) else row
+                new_addr = _norm_addr(new_meta.get("address"))
+                new_sym = new_by_addr.get(new_addr) if new_addr is not None else None
+                if not new_sym:
+                    continue
+                new_name = str(new_meta.get("name") or new_sym["name"])
+                if sym_re and not sym_re.search(new_name):
+                    continue
+                new_rec = analyze_symbol(new_sym, "new", assume_crypto=assume_crypto)
+                if new_rec["signals"]:
+                    new_rec["diff_kind"] = "added_ct_signal"
+                    added_findings.append(new_rec)
+
+        all_findings: list[dict[str, Any]] = regressions + added_findings
+        for f in all_findings:
+            sc, reasons = score_finding(f, rules)
+            f["score"] = sc
+            f["score_reasons"] = reasons
+        all_findings.sort(key=lambda x: (-x["score"], x["symbol"]))
+
+        # Formal Z3 2-safety verification on top-K eligible candidates
+        z3_ran = 0
+        for f in all_findings:
+            if z3_ran >= run_z3_top_k:
+                break
+            if f.get("raw_hex") and f["size"] <= 1024:
+                z3_info = verify_finding_with_z3(f, timeout_ms=z3_timeout_ms)
+                f.update(z3_info)
+                if str(z3_info.get("z3_status", "")).startswith("ct_leak_found"):
+                    if "z3_confirmed_leak" not in f["signals"]:
+                        f["signals"].append("z3_confirmed_leak")
+                sc, reasons = score_finding(f, rules)
+                f["score"] = sc
+                f["score_reasons"] = reasons
+                z3_ran += 1
+        all_findings.sort(key=lambda x: (-x["score"], x["symbol"]))
+
+        zword_summary: dict[str, Any] | None = None
+        if zword_top_k > 0:
+            zword_summary = enrich_findings(
+                all_findings,
+                top_k=zword_top_k,
+                max_lines=zword_max_lines,
+                timeout_s=zword_timeout_s,
+                session=session,
+            )
+            old_bid = diff_res.get("old_binary_id")
+            new_bid = diff_res.get("new_binary_id")
+            if old_bid and new_bid:
+                for f in all_findings[:zword_top_k]:
+                    if f.get("diff_kind") == "changed_regression" and isinstance(f.get("zword"), dict):
+                        ref = f.get("address") or f.get("symbol")
+                        if ref:
+                            f["zword"]["pair_diff"] = session.diff_pair_detail(
+                                old_bid,
+                                new_bid,
+                                str(ref),
+                                side="new",
+                                no_names=no_names,
+                                max_lines=zword_max_lines,
+                            )
+
+    for f in all_findings:
+        f.pop("raw_hex", None)
+
+    report: dict[str, Any] = {
+        "status": "ok",
+        "rules_version": rules.get("version", 1),
+        "old_path": str(old_p),
+        "new_path": str(new_p),
+        "diff_id": diff_res.get("diff_id"),
+        "diff_counts": diff_res.get("counts") or {},
+        "changed_inspected": changed_inspected,
+        "regressions_found": len(regressions),
+        "added_ct_found": len(added_findings),
+        "total_flagged": len(all_findings),
+        "z3_verified_count": z3_ran,
+        "findings": all_findings,
+    }
+    if zword_summary is not None:
+        report["zword"] = zword_summary
+    return report
