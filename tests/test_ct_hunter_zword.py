@@ -404,4 +404,42 @@ void ct_cmov_pair(uint64_t *dst, const uint64_t *src, uint64_t flag) {
     assert zw.get("pair_diff", {}).get("old_blocks") == 1
     assert zw.get("pair_diff", {}).get("new_blocks") >= 2
 
+    # Also verify `./anc ct-diff --fail-on-regression` exits 2 and `anc_ct_diff_binary` MCP tool returns ok=False
+    p_cli = subprocess.run(
+        [
+            str(ROOT / "anc"),
+            "ct-diff",
+            "--target",
+            "synthetic-ct",
+            "--old",
+            str(v1_dylib),
+            "--new",
+            str(v2_dylib),
+            "--fail-on-regression",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert p_cli.returncode == 2, p_cli.stderr
+    cli_data = json.loads(p_cli.stdout)
+    assert cli_data["regressions_found"] == 1
+
+    mcp_mod = pytest.importorskip("mlx_compiler.mcp_server")
+    mcp_res = mcp_mod.anc_ct_diff_binary(str(v1_dylib), str(v2_dylib), run_z3_top_k=5, zword_top_k=3)
+    assert mcp_res["ok"] is False
+    assert mcp_res["regressions_found"] == 1
+    assert "tcb=false" in mcp_res["tcb_note"]
+
+
+def test_mcp_ct_diff_binary_validates_missing_paths(tmp_path: Path) -> None:
+    mcp_mod = pytest.importorskip("mlx_compiler.mcp_server")
+    assert "anc_ct_diff_binary" in mcp_mod._CANONICAL_MCP_TOOLS
+    assert "ct_diff_binary" in mcp_mod._CANONICAL_CODE_MODE_METHODS
+    res = mcp_mod.anc_ct_diff_binary(str(tmp_path / "missing_old.dylib"), str(tmp_path / "missing_new.dylib"))
+    assert res["ok"] is False
+    assert res["status"] == "invalid_input"
+
+
 

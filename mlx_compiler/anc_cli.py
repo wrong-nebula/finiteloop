@@ -191,7 +191,23 @@ def generate_candidates(
     n_samples: int = 8,
     max_tokens: int = 72,
     temperature: float = 0.85,
+    *,
+    prefix_cache: Any = None,
+    use_prefix_cache: bool = True,
 ) -> tuple[list[str], float]:
+    if prefix_cache is not None or use_prefix_cache:
+        from mlx_compiler.kv_prefix_cache import MLXPrefixKVCache
+
+        kv = prefix_cache if prefix_cache is not None else MLXPrefixKVCache(model, tokenizer)
+        candidates, stats = kv.generate_best_of_n(
+            messages,
+            n_samples=n_samples,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=0.95,
+        )
+        return candidates, stats.total_ms
+
     import mlx_lm
     from mlx_lm.sample_utils import make_sampler
 
@@ -440,9 +456,14 @@ def run_surgical_patch_repair(
     baseline_arm64: bytes | None = None,
     n_samples: int = 8,
     temperature: float = 0.80,
+    max_rounds: int = 2,
+    use_prefix_cache: bool = True,
+    prefix_cache: Any = None,
+    model_and_tokenizer: tuple[Any, Any] | None = None,
     quiet: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Run the Round 8/8.5 `surgical_patch` MLX adapter to patch a failing ARM64 draft."""
+    """Run the Round 8/8.5 `surgical_patch` MLX adapter with append-only KV-prefix caching."""
+    from mlx_compiler.kv_prefix_cache import MLXPrefixKVCache
     from mlx_compiler.surgical_patch import (
         SYSTEM_MSG_SURGICAL_PATCH,
         apply_surgical_patch,
@@ -450,60 +471,135 @@ def run_surgical_patch_repair(
         parse_surgical_patch,
     )
 
-    user_prompt = format_surgical_patch_prompt(
-        abi="arm64-u64-reg (x0..x5 -> x0)",
-        reference_spec=f"x86_64 assembly:\n{x86_asm}",
-        draft_words=draft_words,
-        draft_disasm=draft_disasm,
-        observation=observation,
-    )
-    msgs = [
-        {"role": "system", "content": SYSTEM_MSG_SURGICAL_PATCH},
-        {"role": "user", "content": user_prompt},
-    ]
-    model, tok = load_fused_mlx_compiler("surgical_patch", quiet=quiet)
-    raw_patches, gen_ms = generate_candidates(
-        model, tok, msgs, n_samples=n_samples, max_tokens=192, temperature=temperature
-    )
-    patched_cands: list[str] = []
-    patch_by_words: dict[str, str] = {}
-    valid_patch_syntax = 0
-    for txt in raw_patches:
-        p = parse_surgical_patch(txt)
-        if p is None:
-            continue
-        valid_patch_syntax += 1
-        try:
-            pw = apply_surgical_patch(draft_words, p)
-        except ValueError:
-            continue
-        if pw and pw != draft_words:
-            joined = " ".join(pw)
-            if joined not in patch_by_words:
-                patch_by_words[joined] = txt
-                patched_cands.append(joined)
-
-    if not patched_cands:
-        res = {
-            "verified": False,
-            "diagnostics": {
-                "total_samples": len(raw_patches),
-                "valid_patch_syntax": valid_patch_syntax,
-                "applied_unique_candidates": 0,
-            },
-        }
+    if model_and_tokenizer is not None:
+        model, tok = model_and_tokenizer
     else:
+        model, tok = load_fused_mlx_compiler("surgical_patch", quiet=quiet)
+
+    kv: MLXPrefixKVCache | None = None
+    if prefix_cache is not None:
+        kv = prefix_cache
+    elif use_prefix_cache:
+        kv = MLXPrefixKVCache(model, tok)
+
+    max_rounds = max(1, int(max_rounds))
+    prior_attempts: list[dict[str, str]] = []
+    seen_words: set[str] = set()
+    total_gen_ms = 0.0
+    total_valid_syntax = 0
+    total_unique_cands = 0
+    rounds_used = 0
+    winning_patch: str | None = None
+    res: dict[str, Any] = {"verified": False, "diagnostics": {}}
+
+    for r_idx in range(1, max_rounds + 1):
+        rounds_used = r_idx
+        user_prompt = format_surgical_patch_prompt(
+            abi="arm64-u64-reg (x0..x5 -> x0)",
+            reference_spec=f"x86_64 assembly:\n{x86_asm}",
+            draft_words=draft_words,
+            draft_disasm=draft_disasm,
+            observation=observation,
+            prior_attempts=prior_attempts or None,
+        )
+        msgs = [
+            {"role": "system", "content": SYSTEM_MSG_SURGICAL_PATCH},
+            {"role": "user", "content": user_prompt},
+        ]
+        raw_patches, gen_ms = generate_candidates(
+            model,
+            tok,
+            msgs,
+            n_samples=n_samples,
+            max_tokens=192,
+            temperature=temperature,
+            prefix_cache=kv,
+            use_prefix_cache=use_prefix_cache,
+        )
+        total_gen_ms += gen_ms
+
+        patched_cands: list[str] = []
+        patch_by_words: dict[str, str] = {}
+        valid_patch_syntax = 0
+        for txt in raw_patches:
+            p = parse_surgical_patch(txt)
+            if p is None:
+                continue
+            valid_patch_syntax += 1
+            try:
+                pw = apply_surgical_patch(draft_words, p)
+            except ValueError:
+                continue
+            if pw and pw != draft_words:
+                joined = " ".join(pw)
+                if joined not in seen_words and joined not in patch_by_words:
+                    seen_words.add(joined)
+                    patch_by_words[joined] = p.format()
+                    patched_cands.append(joined)
+
+        total_valid_syntax += valid_patch_syntax
+        total_unique_cands += len(patched_cands)
+
+        if not patched_cands:
+            res = {
+                "verified": False,
+                "diagnostics": {
+                    "total_samples": len(raw_patches),
+                    "valid_patch_syntax": valid_patch_syntax,
+                    "applied_unique_candidates": 0,
+                },
+            }
+            if r_idx < max_rounds:
+                prior_attempts.append(
+                    {
+                        "patch": raw_patches[0].strip() if raw_patches else "NONE",
+                        "observation": "No valid novel PATCH applied cleanly to DRAFT_WORDS; check indices and 8-hex encodings.",
+                    }
+                )
+            continue
+
         res = select_best_verified(
             patched_cands, inputs=inputs, expected=expected, baseline_arm64=baseline_arm64
         )
-    meta = {
+        if res.get("verified"):
+            winning_patch = patch_by_words.get(res.get("winner_text", ""))
+            break
+
+        if r_idx < max_rounds:
+            tc = (res.get("diagnostics") or {}).get("top_candidates") or []
+            if tc and tc[0].get("u32_words"):
+                best_words = tc[0]["u32_words"]
+                ff = tc[0].get("first_failure")
+                obs_k = (
+                    f"Passed {tc[0].get('passed', 0)}/{tc[0].get('total', len(inputs or []))}; "
+                    f"first failure: {json.dumps(ff) if ff else 'mismatch'}."
+                )
+                prior_attempts.append(
+                    {
+                        "patch": patch_by_words.get(best_words, best_words),
+                        "observation": obs_k,
+                    }
+                )
+            else:
+                prior_attempts.append(
+                    {
+                        "patch": patch_by_words.get(patched_cands[0], patched_cands[0]),
+                        "observation": "Candidate rejected by ARM64 MAP_JIT verifier (invalid encoding or fault).",
+                    }
+                )
+
+    meta: dict[str, Any] = {
         "rescued": bool(res.get("verified")),
         "adapter": str(ADAPTERS["surgical_patch"].name),
-        "elapsed_ms": round(gen_ms, 1),
-        "valid_patch_syntax": valid_patch_syntax,
-        "applied_unique_candidates": len(patched_cands),
-        "winning_patch": patch_by_words.get(res.get("winner_text", "")) if res.get("verified") else None,
+        "rounds_used": rounds_used,
+        "elapsed_ms": round(total_gen_ms, 1),
+        "valid_patch_syntax": total_valid_syntax,
+        "applied_unique_candidates": total_unique_cands,
+        "winning_patch": winning_patch,
+        "use_prefix_cache": bool(kv is not None),
     }
+    if kv is not None:
+        meta["kv_cache"] = kv.summary()
     return res, meta
 
 
@@ -644,6 +740,11 @@ def _run_main(_rex: Any) -> None:
         from anc_opt.bridge_server import main as bridge_main
 
         sys.exit(bridge_main(sys.argv[2:], prog="anc bridge"))
+    if len(sys.argv) >= 2 and sys.argv[1] == "ct-diff":
+        _rex.working(msg="CT build-to-build diff (Zword + Z3)")
+        from ct_hunter.runner import main as cth_main
+
+        sys.exit(cth_main(["diff-binary", *sys.argv[2:]], prog="anc"))
 
     parser = argparse.ArgumentParser(description="Offline, Agent-Friendly Apple Silicon MLX Neural Compiler")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -683,6 +784,8 @@ def _run_main(_rex: Any) -> None:
     p_patch.add_argument("--tests-json", type=str, default=None)
     p_patch.add_argument("--n", type=int, default=8)
     p_patch.add_argument("--temperature", type=float, default=0.80)
+    p_patch.add_argument("--max-rounds", type=int, default=2, help="Append-only KV-cached CEGIS repair rounds")
+    p_patch.add_argument("--no-prefix-cache", action="store_true", help="Disable MLX prefix KV-cache reuse")
     p_patch.add_argument("--emit-obj", type=Path, default=None)
     p_patch.add_argument("--symbol", type=str, default="_anc_fn")
     p_patch.add_argument("--json", action="store_true")
@@ -749,6 +852,10 @@ def _run_main(_rex: Any) -> None:
     sub.add_parser(
         "verify-obj-equiv",
         help="Clean-room standalone subprocess re-checker for `(orig.o, opt.o)` equivalence + SMT-LIB2 export",
+    )
+    sub.add_parser(
+        "ct-diff",
+        help="Build-to-build ARM64 constant-time regression diff via optional Zword + Z3 2-safety (`--old`, `--new`)",
     )
     p_cegis_neon = sub.add_parser(
         "cegis-neon",
@@ -1182,6 +1289,8 @@ def _run_main(_rex: Any) -> None:
             baseline_arm64=baseline_arm64,
             n_samples=args.n,
             temperature=args.temperature,
+            max_rounds=args.max_rounds,
+            use_prefix_cache=not args.no_prefix_cache,
             quiet=args.json,
         )
         payload = {

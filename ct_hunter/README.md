@@ -58,6 +58,9 @@ python3 ct_hunter/runner.py diff-binary \
   --old build/v1/libmycrypto.dylib \
   --new build/v2/libmycrypto.dylib \
   --zword --fail-on-regression
+
+# Shorthand via FiniteLoop CLI (also exposed as MCP tool `anc_ct_diff_binary`)
+./anc ct-diff --target mylib-v1-vs-v2 --old build-v1/libcrypto.dylib --new build-v2/libcrypto.dylib --fail-on-regression
 ```
 - **TCB boundary (`SPEC_LIMITS.md`):** Zword output is strictly informational (`"tcb": false`, `"provenance": "inferred_decompilation"`). It never alters CT scores, detector signals, or Z3 2-safety verdicts, and `scan-objs` degrades cleanly if `zword` is absent.
 - **Object-file handling:** ELF64 `.o` (`ET_REL`) files are laid out natively by Zword; relocatable Mach-O `.o` (`MH_OBJECT`) files are automatically linked into a throwaway temp dylib (`clang -nostdlib -shared -Wl,-undefined,dynamic_lookup`) inside the session's private `0700` temp directory.

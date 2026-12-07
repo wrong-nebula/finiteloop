@@ -207,6 +207,7 @@ _CANONICAL_MCP_TOOLS = sorted([
     "anc_compile_x86",
     "anc_cryptogate_audit",
     "anc_cryptogate_repair",
+    "anc_ct_diff_binary",
     "anc_lift_c",
     "anc_opt_obj",
     "anc_prove_equiv",
@@ -224,6 +225,7 @@ _CANONICAL_CODE_MODE_METHODS = sorted([
     "compile_x86",
     "cryptogate_audit",
     "cryptogate_repair",
+    "ct_diff_binary",
     "disassemble",
     "emit_obj",
     "lift_c",
@@ -1054,6 +1056,7 @@ def anc_run(code: str, timeout_s: int = 30) -> dict[str, Any]:
       - `anc.audit_ct(u32_words, rounds=400, batch_iters=128)`
       - `anc.cryptogate_audit(c_code=None, obj_path=None, u32_words=None, abi="mem64", opt="-O2", run_dudect=False)`
       - `anc.cryptogate_repair(c_code=None, u32_words=None, abi="mem64", opt="-O2", run_dudect=False, emit_obj=None)` (allowlisted emit_obj)
+      - `anc.ct_diff_binary(old_path, new_path, assume_crypto=False, run_z3_top_k=10, zword_top_k=0)` (build-to-build CT regression diff)
       - `anc.opt_obj(input_obj, output_obj=None, repair_ct=True, run_dudect=False, neural=False, manifest_out=None)` (allowlisted write paths)
       - `anc.disassemble(u32_words)`
       - `anc.emit_obj(u32_words, out_path, symbol="_anc_fn")` (allowlisted dirs only)
@@ -1107,6 +1110,7 @@ def anc_run(code: str, timeout_s: int = 30) -> dict[str, Any]:
         "audit_ct": anc_audit_ct,
         "cryptogate_audit": anc_cryptogate_audit,
         "cryptogate_repair": _safe_cryptogate_repair,
+        "ct_diff_binary": anc_ct_diff_binary,
         "opt_obj": _safe_opt_obj,
         "disassemble": _rpc_disassemble,
         "emit_obj": _rpc_emit_obj,
@@ -1215,6 +1219,70 @@ def anc_sci_audit(
         except json.JSONDecodeError:
             pass
     return {"ok": False, "returncode": p.returncode, "stderr": p.stderr.strip()[:400], "stdout": p.stdout.strip()[:400]}
+
+
+@mcp.tool()
+def anc_ct_diff_binary(
+    old_path: str,
+    new_path: str,
+    symbol_filter: str | None = None,
+    assume_crypto: bool = False,
+    include_added: bool = True,
+    no_names: bool = False,
+    max_pairs: int = 128,
+    run_z3_top_k: int = 10,
+    z3_timeout_ms: int = 3500,
+    zword_top_k: int = 0,
+    zword_max_lines: int = 60,
+    max_findings: int = 32,
+) -> dict[str, Any]:
+    """Compare two ARM64 builds of your software and flag newly introduced constant-time regressions.
+
+    Uses optional `zword diff` outside the TCB (`tcb: false`) to match changed/added functions and
+    optionally attach decompiled C / pair-diff context; all CT regression detection and formal
+    2-safety proofs run independently inside FiniteLoop's Capstone + Z3 pipeline.
+    """
+    old_p = Path(old_path)
+    new_p = Path(new_path)
+    if not old_p.is_file():
+        return {"ok": False, "status": "invalid_input", "error": f"old_path does not exist: {old_p}"}
+    if not new_p.is_file():
+        return {"ok": False, "status": "invalid_input", "error": f"new_path does not exist: {new_p}"}
+
+    from ct_hunter.scanner import diff_binaries
+
+    report = diff_binaries(
+        old_p,
+        new_p,
+        symbol_filter=symbol_filter or None,
+        assume_crypto=bool(assume_crypto),
+        include_added=bool(include_added),
+        no_names=bool(no_names),
+        max_pairs=max(1, min(int(max_pairs), 256)),
+        run_z3_top_k=max(0, min(int(run_z3_top_k), 32)),
+        z3_timeout_ms=max(200, min(int(z3_timeout_ms), 15000)),
+        zword_top_k=max(0, min(int(zword_top_k), 24)),
+        zword_max_lines=max(10, min(int(zword_max_lines), 200)),
+    )
+    cap = max(1, min(int(max_findings), 128))
+    findings = report.get("findings", [])[:cap]
+    ok = report.get("status") == "ok" and int(report.get("regressions_found", 0)) == 0
+    return {
+        "ok": ok,
+        "status": report.get("status", "ok"),
+        "old_path": report.get("old_path"),
+        "new_path": report.get("new_path"),
+        "diff_counts": report.get("diff_counts", {}),
+        "changed_inspected": report.get("changed_inspected", 0),
+        "regressions_found": report.get("regressions_found", 0),
+        "added_ct_found": report.get("added_ct_found", 0),
+        "total_flagged": report.get("total_flagged", 0),
+        "z3_verified_count": report.get("z3_verified_count", 0),
+        "findings": findings,
+        "zword": report.get("zword"),
+        "message": report.get("message"),
+        "tcb_note": "Zword matching/decompilation is non-TCB (tcb=false); Z3 2-safety proofs run independently on raw ARM64 bytes.",
+    }
 
 
 def main() -> None:

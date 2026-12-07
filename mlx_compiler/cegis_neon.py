@@ -563,6 +563,42 @@ def _replay_strict_cert(smt2: str | None) -> dict[str, Any] | None:
     return replay_smt2_certificate(smt2, strict_cert=True, secondary_solver="auto")
 
 
+def make_mlx_cegis_proposer(
+    *,
+    adapter_key: str = "surgical_patch",
+    max_tokens: int = 160,
+    temperature: float = 0.80,
+    system_msg: str = SYSTEM_MSG_NEON_CEGIS,
+    quiet: bool = True,
+) -> tuple[NeuralProposer, Any]:
+    """Build a KV-prefix-cached `NeuralProposer` for multi-round NEON/`mem64` CEGIS.
+
+    Returns `(proposer_fn, kv_cache)` where `kv_cache.summary()` reports per-round
+    prefix hit rates and prefill/decode latency across append-only Z3 CEGIS turns.
+    """
+    from mlx_compiler.anc_cli import load_fused_mlx_compiler
+    from mlx_compiler.kv_prefix_cache import MLXPrefixKVCache
+
+    model, tok = load_fused_mlx_compiler(adapter_key, quiet=quiet)
+    kv = MLXPrefixKVCache(model, tok)
+
+    def _propose(prompt: str, _round_idx: int, n_samples: int) -> list[str]:
+        msgs = [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": prompt},
+        ]
+        cands, _stats = kv.generate_best_of_n(
+            msgs,
+            n_samples=max(1, int(n_samples)),
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=0.95,
+        )
+        return cands
+
+    return _propose, kv
+
+
 def cegis_synthesize_neon(
     baseline_raw: bytes,
     draft_raw: bytes,

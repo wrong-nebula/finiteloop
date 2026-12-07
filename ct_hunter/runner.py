@@ -216,8 +216,8 @@ def cmd_stats(_args: argparse.Namespace) -> int:
     return 0
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Self-improving ARM64 Constant-Time Hunter")
+def main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
+    ap = argparse.ArgumentParser(prog=prog, description="Self-improving ARM64 Constant-Time Hunter")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_scan = sub.add_parser("scan-objs", help="Scan a multi-opt matrix of .o object files")
@@ -320,7 +320,7 @@ def main() -> int:
     p_st = sub.add_parser("stats", help="Display knowledge base stats")
     p_st.set_defaults(func=cmd_stats)
 
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     return args.func(args)
 
 
