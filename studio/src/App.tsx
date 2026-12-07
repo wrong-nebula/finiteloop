@@ -17,14 +17,22 @@ import {
   type StickyWitnessResult,
 } from './engine/aneNumerics';
 import {
+  SCI_AUDIT_PRESETS,
+  runSciAuditPresetWasm,
+  type SciAuditWasmResult,
+  type SciPresetId,
+} from './engine/sciAudit';
+import {
   connectLocalBridge,
   loadStoredBridgeToken,
   runBridgeDudect,
   runBridgeOptMachO,
+  runBridgeSciAudit,
   saveStoredBridgeToken,
   type BridgeDudectReceipt,
   type BridgeHandshakeInfo,
   type BridgeOptObjResult,
+  type BridgeSciAuditResult,
 } from './engine/localBridge';
 import {
   applySurgicalPatch,
@@ -162,7 +170,7 @@ function formatLineFlags(line: AuditedLine, isFormalSecretBranch: boolean): stri
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'prover' | 'macho' | 'ane'>('prover');
+  const [activeTab, setActiveTab] = useState<'prover' | 'macho' | 'ane' | 'sci'>('prover');
   const [selectedPresetId, setSelectedPresetId] = useState<string>(PRESETS[1].id);
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
   const [showPatchDrawer, setShowPatchDrawer] = useState<boolean>(false);
@@ -205,6 +213,25 @@ export default function App() {
   const [stickyResult, setStickyResult] = useState<StickyWitnessResult | null>(null);
   const [stickyBusy, setStickyBusy] = useState<boolean>(false);
   const aneProbes = useMemo(() => runStandardAneSignatureProbes(), []);
+
+  // [4] IEEE-754 Sci-Audit Z3-Wasm + Local Bridge state
+  const [sciPresetId, setSciPresetId] = useState<SciPresetId>(SCI_AUDIT_PRESETS[0].id);
+  const [sciWasmResult, setSciWasmResult] = useState<SciAuditWasmResult | null>(null);
+  const [sciWasmBusy, setSciWasmBusy] = useState<boolean>(false);
+  const [sciBridgeMode, setSciBridgeMode] = useState<'check-spec' | 'diff-c'>(SCI_AUDIT_PRESETS[0].bridgeParams.mode);
+  const [sciBridgeCode, setSciBridgeCode] = useState<string>(SCI_AUDIT_PRESETS[0].bridgeParams.c_code);
+  const [sciBridgeSpec, setSciBridgeSpec] = useState<string>(SCI_AUDIT_PRESETS[0].bridgeParams.spec ?? 'nan_propagates');
+  const [sciBridgeRefFlags, setSciBridgeRefFlags] = useState<string>('-O2 -fno-fast-math');
+  const [sciBridgeTgtFlags, setSciBridgeTgtFlags] = useState<string>('-O3 -ffast-math');
+  const [sciBridgeNArgs, setSciBridgeNArgs] = useState<number>(SCI_AUDIT_PRESETS[0].bridgeParams.n_fp_args);
+  const [sciBridgeRetType, setSciBridgeRetType] = useState<string>(SCI_AUDIT_PRESETS[0].bridgeParams.ret_type);
+  const [sciBridgeResult, setSciBridgeResult] = useState<BridgeSciAuditResult | null>(null);
+  const [sciBridgeError, setSciBridgeError] = useState<string | null>(null);
+  const [sciBridgeBusy, setSciBridgeBusy] = useState<boolean>(false);
+  const activeSciPreset = useMemo(
+    () => SCI_AUDIT_PRESETS.find((p) => p.id === sciPresetId) ?? SCI_AUDIT_PRESETS[0],
+    [sciPresetId],
+  );
 
   // Optional Phase 2 Local Apple Silicon `./anc bridge` (Brain-vs-Hands)
   const [bridge, setBridge] = useState<BridgeHandshakeInfo | null>(null);
@@ -576,6 +603,7 @@ export default function App() {
       if (e.key === '1') setActiveTab('prover');
       else if (e.key === '2') setActiveTab('macho');
       else if (e.key === '3') setActiveTab('ane');
+      else if (e.key === '4') setActiveTab('sci');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -737,6 +765,14 @@ export default function App() {
             aria-selected={activeTab === 'ane'}
           >
             [3] ane lab
+          </button>
+          <button
+            className={`nav-tab ${activeTab === 'sci' ? 'active' : ''}`}
+            onClick={() => setActiveTab('sci')}
+            role="tab"
+            aria-selected={activeTab === 'sci'}
+          >
+            [4] sci-audit
           </button>
         </nav>
 
@@ -1765,6 +1801,306 @@ export default function App() {
                   ))}
                 </tbody>
               </table>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {activeTab === 'sci' && (
+        <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div className="pane">
+            <div className="pane-head">
+              <span className="pane-label">arm64 ieee-754 scientific correctness verifier (z3-wasm qf_bv)</span>
+              <span className="pane-stats">
+                {sciWasmResult
+                  ? `${sciWasmResult.verdict.toLowerCase()} · ${sciWasmResult.elapsedMs.toFixed(0)} ms`
+                  : `${activeSciPreset.domainLabel} · bit-exact binary64 + armv8-a fminnm/fcvtzs`}
+              </span>
+            </div>
+            <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {SCI_AUDIT_PRESETS.map((p) => (
+                  <button
+                    key={p.id}
+                    className={`btn ${sciPresetId === p.id ? 'btn-primary' : 'btn-ghost'}`}
+                    style={{ fontSize: 11.5 }}
+                    title={p.note}
+                    onClick={() => {
+                      setSciPresetId(p.id);
+                      setSciBridgeMode(p.bridgeParams.mode);
+                      setSciBridgeCode(p.bridgeParams.c_code);
+                      setSciBridgeSpec(p.bridgeParams.spec ?? 'nan_propagates');
+                      setSciBridgeRefFlags(p.bridgeParams.ref_flags ?? '-O2 -fno-fast-math');
+                      setSciBridgeTgtFlags(p.bridgeParams.tgt_flags ?? '-O3 -ffast-math');
+                      setSciBridgeNArgs(p.bridgeParams.n_fp_args);
+                      setSciBridgeRetType(p.bridgeParams.ret_type);
+                      setSciBridgeResult(null);
+                      setSciBridgeError(null);
+                      setSciWasmBusy(true);
+                      void runSciAuditPresetWasm(p.id).then((r) => {
+                        setSciWasmResult(r);
+                        setSciWasmBusy(false);
+                      });
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
+                <div style={{ border: '1px solid var(--border)', borderRadius: 6, padding: 10, background: 'var(--bg-elev)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginBottom: 6 }}>
+                    c source · {activeSciPreset.specOrDiff} ({activeSciPreset.domainLabel})
+                  </div>
+                  <pre style={{ margin: 0, fontSize: 11.5, whiteSpace: 'pre-wrap' }}>{activeSciPreset.cCode}</pre>
+                </div>
+                <div style={{ border: '1px solid var(--border)', borderRadius: 6, padding: 10, background: 'var(--bg-elev)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginBottom: 6 }}>
+                    {activeSciPreset.arm64TgtDisasm ? 'arm64 (-O2 ref vs -O3 -ffast-math tgt)' : 'arm64 disassembly (-O2)'}
+                  </div>
+                  <pre style={{ margin: 0, fontSize: 11.5, whiteSpace: 'pre-wrap' }}>
+                    {activeSciPreset.arm64RefDisasm.join('\n')}
+                    {activeSciPreset.arm64TgtDisasm ? `\n--- tgt (-O3 -ffast-math) ---\n${activeSciPreset.arm64TgtDisasm.join('\n')}` : ''}
+                  </pre>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <button
+                  className="btn btn-primary"
+                  disabled={sciWasmBusy}
+                  onClick={() => {
+                    setSciWasmBusy(true);
+                    void runSciAuditPresetWasm(sciPresetId).then((r) => {
+                      setSciWasmResult(r);
+                      setSciWasmBusy(false);
+                    });
+                  }}
+                >
+                  {sciWasmBusy ? 'solving in z3-wasm…' : 'run z3-wasm ieee-754 proof'}
+                </button>
+                {sciWasmResult?.smt2Certificate && (
+                  <button
+                    className="btn btn-ghost"
+                    style={{ fontSize: 11.5 }}
+                    onClick={() =>
+                      triggerDownload(
+                        sciWasmResult.smt2Certificate!,
+                        `finiteloop_sci_${sciWasmResult.presetId}.smt2`,
+                        'text/plain',
+                      )
+                    }
+                  >
+                    download .smt2
+                  </button>
+                )}
+                <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>{activeSciPreset.note}</span>
+              </div>
+
+              {sciWasmResult && (
+                <div
+                  style={{
+                    border: `1px solid ${sciWasmResult.ok ? 'var(--ok, #22c55e)' : 'var(--err, #ef4444)'}`,
+                    borderRadius: 6,
+                    padding: 12,
+                    background: 'var(--bg-elev)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <strong style={{ fontSize: 12.5 }}>
+                      {sciWasmResult.ok ? '[PASS] ' : '[WITNESS] '}
+                      {sciWasmResult.verdict}
+                    </strong>
+                    <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                      {sciWasmResult.elapsedMs.toFixed(1)} ms
+                      {sciWasmResult.concreteConfirmed !== undefined
+                        ? ` · ieee-754 float64 confirmed: ${sciWasmResult.concreteConfirmed ? 'YES' : 'NO'}`
+                        : ''}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 12 }}>{sciWasmResult.summary}</div>
+                  {sciWasmResult.inputs && (
+                    <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      {sciWasmResult.inputs.map((inp) => (
+                        <div key={inp.name}>
+                          {inp.name} = <code>{inp.val.bitsHex}</code> ({inp.val.kind}: {inp.val.valueRepr})
+                        </div>
+                      ))}
+                      {sciWasmResult.refOutput && (
+                        <div>
+                          ref_out = <code>{sciWasmResult.refOutput.bitsHex}</code> ({sciWasmResult.refOutput.valueRepr})
+                        </div>
+                      )}
+                      {sciWasmResult.tgtOutput && (
+                        <div>
+                          tgt_out = <code>{sciWasmResult.tgtOutput.bitsHex}</code> ({sciWasmResult.tgtOutput.kind}: {sciWasmResult.tgtOutput.valueRepr})
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="pane">
+            <div className="pane-head">
+              <span className="pane-label">custom c sci-audit · apple clang + bitwuzla + live m1 confirmation (./anc bridge)</span>
+              <span className="pane-stats">
+                {bridge ? `bridge connected (${bridge.chip_isa})` : 'connect ./anc bridge :8765 to compile arbitrary C'}
+              </span>
+            </div>
+            <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+                <label style={{ fontSize: 11.5, color: 'var(--ink-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                  mode
+                  <select
+                    className="hex-input"
+                    style={{ minHeight: 28, padding: '2px 8px' }}
+                    value={sciBridgeMode}
+                    onChange={(e) => setSciBridgeMode(e.target.value as 'check-spec' | 'diff-c')}
+                  >
+                    <option value="check-spec">check-spec</option>
+                    <option value="diff-c">diff-c (-O2 vs -ffast-math)</option>
+                  </select>
+                </label>
+                {sciBridgeMode === 'check-spec' ? (
+                  <label style={{ fontSize: 11.5, color: 'var(--ink-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                    spec
+                    <select
+                      className="hex-input"
+                      style={{ minHeight: 28, padding: '2px 8px' }}
+                      value={sciBridgeSpec}
+                      onChange={(e) => setSciBridgeSpec(e.target.value)}
+                    >
+                      <option value="nan_propagates">nan_propagates</option>
+                      <option value="symmetric_2">symmetric_2</option>
+                      <option value="finite_on_bounded">finite_on_bounded</option>
+                      <option value="unit_interval">unit_interval</option>
+                      <option value="no_nan_to_zero_int">no_nan_to_zero_int</option>
+                      <option value="nonnegative">nonnegative</option>
+                    </select>
+                  </label>
+                ) : (
+                  <>
+                    <label style={{ fontSize: 11.5, color: 'var(--ink-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                      ref
+                      <input
+                        className="hex-input"
+                        style={{ minHeight: 28, width: 170, padding: '2px 8px' }}
+                        value={sciBridgeRefFlags}
+                        onChange={(e) => setSciBridgeRefFlags(e.target.value)}
+                      />
+                    </label>
+                    <label style={{ fontSize: 11.5, color: 'var(--ink-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                      tgt
+                      <input
+                        className="hex-input"
+                        style={{ minHeight: 28, width: 150, padding: '2px 8px' }}
+                        value={sciBridgeTgtFlags}
+                        onChange={(e) => setSciBridgeTgtFlags(e.target.value)}
+                      />
+                    </label>
+                  </>
+                )}
+                <label style={{ fontSize: 11.5, color: 'var(--ink-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                  fp args
+                  <input
+                    type="number"
+                    min={1}
+                    max={4}
+                    className="hex-input"
+                    style={{ minHeight: 28, width: 56, padding: '2px 6px' }}
+                    value={sciBridgeNArgs}
+                    onChange={(e) => setSciBridgeNArgs(Math.max(1, Math.min(4, Number(e.target.value) || 1)))}
+                  />
+                </label>
+                <label style={{ fontSize: 11.5, color: 'var(--ink-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                  ret
+                  <select
+                    className="hex-input"
+                    style={{ minHeight: 28, padding: '2px 8px' }}
+                    value={sciBridgeRetType}
+                    onChange={(e) => setSciBridgeRetType(e.target.value)}
+                  >
+                    <option value="f64">f64</option>
+                    <option value="f32">f32</option>
+                    <option value="i32">i32</option>
+                    <option value="u32">u32</option>
+                  </select>
+                </label>
+              </div>
+
+              <textarea
+                className="hex-input"
+                rows={4}
+                style={{ width: '100%', fontFamily: 'var(--font-mono)', fontSize: 12, padding: 8 }}
+                value={sciBridgeCode}
+                onChange={(e) => setSciBridgeCode(e.target.value)}
+              />
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <button
+                  className="btn btn-primary"
+                  disabled={!bridge || sciBridgeBusy}
+                  onClick={() => {
+                    if (!bridge) return;
+                    setSciBridgeBusy(true);
+                    setSciBridgeError(null);
+                    void runBridgeSciAudit(bridge, {
+                      mode: sciBridgeMode,
+                      c_code: sciBridgeCode,
+                      spec: sciBridgeMode === 'check-spec' ? sciBridgeSpec : undefined,
+                      ref_flags: sciBridgeMode === 'diff-c' ? sciBridgeRefFlags : undefined,
+                      tgt_flags: sciBridgeMode === 'diff-c' ? sciBridgeTgtFlags : undefined,
+                      cmp_mode: 'ieee_val',
+                      n_fp_args: sciBridgeNArgs,
+                      fp_width: sciBridgeRetType === 'f32' ? 32 : 64,
+                      ret_type: sciBridgeRetType,
+                      replay_bitwuzla: true,
+                    })
+                      .then((r) => {
+                        setSciBridgeResult(r);
+                        setSciBridgeBusy(false);
+                      })
+                      .catch((err) => {
+                        setSciBridgeError(err instanceof Error ? err.message : String(err));
+                        setSciBridgeBusy(false);
+                      });
+                  }}
+                >
+                  {sciBridgeBusy ? 'compiling & proving on m1…' : 'run live m1 sci-audit via bridge'}
+                </button>
+                {!bridge && (
+                  <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                    Run <code>./anc bridge --port 8765</code> and click <code>m1 bridge [connect]</code> above.
+                  </span>
+                )}
+              </div>
+
+              {sciBridgeError && (
+                <div style={{ fontSize: 12, color: 'var(--err, #ef4444)' }}>Bridge error: {sciBridgeError}</div>
+              )}
+              {sciBridgeResult && (
+                <pre
+                  style={{
+                    margin: 0,
+                    padding: 10,
+                    borderRadius: 6,
+                    border: '1px solid var(--border)',
+                    background: 'var(--bg-elev)',
+                    fontSize: 11,
+                    maxHeight: 280,
+                    overflow: 'auto',
+                  }}
+                >
+                  {JSON.stringify(sciBridgeResult.result, null, 2)}
+                </pre>
+              )}
             </div>
           </div>
         </section>

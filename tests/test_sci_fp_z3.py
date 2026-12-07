@@ -313,3 +313,74 @@ def test_cli_and_mcp_sci_audit_integration():
     )
     assert mcp_res["ok"] is False
     assert mcp_res["verdict"] == "spec_violated_sat"
+
+
+def test_bridge_sci_audit_endpoint_and_flag_allowlist():
+    import io
+    from anc_opt.bridge_protocol import BRIDGE_PROTOCOL_VERSION
+    from anc_opt.bridge_server import AncBridgeState, BRIDGE_METHODS, make_bridge_handler
+
+    assert "sci_audit" in BRIDGE_METHODS
+    state = AncBridgeState(session_token="test-sci-token")
+    handler_cls = make_bridge_handler(state)
+
+    def _call(body: dict, req_id: str) -> tuple[int, dict]:
+        raw = json.dumps(body).encode("utf-8")
+        headers = {
+            "Host": "127.0.0.1:8765",
+            "Content-Type": "application/json",
+            "Content-Length": str(len(raw)),
+            "X-ANC-Token": "test-sci-token",
+            "X-ANC-Protocol": BRIDGE_PROTOCOL_VERSION,
+            "X-ANC-Catalog-SHA256": state.handshake.catalog_sha256,
+            "X-ANC-Request-ID": req_id,
+        }
+        buf = io.BytesIO()
+        h = handler_cls.__new__(handler_cls)
+        h.path = "/sci-audit"
+        h.headers = headers
+        h.rfile = io.BytesIO(raw)
+        h.wfile = buf
+        h.request_version = "HTTP/1.1"
+        h.client_address = ("127.0.0.1", 55555)
+        h.close_connection = True
+        status_holder: list[int] = []
+
+        def _send_resp(code, message=None):
+            status_holder.append(int(code))
+
+        h.send_response = _send_resp
+        h.send_header = lambda k, v: None
+        h.end_headers = lambda: None
+        h.do_POST()
+        return status_holder[0], json.loads(buf.getvalue().decode("utf-8"))
+
+    # 1. Disallowed compiler flag must be rejected with HTTP 400
+    st_bad, body_bad = _call(
+        {
+            "mode": "check-spec",
+            "c_code": "double f(double x) { return x; }",
+            "spec": "nonnegative",
+            "flags": "-O2 -Xclang -load=/tmp/evil.so",
+            "n_fp_args": 1,
+        },
+        "sci-bad-flag-1",
+    )
+    assert st_bad == 400
+    assert body_bad["ok"] is False
+
+    # 2. Valid `check-spec` runs isolated `sci_fp_z3.py` and synthesizes NaN counterexample
+    st_ok, body_ok = _call(
+        {
+            "mode": "check-spec",
+            "c_code": "double bad_min(double a, double b) { return a < b ? a : b; }",
+            "spec": "nan_propagates",
+            "flags": "-O2",
+            "n_fp_args": 2,
+        },
+        "sci-valid-1",
+    )
+    assert st_ok == 200
+    assert body_ok["ok"] is True
+    assert body_ok["result"]["verdict"] == "spec_violated_sat"
+

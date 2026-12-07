@@ -55,7 +55,17 @@ from cryptogate.engine import _detect_chip, audit_kernel
 from verifier.recheck_obj import parse_obj_cleanroom, recheck_object_pair
 from verifier.relational_ct import CTPolicy, prove_cfg_relational_ct_z3
 
-BRIDGE_METHODS = ["compile", "dudect", "handshake", "opt_obj", "relational_ct_repair"]
+BRIDGE_METHODS = ["compile", "dudect", "handshake", "opt_obj", "relational_ct_repair", "sci_audit"]
+ALLOWED_SCI_AUDIT_FLAGS = frozenset({
+    "-O0", "-O1", "-O2", "-O3", "-Os", "-Oz",
+    "-ffast-math", "-fno-fast-math",
+    "-ffp-contract=off", "-ffp-contract=on", "-ffp-contract=fast",
+    "-fno-math-errno", "-fmath-errno",
+    "-funsafe-math-optimizations", "-fno-unsafe-math-optimizations",
+    "-ffinite-math-only", "-fno-finite-math-only",
+    "-fno-signed-zeros", "-fsigned-zeros",
+    "-fno-trapping-math", "-ftrapping-math",
+})
 MAX_BRIDGE_MLX_N = 4  # Strict Mac resource hygiene cap
 MAX_BRIDGE_TEXT_BYTES = 64 * 1024  # 64 KiB cap for c_code / x86_asm / spec / word inputs
 DEFAULT_ALLOWED_ORIGINS = frozenset({"https://wrong-nebula.github.io"})
@@ -385,6 +395,8 @@ def make_bridge_handler(state: AncBridgeState):
                         resp = self._handle_compile(body)
                     elif path == "/relational-ct-repair":
                         resp = self._handle_relational_ct_repair(body)
+                    elif path == "/sci-audit":
+                        resp = self._handle_sci_audit(body)
                     else:
                         if req_id:
                             with state.lock:
@@ -678,6 +690,98 @@ def make_bridge_handler(state: AncBridgeState):
                     "recheck_verdict": recheck["verdict"] if recheck else "NO_PATCH_NEEDED",
                     "recheck_verified": bool(recheck["verified"]) if recheck else True,
                 }
+
+        def _handle_sci_audit(self, body: dict[str, Any]) -> dict[str, Any]:
+            import subprocess as _sp
+
+            mode = str(body.get("mode") or "check-spec")
+            if mode not in ("check-spec", "diff-c"):
+                raise ValueError(f"Unsupported sci-audit mode {mode!r} (expected 'check-spec' or 'diff-c')")
+
+            c_code = _check_text_limit(body.get("c_code"), "c_code")
+            ref_c = _check_text_limit(body.get("ref_c"), "ref_c")
+            tgt_c = _check_text_limit(body.get("tgt_c"), "tgt_c")
+            if not c_code and not (ref_c and tgt_c):
+                raise ValueError("Provide `c_code` (or both `ref_c` and `tgt_c`)")
+
+            def _sanitize_flags(raw: Any, default_flags: str) -> str:
+                toks = str(raw if raw is not None else default_flags).split()
+                if not toks or len(toks) > 8:
+                    raise ValueError("Compiler flags must contain 1..8 allowlisted options")
+                for tok in toks:
+                    if tok not in ALLOWED_SCI_AUDIT_FLAGS:
+                        raise ValueError(f"Disallowed compiler flag {tok!r}")
+                return " ".join(toks)
+
+            n_fp_args = max(1, min(int(body.get("n_fp_args", 2)), 4))
+            fp_width = int(body.get("fp_width", 64))
+            if fp_width not in (32, 64):
+                raise ValueError("fp_width must be 32 or 64")
+            n_gpr_args = max(0, min(int(body.get("n_gpr_args", 0)), 4))
+            ret_type = str(body.get("ret_type") or ("f64" if fp_width == 64 else "f32"))
+            if ret_type not in ("f32", "f64", "i32", "u32", "i64", "u64"):
+                raise ValueError(f"Unsupported ret_type {ret_type!r}")
+            timeout_ms = max(200, min(int(body.get("timeout_ms", 10000)), 20000))
+
+            cmd = [
+                sys.executable,
+                str(ROOT / "verifier" / "sci_fp_z3.py"),
+                mode,
+                "--n-fp-args", str(n_fp_args),
+                "--fp-width", str(fp_width),
+                "--n-gpr-args", str(n_gpr_args),
+                "--ret-type", ret_type,
+                "--timeout-ms", str(timeout_ms),
+                "--json",
+            ]
+            if body.get("replay_bitwuzla"):
+                cmd.append("--replay-bitwuzla")
+
+            if mode == "diff-c":
+                if c_code:
+                    cmd.extend(["--c-code", c_code])
+                else:
+                    cmd.extend(["--ref-c", ref_c or "", "--tgt-c", tgt_c or ""])
+                ref_flags = _sanitize_flags(body.get("ref_flags"), "-O2 -fno-fast-math -ffp-contract=off")
+                tgt_flags = _sanitize_flags(body.get("tgt_flags"), "-O3 -ffast-math")
+                cmp_mode = str(body.get("cmp_mode") or "ieee_val")
+                if cmp_mode not in ("ieee_strict", "ieee_val", "exact_bits") and not cmp_mode.startswith("ulp:"):
+                    raise ValueError(f"Invalid cmp_mode {cmp_mode!r}")
+                cmd.extend([f"--ref-flags={ref_flags}", f"--tgt-flags={tgt_flags}", "--cmp-mode", cmp_mode])
+                if body.get("finite_only"):
+                    cmd.append("--finite-only")
+            else:
+                spec = str(body.get("spec") or "")
+                if spec not in (
+                    "nan_propagates",
+                    "symmetric_2",
+                    "finite_on_bounded",
+                    "unit_interval",
+                    "no_nan_to_zero_int",
+                    "nonnegative",
+                    "monotone_inc",
+                ):
+                    raise ValueError(f"Unsupported scientific spec {spec!r}")
+                flags = _sanitize_flags(body.get("flags"), "-O2")
+                bound = float(body.get("bound", 1e150))
+                cmd.extend(["--c-code", c_code or "", f"--flags={flags}", "--spec", spec, "--bound", str(bound)])
+
+            t0 = time.perf_counter()
+            p = _sp.run(cmd, capture_output=True, text=True, timeout=max(5.0, timeout_ms / 1000.0 + 10.0))
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            if p.stdout.strip():
+                try:
+                    parsed = json.loads(p.stdout)
+                    return {"ok": True, "outcome": "ok", "elapsed_ms": elapsed_ms, "result": parsed}
+                except json.JSONDecodeError:
+                    pass
+            return {
+                "ok": False,
+                "outcome": "error",
+                "error_category": "invariant_bug",
+                "error": (p.stderr or p.stdout).strip()[:400] or f"sci_fp_z3 exited {p.returncode}",
+                "elapsed_ms": elapsed_ms,
+            }
 
     return BridgeHandler
 

@@ -313,3 +313,48 @@ export async function runBridgeRelationalCTRepair(
     symbols: Array.isArray(data.symbols) ? data.symbols : [],
   };
 }
+
+export interface BridgeSciAuditResult {
+  elapsedMs: number;
+  result: Record<string, any>;
+}
+
+export async function runBridgeSciAudit(
+  bridge: BridgeHandshakeInfo,
+  opts: {
+    mode: 'check-spec' | 'diff-c';
+    c_code: string;
+    spec?: string;
+    flags?: string;
+    ref_flags?: string;
+    tgt_flags?: string;
+    cmp_mode?: string;
+    n_fp_args?: number;
+    fp_width?: 32 | 64;
+    ret_type?: string;
+    bound?: number;
+    finite_only?: boolean;
+    replay_bitwuzla?: boolean;
+  },
+): Promise<BridgeSciAuditResult> {
+  const reqId = makeRequestId('sci');
+  const res = await fetch(`${bridge.url}/sci-audit`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-ANC-Token': bridge.token,
+      'X-ANC-Protocol': bridge.protocol_version,
+      'X-ANC-Catalog-SHA256': bridge.catalog_sha256,
+      'X-ANC-Request-ID': reqId,
+    },
+    body: JSON.stringify(opts),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error ?? `Bridge sci-audit failed (${res.status})`);
+  }
+  return {
+    elapsedMs: Number(data.elapsed_ms ?? 0),
+    result: (data.result ?? {}) as Record<string, any>,
+  };
+}

@@ -583,5 +583,23 @@ if (fs.existsSync(aneModPath)) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 6. Client-side IEEE-754 Sci-Audit Z3-Wasm Prover (6 curated ARM64 presets)
+// ---------------------------------------------------------------------------
+if (fs.existsSync(new URL('./sciAudit.js', import.meta.url))) {
+  const { SCI_AUDIT_PRESETS, runSciAuditPresetWasm } = await import('./sciAudit.js');
+  for (const preset of SCI_AUDIT_PRESETS) {
+    checked++;
+    const res = await runSciAuditPresetWasm(preset.id);
+    if (res.verdict !== preset.expectedVerdict) {
+      errors.push({ name: `sci_audit_${preset.id}`, expected: preset.expectedVerdict, got: res.verdict, res });
+      failures++;
+    } else if (res.verdict !== 'SPEC_PROVED_UNSAT' && res.concreteConfirmed !== true) {
+      errors.push({ name: `sci_audit_${preset.id}_confirm`, res });
+      failures++;
+    }
+  }
+}
+
 console.log(JSON.stringify({ ok: failures === 0, checked, failures, errors }, null, 2));
 process.exit(failures === 0 ? 0 : 1);
