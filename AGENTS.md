@@ -55,6 +55,20 @@ Hybrid 12+1 tools:
 - **Neural compile tools (MLX adapters `exp52` & `exp51`):** `anc_compile_spec`, `anc_compile_x86`, `anc_compile_with_repair`.
 - **Code Mode (`anc_run`):** Sandboxed Python runner (`sandbox-exec` Seatbelt: no network, no direct file writes, no fork; parent `socketpair` RPC exposing `anc.verify_batch`, `anc.verify_mem`, `anc.prove_equiv`, `anc.audit_ct`, `anc.cryptogate_audit`, `anc.cryptogate_repair`, `anc.opt_obj`, `anc.lift_c`, `anc.disassemble`, allowlisted `anc.emit_obj`, `anc.compile_spec`, `anc.compile_x86`) for multi-step synthesis, peephole mutation search, Mach-O rewriting, and certification loops in ONE turn.
 
+### Optional Companion Binary Recon (`zword-mcp` alongside `./anc-mcp`)
+For whole-binary triage on stripped Mach-O/ELF/PE binaries or Apple `dyld_shared_cache` images, run [`zword-mcp`](https://github.com/sai2fast/zword) alongside `./anc-mcp`:
+- **`zword-mcp` (Recon, outside TCB):** Fast function discovery, `callers`/`callees`, `diff_binaries`, string xrefs, and inferred C pseudocode.
+- **`./anc-mcp` (Proof & Repair, TCB):** Bit-exact Z3/Bitwuzla equivalence, 2-safety relational CT verification, live M1 `MAP_JIT` + `dudect`, and verified in-place `.o` patching.
+
+> **Port note:** `./anc bridge` defaults to `127.0.0.1:8765`. If you run `zword-mcp` over Streamable HTTP alongside `./anc bridge`, bind `zword-mcp` to a distinct loopback port (e.g., `8767` with a `0600` `--http-token-file`) or use stdio transport:
+```bash
+# Stdio (recommended per-client; zero port collision)
+claude mcp add zword -- /abs/path/to/zword-mcp --store ~/zword/store --import-root ~/zword/samples --tools compact
+
+# Or shared loopback HTTP on port 8767 with persistent token (keeps 8765 free for `./anc bridge`)
+zword-mcp --listen 127.0.0.1:8767 --http-token-file ~/zword/http.token --store ~/zword/store --import-root ~/zword/samples --tools compact
+```
+
 ## Test Suite (CPU-Only, Zero GPU Load)
 ```bash
 # Fast unit/security/CLI subset (~10–20s on Apple Silicon)

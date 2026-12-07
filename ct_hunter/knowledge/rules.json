@@ -1,0 +1,135 @@
+{
+  "version": 5,
+  "evolution_count": 4,
+  "updated_at": "2026-12-07T14:04:06Z",
+  "signal_weights": {
+    "z3_confirmed_leak": 59.7,
+    "opt_branch_regression": 42.3,
+    "opt_csel_load_regression": 80.0,
+    "csel_load": 77.6,
+    "ct_named_inbody_branch": 60.0,
+    "secret_table_load": 29.9,
+    "var_time_div": 20.9,
+    "ct_named_prologue_branch": 10.0
+  },
+  "crypto_priority_patterns": [
+    {
+      "pattern": "(mlkem|kyber|dilithium|mldsa|falcon|sphincs|slh|lms|xmss)",
+      "boost": 30.0,
+      "tag": "post_quantum"
+    },
+    {
+      "pattern": "(cmov|cswap|cond_|ct_|const_?time|constant_?compare|ct_select|ct_eq|mask)",
+      "boost": 35.0,
+      "tag": "ct_primitive"
+    },
+    {
+      "pattern": "(ecc|ecdsa|ed25519|ed448|curve25519|curve448|secp256|p256|p384|p521|fe_|ge_|scalar|mont|mulmod)",
+      "boost": 28.0,
+      "tag": "ecc_bignum"
+    },
+    {
+      "pattern": "(aes|gcm|ccm|chacha|poly1305|hmac|hkdf|unpad|pkcs|oaep|pss|rsa|sign|verify|decrypt|decaps)",
+      "boost": 25.0,
+      "tag": "symmetric_aead_pk"
+    },
+    {
+      "pattern": "(frost|monero|clsag|bulletproof|ring|pedersen|mpc|tss|dkg|bip39|hd_?deriv|seed|mnemonic)",
+      "boost": 32.0,
+      "tag": "web3_threshold_wallet"
+    },
+    {
+      "pattern": "(mp_|sp_|fp_|bn_)",
+      "boost": 18.0,
+      "tag": "bignum"
+    }
+  ],
+  "low_priority_symbol_patterns": [
+    {
+      "pattern": "(init|free|clear|new|delete|alloc|print|dump|debug|test|bench|str|hex|pem|der|asn|oid|encode|decode|parse|format|info|size|version|name|rng_health|selftest)",
+      "penalty": -22.0,
+      "tag": "non_secret_plumbing"
+    }
+  ],
+  "learned_boost_motifs": [
+    {
+      "id": "learned_tp_csel->ldr_q",
+      "motif": "csel->ldr_q",
+      "boost": 20.0,
+      "reason": "Learned from 1 TP vs 0 FP in triage history",
+      "tp_count": 1
+    },
+    {
+      "id": "seed_o3_tbz_unswitch",
+      "motif": "o2_branchless->o3_tbz",
+      "boost": 35.0,
+      "reason": "LLVM SimpleLoopUnswitchPass turns branchless masked loop into secret-dependent tbz/tbnz at -O3",
+      "tp_count": 4
+    },
+    {
+      "id": "learned_tp_csel->ldr_gp",
+      "motif": "csel->ldr_gp",
+      "boost": 20.0,
+      "reason": "Learned from 1 TP vs 0 FP in triage history",
+      "tp_count": 1
+    }
+  ],
+  "learned_fp_signatures": [
+    {
+      "id": "seed_null_guard",
+      "motif": "prologue_cbz_ret_err",
+      "penalty": -25.0,
+      "reason": "Public NULL-pointer guard at function entry returning BAD_FUNC_ARG / NULL",
+      "fp_count": 1
+    },
+    {
+      "id": "learned_fp_crypto_udiv_sdiv",
+      "motif": "crypto_udiv_sdiv",
+      "fingerprint": null,
+      "penalty": -22.0,
+      "reason": "Pure false-positive motif across 3 triaged findings",
+      "fp_count": 3
+    },
+    {
+      "id": "fp_exact_41da3ddb6200",
+      "motif": "indexed_ldr_table",
+      "fingerprint": "41da3ddb6200",
+      "penalty": -30.0,
+      "reason": "Triaged via Zword C: indexed loads index stack buffer by public digest length hash_size (x1); Z3 hit at 0x34 is unrelocated __stack_chk_guard GOT load in .o",
+      "fp_count": 1
+    }
+  ],
+  "regression_canaries": [
+    {
+      "target": "wolfssl",
+      "symbol": "_RsaPrivateDecryptEx",
+      "opt_level": "-O2",
+      "signals": [
+        "csel_load",
+        "z3_confirmed_leak"
+      ],
+      "motifs": [
+        "csel->ldr_gp"
+      ],
+      "asm_fingerprint": "",
+      "source_loc": "wolfcrypt/src/rsa.c:4329,wolfcrypt/src/misc.c:1152",
+      "notes": "Confirmed RSA private decrypt CT copy loop breaks into csel->ldrb (ARM64 O1/O2/O3/Os) and cmovne->movzbl (x86_64 O2) + secret store index out[i] (Welch t=-6.16 upstream, -24.53 with ctHide32 only, -0.05 full CT)",
+      "canary_snippet": ""
+    },
+    {
+      "target": "aws-lc",
+      "symbol": "_ec_GFp_nistp224_point_mul",
+      "opt_level": "-Os",
+      "signals": [
+        "csel_load"
+      ],
+      "motifs": [
+        "csel->ldr_q"
+      ],
+      "asm_fingerprint": "",
+      "source_loc": "crypto/fipsmodule/ec/p224-64.c:564,crypto/fipsmodule/ec/p224-64.c:967",
+      "notes": "Confirmed NIST P-224 FIPS scalar-mul Booth sign bit lowers to csel->ldr q0 (ARM64 -Os/-O1, default ASM) and cmovneq->movaps (x86_64 -Os) across 64B-separated tmp[1]/tmp[3]; 1-line value_barrier_u64(-icopy) fixes all 3",
+      "canary_snippet": ""
+    }
+  ]
+}
