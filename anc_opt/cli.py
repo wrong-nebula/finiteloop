@@ -38,19 +38,25 @@ def main(argv: list[str] | None = None, prog: str = "anc-opt") -> int:
     parser.add_argument("--json", action="store_true", help="Print strict JSON manifest to stdout")
     args = parser.parse_args(argv)
 
+    from mlx_compiler.rex_status import StatusReporter
+
     out_obj = args.output or args.input_obj
-    manifest = optimize_object_file(
-        args.input_obj,
-        out_obj,
-        repair_ct=not args.no_repair_ct,
-        run_dudect=args.dudect,
-        dudect_rounds=args.dudect_rounds,
-        timeout_ms=args.timeout_ms,
-        neural=args.neural,
-        neural_n=max(1, min(int(args.neural_n), 8)),
-        alias_mode=args.alias_mode,
-        manifest_out=args.manifest,
-    )
+    with StatusReporter(app="anc-opt", title=f"anc-opt {args.input_obj.name}") as rex_st:
+        rex_st.working(15, f"optimizing {args.input_obj.name}")
+        manifest = optimize_object_file(
+            args.input_obj,
+            out_obj,
+            repair_ct=not args.no_repair_ct,
+            run_dudect=args.dudect,
+            dudect_rounds=args.dudect_rounds,
+            timeout_ms=args.timeout_ms,
+            neural=args.neural,
+            neural_n=max(1, min(int(args.neural_n), 8)),
+            alias_mode=args.alias_mode,
+            manifest_out=args.manifest,
+        )
+        s = manifest["summary"]
+        rex_st.done(f"patched {s['patched_symbols']}/{s['total_symbols']} (saved {s['active_code_bytes_saved']}B)")
 
     if args.json:
         print(json.dumps(manifest, indent=2))

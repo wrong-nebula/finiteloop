@@ -551,6 +551,7 @@ def capabilities_payload() -> dict[str, Any]:
             "opt": "Drop-in ARM64 Mach-O `.o` binary-rewriting superoptimizer & CT hardener (`anc-opt` / `CC=./anc-cc` + SHA-256 proof manifest)",
             "verify-obj-equiv": "Clean-room standalone subprocess re-checker (`verifier/recheck_obj.py`) for `(orig.o, opt.o)` + SMT-LIB2 export & dual-solver replay",
             "ane-check": "TCB-isolated Z3 QF_BV Apple Silicon ANE fixed-point MAC & multi-slice Ozaki exactness prover (`verifier/ane_numerics_z3.py`)",
+            "sci-audit": "TCB-isolated ARM64 scalar/vector IEEE-754 scientific correctness verifier (`verifier/sci_fp_z3.py`: `diff-c`, `diff-obj`, `check-spec` + Bitwuzla/Z3 + M1 witness confirmation)",
         },
         "assumptions_and_departures": _get_trust_boundary(),
     }
@@ -595,21 +596,47 @@ def _emit_response(payload: dict[str, Any], as_json: bool) -> None:
 
 
 def main() -> None:
+    from mlx_compiler.rex_status import StatusReporter, sanitize_segment
+
+    subcmd = sys.argv[1] if len(sys.argv) >= 2 and not sys.argv[1].startswith("-") else "cli"
+    is_daemon = subcmd == "bridge"
+    with StatusReporter(
+        app="finiteloop",
+        title=f"anc {subcmd}",
+        id=sanitize_segment(subcmd, "cli"),
+        auto_start=not is_daemon,
+    ) as _rex:
+        if is_daemon:
+            _rex.idle("listening")
+        _run_main(_rex)
+
+
+def _run_main(_rex: Any) -> None:
     if len(sys.argv) >= 2 and sys.argv[1] == "verify-obj-equiv":
         # Hard TCB split: run clean-room re-checker in a completely fresh isolated subprocess
+        _rex.working(msg="clean-room obj equivalence recheck")
         recheck_script = ROOT / "verifier" / "recheck_obj.py"
         p = subprocess.run([sys.executable, str(recheck_script), *sys.argv[2:]])
         sys.exit(p.returncode)
     if len(sys.argv) >= 2 and sys.argv[1] == "ane-check":
         # Hard TCB split: run standalone ANE numerics QF_BV verifier in an isolated subprocess
+        _rex.working(msg="QF_BV ANE Ozaki verification")
         ane_script = ROOT / "verifier" / "ane_numerics_z3.py"
         p = subprocess.run([sys.executable, str(ane_script), *sys.argv[2:]])
         sys.exit(p.returncode)
+    if len(sys.argv) >= 2 and sys.argv[1] == "sci-audit":
+        # Hard TCB split: run standalone scalar/vector IEEE-754 scientific correctness verifier in an isolated subprocess
+        _rex.working(msg="IEEE-754 scientific audit")
+        sci_script = ROOT / "verifier" / "sci_fp_z3.py"
+        p = subprocess.run([sys.executable, str(sci_script), *sys.argv[2:]])
+        sys.exit(p.returncode)
     if len(sys.argv) >= 2 and sys.argv[1] == "cryptogate":
+        _rex.working(msg="CryptoGate constant-time audit")
         from cryptogate.cli import main as cg_main
 
         sys.exit(cg_main(sys.argv[2:], prog="anc cryptogate"))
     if len(sys.argv) >= 2 and sys.argv[1] == "opt":
+        _rex.working(msg="Mach-O/ELF superopt + CT hardener")
         from anc_opt.cli import main as opt_main
 
         sys.exit(opt_main(sys.argv[2:], prog="anc opt"))
@@ -836,9 +863,12 @@ def main() -> None:
 
         s_ok = s_z3 = s_ct = s_bytes_saved = 0
         s_failed: list[str] = []
+        total_wins = max(1, len(s_wins) + len(n_wins))
         pool_s = ARM64VerifierPool(num_workers=2)
         try:
-            for w in s_wins:
+            for idx_w, w in enumerate(s_wins, 1):
+                if idx_w == 1 or idx_w % 5 == 0 or idx_w == len(s_wins):
+                    _rex.working(int(100 * idx_w / total_wins), f"scalar {idx_w}/{len(s_wins)}")
                 b_raw = decode_candidate_bytes(w["base_u32_words"], "u32_words")
                 c_raw = decode_candidate_bytes(w["cand_u32_words"], "u32_words")
                 assert b_raw is not None and c_raw is not None
@@ -866,7 +896,9 @@ def main() -> None:
         n_failed: list[str] = []
         pool_n = NeonVerifierPool(num_workers=2)
         try:
-            for w in n_wins:
+            for idx_n, w in enumerate(n_wins, 1):
+                if idx_n == 1 or idx_n % 5 == 0 or idx_n == len(n_wins):
+                    _rex.working(int(100 * (len(s_wins) + idx_n) / total_wins), f"neon {idx_n}/{len(n_wins)}")
                 b_raw = bytes.fromhex(w["base_hex"])
                 c_raw = bytes.fromhex(w["cand_hex"])
                 rb = pool_n.verify_one(b_raw.hex(), n_inputs, expected=None, bench_iters=0, return_outputs=True)
